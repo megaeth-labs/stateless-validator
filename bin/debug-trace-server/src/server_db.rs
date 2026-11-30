@@ -20,7 +20,7 @@ use stateless_core::{
 };
 use stateless_db::{RedbStore, decode_from_slice, encode_to_vec};
 
-/// Complete block data. Maps BlockHash → JSON-serialized Block<Transaction>.
+/// Complete block data. Maps BlockHash → JSON-serialized `Block<Transaction>`.
 const BLOCK_DATA: TableDefinition<[u8; 32], Vec<u8>> = TableDefinition::new("block_data");
 
 /// Light witness data. Maps BlockHash → bincode+lz4 serialized LightWitness.
