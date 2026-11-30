@@ -306,7 +306,7 @@ impl LightWitnessExecutor {
     }
 
     /// Iterates over the underlying witness key-value entries in `range`.
-    pub fn kvs_range(
+    pub(crate) fn kvs_range(
         &self,
         range: RangeInclusive<SaltKey>,
     ) -> impl Iterator<Item = (&SaltKey, &Option<SaltValue>)> {

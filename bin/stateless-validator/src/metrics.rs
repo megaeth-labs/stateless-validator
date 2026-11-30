@@ -50,15 +50,32 @@ impl RpcMetrics for ValidatorMetrics {
         outcome: RpcAttemptOutcome,
         duration_secs: f64,
     ) {
-        on_rpc_attempt(method, outcome, duration_secs);
+        let method_str = method.as_str();
+        counter!(names::RPC_REQUESTS_TOTAL, "method" => method_str).increment(1);
+        if !outcome.is_success() {
+            counter!(names::RPC_ERRORS_TOTAL, "method" => method_str).increment(1);
+        }
+
+        match method {
+            RpcMethod::EthGetCodeByHash => {
+                histogram!(names::CODE_FETCH_TIME).record(duration_secs);
+            }
+            RpcMethod::EthGetBlock => {
+                histogram!(names::BLOCK_FETCH_TIME).record(duration_secs);
+            }
+            RpcMethod::MegaGetBlockWitness => {
+                histogram!(names::WITNESS_FETCH_RPC_TIME).record(duration_secs);
+            }
+            _ => {}
+        }
     }
 
     fn on_rpc_retry(&self, method: RpcMethod) {
-        on_rpc_retry(method);
+        counter!(names::RPC_RETRY_ATTEMPTS_TOTAL, "method" => method.as_str()).increment(1);
     }
 
     fn on_rpc_deadline_exceeded(&self, method: RpcMethod, _elapsed_secs: f64) {
-        on_rpc_deadline_exceeded(method);
+        counter!(names::RPC_DEADLINE_EXCEEDED_TOTAL, "method" => method.as_str()).increment(1);
     }
 
     fn on_witness_fetch(&self, breakdown: WitnessSizeBreakdown) {
@@ -67,16 +84,35 @@ impl RpcMetrics for ValidatorMetrics {
 }
 
 impl R2Metrics for ValidatorMetrics {
+    /// Publishes the configured R2 target once at startup.
+    ///
+    /// The R2 series carry no target dimension, so during a fleet rollout — some hosts on the
+    /// custom domain, some still on the S3 endpoint — a spike in `r2_witness_errors_total` cannot
+    /// be attributed to either. Joining on this gauge supplies that dimension without changing the
+    /// established metric contract.
     fn on_target(&self, target: &'static str) {
-        record_r2_target(target);
+        gauge!(names::R2_TARGET_INFO, "target" => target).set(1.0);
     }
 
+    /// How many HTTP/2 connections the custom-domain target spreads its GETs over.
+    ///
+    /// A plain value rather than an info label: it is the divisor for the per-connection stream
+    /// budget, so a dashboard reads it against `--r2-max-concurrent-requests` and against the
+    /// edge's limit rather than grouping by it. Published only for the custom-domain target, where
+    /// one client is one connection and the count is a real property of the transport.
     fn on_connections(&self, connections: usize) {
-        record_r2_connections(connections);
+        gauge!(names::R2_CONNECTIONS).set(connections as f64);
     }
 
+    /// The protocol the R2 custom-domain target actually negotiated, as a constant-1 info gauge
+    /// labeled `version`, published once the first response has been seen.
+    ///
+    /// Separate from the target gauge on purpose: that one answers "what was configured" and can be
+    /// published at startup, while this one is only knowable after a request. Folding both into one
+    /// gauge would mean publishing it twice with different label sets, leaving the startup series
+    /// stuck at 1 forever alongside the corrected one.
     fn on_negotiated_version(&self, version: &'static str) {
-        record_r2_negotiated_version(version);
+        gauge!(names::R2_NEGOTIATED_VERSION_INFO, "version" => version).set(1.0);
     }
 }
 
@@ -286,37 +322,6 @@ fn init_r2_witness_counters() {
     }
 }
 
-/// Publishes the configured R2 target once at startup.
-///
-/// The R2 series carry no target dimension, so during a fleet rollout — some hosts on the
-/// custom domain, some still on the S3 endpoint — a spike in `r2_witness_errors_total` cannot
-/// be attributed to either. Joining on this gauge supplies that dimension without changing the
-/// established metric contract.
-fn record_r2_target(target: &'static str) {
-    gauge!(names::R2_TARGET_INFO, "target" => target).set(1.0);
-}
-
-/// The protocol the R2 custom-domain target actually negotiated, as a constant-1 info gauge
-/// labeled `version`, published once the first response has been seen.
-///
-/// Separate from the target gauge on purpose: that one answers "what was configured" and can be
-/// published at startup, while this one is only knowable after a request. Folding both into one
-/// gauge would mean publishing it twice with different label sets, leaving the startup series
-/// stuck at 1 forever alongside the corrected one.
-fn record_r2_negotiated_version(version: &'static str) {
-    gauge!(names::R2_NEGOTIATED_VERSION_INFO, "version" => version).set(1.0);
-}
-
-/// How many HTTP/2 connections the custom-domain target spreads its GETs over.
-///
-/// A plain value rather than an info label: it is the divisor for the per-connection stream
-/// budget, so a dashboard reads it against `--r2-max-concurrent-requests` and against the
-/// edge's limit rather than grouping by it. Published only for the custom-domain target, where
-/// one client is one connection and the count is a real property of the transport.
-fn record_r2_connections(connections: usize) {
-    gauge!(names::R2_CONNECTIONS).set(connections as f64);
-}
-
 /// Tracks the latest known local and remote heights for lag computation.
 static LOCAL_HEIGHT: AtomicU64 = AtomicU64::new(0);
 static REMOTE_HEIGHT: AtomicU64 = AtomicU64::new(0);
@@ -382,37 +387,6 @@ impl ChainMetrics {
         counter!(names::REORGS_DETECTED).increment(1);
         histogram!(names::REORG_DEPTH).record(depth as f64);
     }
-}
-
-// RPC metrics (internal to `ValidatorMetrics`'s `RpcMetrics` impl)
-fn on_rpc_retry(method: RpcMethod) {
-    counter!(names::RPC_RETRY_ATTEMPTS_TOTAL, "method" => method.as_str()).increment(1);
-}
-
-fn on_rpc_attempt(method: RpcMethod, outcome: RpcAttemptOutcome, duration_secs: f64) {
-    let method_str = method.as_str();
-    counter!(names::RPC_REQUESTS_TOTAL, "method" => method_str).increment(1);
-    if !outcome.is_success() {
-        counter!(names::RPC_ERRORS_TOTAL, "method" => method_str).increment(1);
-    }
-
-    match method {
-        RpcMethod::EthGetCodeByHash => {
-            histogram!(names::CODE_FETCH_TIME).record(duration_secs);
-        }
-        RpcMethod::EthGetBlock => {
-            histogram!(names::BLOCK_FETCH_TIME).record(duration_secs);
-        }
-        RpcMethod::MegaGetBlockWitness => {
-            histogram!(names::WITNESS_FETCH_RPC_TIME).record(duration_secs);
-        }
-        _ => {}
-    }
-}
-
-/// Record a logical RPC call giving up because its overall deadline elapsed.
-fn on_rpc_deadline_exceeded(method: RpcMethod) {
-    counter!(names::RPC_DEADLINE_EXCEEDED_TOTAL, "method" => method.as_str()).increment(1);
 }
 
 /// Record witness fetch size histograms.

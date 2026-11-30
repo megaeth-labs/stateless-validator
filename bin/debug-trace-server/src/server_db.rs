@@ -145,17 +145,15 @@ impl ServerDB {
                 .store_err()?;
             let pruned_count = keys_to_remove.len() as u64;
 
-            for &(block_number, block_hash) in &keys_to_remove {
+            for (block_number, block_hash) in keys_to_remove {
                 block_records.remove((block_number, block_hash)).store_err()?;
                 block_data.remove(block_hash).store_err()?;
                 witnesses.remove(block_hash).store_err()?;
             }
 
-            RedbStore::prune_canonical_chain_in(
-                &write_txn,
-                before_block,
-                keys_to_remove.iter().map(|&(n, _)| n),
-            )?;
+            // Every pruned record is below `before_block`, so this also drops CANONICAL_CHAIN
+            // rows never tracked in BLOCK_RECORDS (advanced but never stored).
+            RedbStore::prune_canonical_chain_below(&write_txn, before_block)?;
 
             pruned_count
         };
