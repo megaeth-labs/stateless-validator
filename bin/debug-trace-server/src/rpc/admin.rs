@@ -232,11 +232,11 @@ fn bind(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        super::middleware::test_support::{far, post_raw},
-        *,
+    use super::*;
+    use crate::{
+        response_cache::TraceWeight,
+        rpc::middleware::test_support::{far, post_raw},
     };
-    use crate::response_cache::TraceWeight;
 
     const BATCH_ITEM_CONCURRENCY: u64 = 16;
 

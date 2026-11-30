@@ -640,8 +640,8 @@ where
 mod tests {
     use std::time::Duration;
 
-    use super::{super::middleware::test_support::far, *};
-    use crate::metrics::METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER;
+    use super::*;
+    use crate::{metrics::METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER, rpc::middleware::test_support::far};
 
     const METHOD: &str = METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER;
 

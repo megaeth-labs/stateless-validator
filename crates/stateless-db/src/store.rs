@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use alloy_primitives::{B256, BlockHash, BlockNumber, map::HashMap};
-use redb::{Database, ReadableDatabase, ReadableTable};
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use revm::state::Bytecode;
 use stateless_core::{
     DivergenceLookups,
@@ -37,38 +37,41 @@ pub struct ValidatedChain {
     pub validated: Option<BlockMeta>,
 }
 
+/// Chain retention and rollback policy chosen when opening a [`RedbStore`].
+enum ChainPolicy {
+    /// Inline `CANONICAL_CHAIN` pruning to `max_chain_length` and anchor-guarded rewinds.
+    Validated { max_chain_length: u64 },
+    /// External pruning (via [`RedbStore::prune_canonical_chain_below`]) and unguarded truncation.
+    Unbounded,
+}
+
 /// Shared redb-backed core store owning `ANCHOR_BLOCK`, `CANONICAL_CHAIN`, and `CONTRACTS`.
 ///
 /// Configured at construction for either:
 /// - **Validated mode** ([`Self::open_validated`]): inline pruning in `advance_chain` to
 ///   `max_chain_length` and anchor-guarded rewinds in `rollback_chain` (used by `ValidatorDB`).
 /// - **Unbounded mode** ([`Self::open_unbounded`]): no inline pruning (retention managed separately
-///   via [`Self::prune_canonical_chain_in`]) and simple truncation in `rollback_chain` (used by
+///   via [`Self::prune_canonical_chain_below`]) and simple truncation in `rollback_chain` (used by
 ///   `ServerDB`).
 pub struct RedbStore {
     database: Database,
-    max_chain_length: Option<u64>,
-    anchor_guarded_rollback: bool,
+    policy: ChainPolicy,
 }
 
 impl RedbStore {
     /// Opens or creates a store with inline `CANONICAL_CHAIN` pruning and anchor-guarded
     /// rollbacks (the validator policy).
     pub fn open_validated(path: impl AsRef<Path>, max_chain_length: u64) -> StoreResult<Self> {
-        Self::open(path, Some(max_chain_length), true)
+        Self::open(path, ChainPolicy::Validated { max_chain_length })
     }
 
     /// Opens or creates a store with external pruning and unguarded rollbacks (the trace-server
     /// policy).
     pub fn open_unbounded(path: impl AsRef<Path>) -> StoreResult<Self> {
-        Self::open(path, None, false)
+        Self::open(path, ChainPolicy::Unbounded)
     }
 
-    fn open(
-        path: impl AsRef<Path>,
-        max_chain_length: Option<u64>,
-        anchor_guarded_rollback: bool,
-    ) -> StoreResult<Self> {
+    fn open(path: impl AsRef<Path>, policy: ChainPolicy) -> StoreResult<Self> {
         let database = Database::create(path).store_err()?;
         let write_txn = database.begin_write().store_err()?;
         {
@@ -77,7 +80,7 @@ impl RedbStore {
             let _ = write_txn.open_table(CONTRACTS).store_err()?;
         }
         write_txn.commit().store_err()?;
-        Ok(Self { database, max_chain_length, anchor_guarded_rollback })
+        Ok(Self { database, policy })
     }
 
     /// Begins a read transaction on the underlying redb database (for binary-specific tables).
@@ -97,7 +100,7 @@ impl RedbStore {
     /// while nothing has been validated above it (the anchor's row is the chain's first row),
     /// which reads as `None`.
     pub fn validated_chain(&self) -> StoreResult<ValidatedChain> {
-        let read_txn = self.database.begin_read().store_err()?;
+        let read_txn = self.begin_read()?;
         let anchor = anchor_in(&read_txn)?;
         let validated = canonical_tip_in(&read_txn)?.filter(|tip| {
             anchor.as_ref().is_some_and(|anchor| tip.block_number > anchor.block_number)
@@ -105,34 +108,15 @@ impl RedbStore {
         Ok(ValidatedChain { anchor, validated })
     }
 
-    /// Removes `CANONICAL_CHAIN` rows for `block_numbers` plus any remaining rows strictly below
-    /// `before_block`, participating in the caller's write transaction so external pruners keep
-    /// `CANONICAL_CHAIN` and binary-specific tables consistent in one atomic commit.
-    pub fn prune_canonical_chain_in(
+    /// Removes every `CANONICAL_CHAIN` row strictly below `before_block` (so the chain window
+    /// stays contiguous-from-its-first-row), inside the caller's write transaction so external
+    /// pruners keep `CANONICAL_CHAIN` and binary-specific tables consistent in one atomic commit.
+    pub fn prune_canonical_chain_below(
         write_txn: &redb::WriteTransaction,
         before_block: BlockNumber,
-        block_numbers: impl IntoIterator<Item = BlockNumber>,
     ) -> StoreResult<()> {
-        let mut canonical_chain = write_txn.open_table(CANONICAL_CHAIN).store_err()?;
-        for block_number in block_numbers {
-            canonical_chain.remove(block_number).store_err()?;
-        }
-        // Remove orphaned CANONICAL_CHAIN entries strictly below `before_block`, so the chain
-        // window stays contiguous-from-its-first-row.
-        loop {
-            let block_number = match canonical_chain.first().store_err()? {
-                Some((k, _)) => {
-                    let n = k.value();
-                    if n >= before_block {
-                        break;
-                    }
-                    n
-                }
-                None => break,
-            };
-            canonical_chain.remove(block_number).store_err()?;
-        }
-        Ok(())
+        let mut chain = write_txn.open_table(CANONICAL_CHAIN).store_err()?;
+        chain.retain_in(..before_block, |_, _| false).store_err()
     }
 
     /// Rewinds the validated chain to `to_block` in one write transaction: every `CANONICAL_CHAIN`
@@ -145,7 +129,7 @@ impl RedbStore {
     /// reach, has no row to rewind to and is refused as [`StoreError::Corrupt`] with nothing
     /// written.
     fn rewind_validated_chain(&self, to_block: BlockNumber) -> StoreResult<()> {
-        let write_txn = self.database.begin_write().store_err()?;
+        let write_txn = self.begin_write()?;
         {
             let anchor = anchor_row(&write_txn.open_table(ANCHOR_BLOCK).store_err()?)?;
             let anchor = anchor.ok_or_else(|| {
@@ -178,7 +162,7 @@ impl RedbStore {
 
     /// Removes all `CANONICAL_CHAIN` entries strictly above `to_block`.
     fn truncate_chain(&self, to_block: BlockNumber) -> StoreResult<()> {
-        let write_txn = self.database.begin_write().store_err()?;
+        let write_txn = self.begin_write()?;
         {
             let mut chain = write_txn.open_table(CANONICAL_CHAIN).store_err()?;
             chain.retain_in((to_block + 1).., |_, _| false).store_err()?;
@@ -198,7 +182,7 @@ impl ContractStore for RedbStore {
     /// so such rows degrade to a one-time re-fetch instead of halting the node. Storage-engine
     /// errors still propagate.
     fn get_contracts(&self, hashes: &[B256]) -> StoreResult<ContractLookup> {
-        let read_txn = self.database.begin_read().store_err()?;
+        let read_txn = self.begin_read()?;
         let Some(table) = open_read_table(&read_txn, CONTRACTS)? else {
             return Ok((HashMap::default(), hashes.to_vec()));
         };
@@ -247,7 +231,7 @@ impl ContractStore for RedbStore {
         if codes.is_empty() {
             return Ok(());
         }
-        let write_txn = self.database.begin_write().store_err()?;
+        let write_txn = self.begin_write()?;
         {
             let mut table = write_txn.open_table(CONTRACTS).store_err()?;
             for (hash, bytecode) in codes {
@@ -267,30 +251,28 @@ impl ContractStore for RedbStore {
 
 impl ChainStore for RedbStore {
     fn get_canonical_tip(&self) -> StoreResult<Option<BlockMeta>> {
-        canonical_tip_in(&self.database.begin_read().store_err()?)
+        canonical_tip_in(&self.begin_read()?)
     }
 
     fn get_anchor(&self) -> StoreResult<Option<BlockMeta>> {
-        anchor_in(&self.database.begin_read().store_err()?)
+        anchor_in(&self.begin_read()?)
     }
 
     fn advance_chain(&self, blocks: &[BlockMeta]) -> StoreResult<()> {
-        use redb::ReadableTableMetadata;
-
         if blocks.is_empty() {
             return Ok(());
         }
-        let write_txn = self.database.begin_write().store_err()?;
+        let write_txn = self.begin_write()?;
         {
             let mut chain = write_txn.open_table(CANONICAL_CHAIN).store_err()?;
             for block in blocks {
                 insert_chain_row(&mut chain, block)?;
             }
 
-            if let Some(max_len) = self.max_chain_length {
+            if let ChainPolicy::Validated { max_chain_length } = self.policy {
                 let len = chain.len().store_err()?;
-                if len > max_len {
-                    let excess = len - max_len;
+                if len > max_chain_length {
+                    let excess = len - max_chain_length;
                     let to_remove: Vec<u64> = chain
                         .iter()
                         .store_err()?
@@ -309,7 +291,7 @@ impl ChainStore for RedbStore {
     }
 
     fn get_block_hash(&self, block_number: BlockNumber) -> StoreResult<Option<BlockHash>> {
-        let read_txn = self.database.begin_read().store_err()?;
+        let read_txn = self.begin_read()?;
         let Some(chain) = open_read_table(&read_txn, CANONICAL_CHAIN)? else {
             return Ok(None);
         };
@@ -317,15 +299,14 @@ impl ChainStore for RedbStore {
     }
 
     fn rollback_chain(&self, to_block: BlockNumber) -> StoreResult<()> {
-        if self.anchor_guarded_rollback {
-            self.rewind_validated_chain(to_block)
-        } else {
-            self.truncate_chain(to_block)
+        match self.policy {
+            ChainPolicy::Validated { .. } => self.rewind_validated_chain(to_block),
+            ChainPolicy::Unbounded => self.truncate_chain(to_block),
         }
     }
 
     fn reset_to_anchor(&self, anchor: &BlockMeta) -> StoreResult<()> {
-        let write_txn = self.database.begin_write().store_err()?;
+        let write_txn = self.begin_write()?;
         {
             let mut anchor_table = write_txn.open_table(ANCHOR_BLOCK).store_err()?;
             anchor_table.insert("anchor", block_meta_to_tuple(anchor)).store_err()?;
@@ -345,7 +326,7 @@ impl DivergenceLookups for RedbStore {
     }
 
     fn get_earliest(&self) -> StoreResult<Option<(BlockNumber, BlockHash)>> {
-        let read_txn = self.database.begin_read().store_err()?;
+        let read_txn = self.begin_read()?;
         let Some(chain) = open_read_table(&read_txn, CANONICAL_CHAIN)? else {
             return Ok(None);
         };

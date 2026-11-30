@@ -1290,7 +1290,7 @@ mod tests {
             .acquire_execution(
                 METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
                 crate::response_cache::TraceWeight::Normal,
-                super::super::middleware::test_support::far(),
+                crate::rpc::middleware::test_support::far(),
             )
             .await
             .expect("the test holds the gate's only permit");
@@ -1312,7 +1312,7 @@ mod tests {
             .acquire_execution(
                 METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
                 crate::response_cache::TraceWeight::Normal,
-                super::super::middleware::test_support::far(),
+                crate::rpc::middleware::test_support::far(),
             )
             .await
             .expect("the test holds the gate's only permit");
@@ -1323,8 +1323,8 @@ mod tests {
             .trace_block_by_hash(B256::from([3u8; 32]), None)
             .await
             .expect_err("no permit is available and none will be");
-        assert_eq!(err.code(), super::super::admission::QUEUE_FULL_CODE);
-        assert_eq!(err.message(), super::super::admission::QUEUE_FULL_MESSAGE);
+        assert_eq!(err.code(), crate::rpc::admission::QUEUE_FULL_CODE);
+        assert_eq!(err.message(), crate::rpc::admission::QUEUE_FULL_MESSAGE);
         assert!(started.elapsed() < Duration::from_secs(5), "refused promptly, not timed out");
     }
 

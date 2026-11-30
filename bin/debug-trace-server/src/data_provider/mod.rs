@@ -1483,7 +1483,7 @@ impl ContractStore for NoopContractStore {
     }
 }
 
-/// Test fixtures shared with `rpc::service`, `block_data_cache`, and
+/// Test fixtures shared with `chain_sync`, `rpc::service`, and
 /// `tracing_executor` unit tests; the [`BlockStore`] stub lives in
 /// `server_db::test_support`, next to the trait.
 #[cfg(test)]
