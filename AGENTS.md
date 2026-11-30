@@ -38,7 +38,7 @@ The project uses nightly `2026-04-23` toolchain (edition 2024, rust-version 1.94
 | Crate                  | Path                          | Purpose                                                                                                                                                                                  |
 | ---------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `stateless-core`       | `crates/stateless-core`       | Storage traits, pipeline, EVM execution, SALT witness handling, chain spec, error types                                                                                                  |
-| `stateless-db`         | `crates/stateless-db`         | redb-backed persistence: table definitions, read/write helpers, `ContractCache`                                                                                                          |
+| `stateless-db`         | `crates/stateless-db`         | redb-backed persistence: `RedbStore` (shared chain/contract core), serialization, `ContractCache`                                                                                        |
 | `stateless-common`     | `crates/stateless-common`     | RPC client, metrics/logging utilities, witness size estimation, the block-list file format both `--block-list` and `--blocks-file` read (`block_list`), and tmp+rename file writes (`atomic_write`) |
 | `stateless-test-utils` | `crates/stateless-test-utils` | Test fixtures (blocks, witnesses, contracts) and env-var lock for integration tests                                                                                                      |
 | `stateless-r2`         | `crates/stateless-r2`         | Shared R2 witness primitives: SigV4 signer, object-key layout, endpoint parsing, signed PUT, and the retrying witness-object GET fetcher over either the signed S3 API or an unsigned Cloudflare custom domain; consumed by mega-reth's uploaders (write) and the R2 witness sources of the validator, the trace server and `coverage-replayer` (read) |
@@ -74,7 +74,7 @@ Every report sent is counted by outcome on `validated_chain_reports_total{outcom
 ### Database
 
 The validator and trace server each own a `redb`-backed database (`ValidatorDB` and `ServerDB`, living in their respective binaries).
-The shared persistence layer — table definitions, read/write helpers, serialization, and `ContractCache` — lives in the `stateless-db` crate.
+The shared persistence layer — `RedbStore` (owning `ANCHOR_BLOCK`, `CANONICAL_CHAIN`, `CONTRACTS` and implementing `ChainStore`/`ContractStore`/`DivergenceLookups`), bincode+lz4 serialization, and `ContractCache` — lives in the `stateless-db` crate.
 `stateless-core::db` defines only the genuinely-shared storage traits (`ContractStore`, `ChainStore`) plus the `StoreError` / `StoreResult` they return.
 Scenario-specific storage lives in the owning binary rather than in core: genesis persistence is inherent on `ValidatorDB`, and block/witness storage with history pruning sits behind a bin-local `BlockStore` trait in the trace server.
 The pipeline owns the reorg seams: `DivergenceLookups` (the bisection contract) and `ReorgResolver` (which decides the rollback floor) live in `stateless-core::pipeline`.
@@ -208,19 +208,21 @@ The background chain-sync prefetch routes by freshness against the last observed
 | `crates/stateless-core/src/evm_database.rs`                                                    | WitnessDatabase implementing `revm::DatabaseRef`                                     |
 | `crates/stateless-core/src/db.rs`                                                              | Shared storage traits (`ContractStore`, `ChainStore`) + `StoreError` / `StoreResult` |
 | `crates/stateless-core/src/withdrawals.rs`                                                     | Withdrawal MPT witness verification (witness linearized into `alloy_trie::HashBuilder`)                                       |
-| `crates/stateless-db/src/{lib,tables,helpers,serialize,cache}.rs`                              | Shared redb tables, helpers, serialization, and `ContractCache`                      |
-| `crates/stateless-common/src/rpc_client.rs`                                                    | RPC client for blocks, witnesses, and bytecode                                       |
+| `crates/stateless-db/src/{lib,store,tables,serialize,cache}.rs`                                | Shared `RedbStore` core, serialization, and `ContractCache`                          |
+| `crates/stateless-common/src/rpc_client/{mod,tests}.rs`                                        | RPC client for blocks, witnesses, and bytecode                                       |
 | `crates/stateless-common/src/metrics.rs`                                                       | RpcMethod, RpcMetrics, RpcClientConfig                                               |
 | `bin/stateless-validator/src/{main,app,runner,chain_sync,validator_db,metrics}.rs`             | Thin entry, CLI/startup wiring, pipeline+reporter, fetcher/processor, DB             |
 | `bin/stateless-validator/src/anchor.rs`                                                        | Anchor flags at startup (`--start-block` / `--force-anchor`), `ValidatorReorgResolver` |
 | `bin/stateless-validator/src/replay.rs`                                                        | `--block-list` mode: bounded fetch + validate of a sparse block set, results/retry files (the list format is `stateless_common::block_list`) |
+| `bin/debug-trace-server/src/cli.rs`                                                            | CLI arguments, defaults, and startup flag validation                                 |
 | `bin/debug-trace-server/src/chain_sync.rs`                                                     | TraceFetcher, TraceProcessor, TraceHooks                                             |
-| `bin/debug-trace-server/src/rpc_service.rs`                                                    | RPC method definitions and handlers                                                  |
-| `bin/debug-trace-server/src/rpc_middleware.rs`                                                 | Concurrent execution of inbound JSON-RPC batch entries                               |
-| `bin/debug-trace-server/src/data_provider.rs`                                                  | Block data fetching with single-flight coalescing                                    |
-| `bin/debug-trace-server/src/block_data_cache.rs`                                               | Bounded in-memory `BlockData` cache keyed by block hash                              |
-| `bin/debug-trace-server/src/admission.rs`                                                      | Inbound admission gate: resizable FIFO limiter, guards, `RpcServiceT` layer          |
-| `bin/debug-trace-server/src/admin.rs`                                                          | Loopback-only `admin_*` listener for retuning the gate at runtime                    |
+| `bin/debug-trace-server/src/middleware/{mod,body_metrics,compression,response_size,timing}.rs` | HTTP middleware stack (body metrics, compression, response size, CPU timing)         |
+| `bin/debug-trace-server/src/rpc/service.rs`                                                    | RPC method definitions and handlers                                                  |
+| `bin/debug-trace-server/src/rpc/middleware.rs`                                                 | Concurrent execution of inbound JSON-RPC batch entries                               |
+| `bin/debug-trace-server/src/data_provider/{mod,test_support,tests}.rs`                         | Block data fetching with single-flight coalescing                                    |
+| `bin/debug-trace-server/src/block_data_cache.rs`                                               | `BlockData` and bounded in-memory cache keyed by block hash                          |
+| `bin/debug-trace-server/src/rpc/admission.rs`                                                  | Inbound admission gate: resizable FIFO limiter, guards, `RpcServiceT` layer          |
+| `bin/debug-trace-server/src/rpc/admin.rs`                                                      | Loopback-only `admin_*` listener for retuning the gate at runtime                    |
 | `bin/debug-trace-server/src/r2_witness.rs`                                                     | Direct-from-R2 witness source (light decode, deadline-aware)                         |
 | `bin/debug-trace-server/src/server_db.rs`                                                      | Defines + implements the bin-local `BlockStore` trait (backed by `stateless-db`)     |
 
