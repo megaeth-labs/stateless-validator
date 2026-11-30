@@ -29,7 +29,16 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features
 cargo clippy -p coverage-replayer --all-targets --all-features -- --cfg coverage_replayer_instrumented
 cargo sort --check --workspace --grouped --order package,workspace,lints,profile,bin,benches,dependencies,dev-dependencies,features
+deslop-please
+deslop-please --all-features
+deslop-please --no-default-features
+RUSTFLAGS="--cfg coverage_replayer_instrumented" deslop-please --all-features
 ```
+
+Architectural lints enforced by [`deslop-please`](https://github.com/deterministic-machines/deslop-please) run in CI without an allowlist. Fix flagged issues from first principles rather than mechanical moves:
+- `module-cycle` & `tangle`: decide the intended layer of abstraction and make dependencies one-way.
+- `field-leak` & `shallow-module`: hide internal state and boilerplate behind a deep module with a narrow interface, fixing leaks holistically.
+- `wide-directory` & `long-file`: group cohesive submodules into directories and split distinct responsibilities or large unit-test suites into their own files.
 
 The project uses nightly `2026-04-23` toolchain (edition 2024, rust-version 1.94).
 
