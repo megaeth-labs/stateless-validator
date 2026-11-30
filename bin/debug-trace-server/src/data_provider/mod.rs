@@ -1056,8 +1056,8 @@ fn shared_to_result(
 /// 2. The witness arrives as a `LightWitness` already (zero-validation light decode).
 /// 3. Extract code hashes from witness and fetch contract bytecodes (shares `deadline`).
 /// 4. Assemble the [`BlockData`] shared by every request for this block; [`BlockData::new`] wraps
-///    the witness in its execution form ([`LightWitnessExecutor`]), building its direct-lookup
-///    table once.
+///    the witness in its execution form ([`stateless_core::LightWitnessExecutor`]), building its
+///    direct-lookup table once.
 // One call site, and `.shared()` requires owned handles (see above) — a params struct would add
 // a type to keep in sync without encapsulating anything.
 #[allow(clippy::too_many_arguments)]
