@@ -281,6 +281,10 @@ fn help_hides_r2_secret_values() {
 /// rolling the pipeline back to the anchor each round and looping forever.
 #[test]
 fn canonical_chain_max_length_rejects_zero() {
+    // Parsing reads the environment (every flag has an env var), so hold the lock for the
+    // whole test: another test setting `STATELESS_VALIDATOR_FORCE_ANCHOR` or
+    // `STATELESS_VALIDATOR_START_BLOCK` concurrently would otherwise change these parses.
+    let guard = stateless_test_utils::env::env_lock();
     let parse =
         |extra: &[&str]| CommandLineArgs::try_parse_checked_from(BASE_ARGS.iter().chain(extra));
 
@@ -291,7 +295,6 @@ fn canonical_chain_max_length_rejects_zero() {
     );
     assert!(parse(&["--canonical-chain-max-length", "0"]).is_err());
 
-    let guard = stateless_test_utils::env::env_lock();
     let from_env_zero = stateless_test_utils::env::with_env_var(
         &guard,
         "STATELESS_VALIDATOR_CANONICAL_CHAIN_MAX_LENGTH",
