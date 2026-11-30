@@ -33,9 +33,9 @@ use jsonrpsee::{
 use serde::Serialize;
 use tracing::{info, warn};
 
-use crate::{
+use super::{
     admission::{AdmissionLimiter, Limit, check_capacity_covers_batch},
-    rpc_service::invalid_params_err,
+    service::invalid_params_err,
 };
 
 /// A snapshot of the gate: what it is enforcing, and what it currently holds.
@@ -235,7 +235,7 @@ mod tests {
     use super::*;
     use crate::{
         response_cache::TraceWeight,
-        rpc_middleware::test_support::{far, post_raw},
+        rpc::middleware::test_support::{far, post_raw},
     };
 
     const BATCH_ITEM_CONCURRENCY: u64 = 16;

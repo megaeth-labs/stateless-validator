@@ -10,25 +10,20 @@ use std::path::Path;
 
 use alloy_genesis::Genesis;
 use alloy_primitives::{B256, BlockHash, BlockNumber, map::HashMap};
-use redb::ReadableDatabase;
+use redb::TableDefinition;
 use revm::state::Bytecode;
 use stateless_core::{
     DivergenceLookups,
     db::{BlockMeta, ChainStore, ContractStore, StoreResult, StoreResultExt},
 };
-use stateless_db::{
-    ANCHOR_BLOCK, CANONICAL_CHAIN, CONTRACTS, DEFAULT_MAX_CHAIN_LENGTH, Database, GENESIS_CONFIG,
-    ValidatedChain, read_anchor, read_block_hash, read_canonical_tip, read_contracts,
-    read_earliest_block, read_validated_chain, write_add_contracts, write_advance_chain,
-    write_reset_to_anchor, write_rewind_validated_chain,
-};
+use stateless_db::{DEFAULT_MAX_CHAIN_LENGTH, RedbStore, ValidatedChain};
+
+/// Genesis configuration (write-once). Singleton key "genesis", Value: JSON bytes.
+const GENESIS_CONFIG: TableDefinition<&str, Vec<u8>> = TableDefinition::new("genesis_config");
 
 /// Minimal persistent storage backed by redb.
 pub struct ValidatorDB {
-    database: Database,
-    /// Soft cap on the number of rows retained in `CANONICAL_CHAIN`. Oldest rows are pruned
-    /// inline during `advance_chain` when the table exceeds this.
-    max_chain_length: u64,
+    store: RedbStore,
 }
 
 impl ValidatorDB {
@@ -45,29 +40,26 @@ impl ValidatorDB {
         db_path: impl AsRef<Path>,
         max_chain_length: u64,
     ) -> StoreResult<Self> {
-        let database = Database::create(db_path).store_err()?;
+        let store = RedbStore::open_validated(db_path, max_chain_length)?;
 
-        // Initialize all tables
-        let write_txn = database.begin_write().store_err()?;
+        // Initialize the validator-specific genesis table.
+        let write_txn = store.begin_write()?;
         {
-            let _ = write_txn.open_table(ANCHOR_BLOCK).store_err()?;
-            let _ = write_txn.open_table(CONTRACTS).store_err()?;
             let _ = write_txn.open_table(GENESIS_CONFIG).store_err()?;
-            let _ = write_txn.open_table(CANONICAL_CHAIN).store_err()?;
         }
         write_txn.commit().store_err()?;
 
-        Ok(Self { database, max_chain_length })
+        Ok(Self { store })
     }
 }
 
 impl ContractStore for ValidatorDB {
     fn get_contracts(&self, hashes: &[B256]) -> StoreResult<(HashMap<B256, Bytecode>, Vec<B256>)> {
-        read_contracts(&self.database, hashes)
+        self.store.get_contracts(hashes)
     }
 
     fn add_contracts(&self, codes: &[(B256, Bytecode)]) -> StoreResult<()> {
-        write_add_contracts(&self.database, codes)
+        self.store.add_contracts(codes)
     }
 }
 
@@ -77,7 +69,7 @@ impl ValidatorDB {
     /// a shared trait.
     pub fn store_genesis(&self, genesis: &Genesis) -> StoreResult<()> {
         let json_bytes = serde_json::to_vec(genesis).store_err()?;
-        let write_txn = self.database.begin_write().store_err()?;
+        let write_txn = self.store.begin_write()?;
         {
             let mut table = write_txn.open_table(GENESIS_CONFIG).store_err()?;
             table.insert("genesis", json_bytes).store_err()?;
@@ -89,12 +81,12 @@ impl ValidatorDB {
     /// The validated chain `(anchor, validated]`, both ends from one snapshot: what the reporter
     /// sends upstream and what startup checks the anchor flags against.
     pub fn validated_chain(&self) -> StoreResult<ValidatedChain> {
-        read_validated_chain(&self.database)
+        self.store.validated_chain()
     }
 
     /// Load the persisted genesis config, if any.
     pub fn load_genesis(&self) -> StoreResult<Option<Genesis>> {
-        let read_txn = self.database.begin_read().store_err()?;
+        let read_txn = self.store.begin_read()?;
         let table = read_txn.open_table(GENESIS_CONFIG).store_err()?;
         match table.get("genesis").store_err()? {
             Some(data) => {
@@ -109,44 +101,41 @@ impl ValidatorDB {
 
 impl ChainStore for ValidatorDB {
     fn get_canonical_tip(&self) -> StoreResult<Option<BlockMeta>> {
-        read_canonical_tip(&self.database)
+        self.store.get_canonical_tip()
     }
 
     fn get_anchor(&self) -> StoreResult<Option<BlockMeta>> {
-        read_anchor(&self.database)
+        self.store.get_anchor()
     }
 
     fn advance_chain(&self, blocks: &[BlockMeta]) -> StoreResult<()> {
-        // Delegate to the shared helper; validator applies its retention cap inline,
-        // so the helper does the pruning in the same write transaction as the insert.
-        write_advance_chain(&self.database, blocks, Some(self.max_chain_length))
+        self.store.advance_chain(blocks)
     }
 
     fn get_block_hash(&self, block_number: BlockNumber) -> StoreResult<Option<BlockHash>> {
-        read_block_hash(&self.database, block_number)
+        self.store.get_block_hash(block_number)
     }
 
-    /// Rewinds the validated chain to `to_block`, never below the anchor; see
-    /// [`write_rewind_validated_chain`]. The anchor is a valid target even after its row was
-    /// pruned, which is how a reorg below the retained window but above the anchor restarts
-    /// validation from the anchor (`ValidatorReorgResolver`).
+    /// Rewinds the validated chain to `to_block`, never below the anchor; see [`RedbStore`].
+    /// The anchor is a valid target even after its row was pruned, which is how a reorg below
+    /// the retained window but above the anchor restarts validation from the anchor
+    /// (`ValidatorReorgResolver`).
     fn rollback_chain(&self, to_block: BlockNumber) -> StoreResult<()> {
-        write_rewind_validated_chain(&self.database, to_block)
+        self.store.rollback_chain(to_block)
     }
 
     fn reset_to_anchor(&self, anchor: &BlockMeta) -> StoreResult<()> {
-        write_reset_to_anchor(&self.database, anchor)
+        self.store.reset_to_anchor(anchor)
     }
 }
 
 impl DivergenceLookups for ValidatorDB {
     fn get_hash(&self, block_number: BlockNumber) -> StoreResult<Option<BlockHash>> {
-        // Same as the canonical block-hash read; delegate so the two can't drift.
-        ChainStore::get_block_hash(self, block_number)
+        self.store.get_hash(block_number)
     }
 
     fn get_earliest(&self) -> StoreResult<Option<(BlockNumber, BlockHash)>> {
-        read_earliest_block(&self.database)
+        self.store.get_earliest()
     }
 }
 

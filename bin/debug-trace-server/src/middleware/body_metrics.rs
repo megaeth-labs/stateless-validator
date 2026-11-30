@@ -23,7 +23,8 @@ use http_body::{Body, Frame, SizeHint};
 use pin_project_lite::pin_project;
 use tower::{Layer, Service};
 
-use crate::{metrics::BodyMetrics, timing::thread_cpu_time};
+use super::timing::thread_cpu_time;
+use crate::metrics::BodyMetrics;
 
 /// Tower layer that creates [`BodyMetricsService`] instances.
 #[derive(Debug, Clone, Copy, Default)]

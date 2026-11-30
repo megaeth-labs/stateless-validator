@@ -1,12 +1,8 @@
 //! Serialization helpers for redb-stored data.
 //!
-//! Two formats are used:
-//! - `encode_to_vec` / `decode_from_slice`: bincode standard + lz4 compression with a marker byte,
-//!   for contracts and light witnesses.
-//! - `encode_block_to_vec` / `decode_block_from_slice`: plain JSON for full blocks.
+//! Uses bincode standard + lz4 compression with a version marker byte (`encode_to_vec` /
+//! `decode_from_slice`) for contracts and light witnesses.
 
-use alloy_rpc_types_eth::Block;
-use op_alloy_rpc_types::Transaction;
 use stateless_core::db::{StoreError, StoreResult, StoreResultExt};
 
 /// Marker byte prepended to lz4-compressed bincode data.
@@ -40,17 +36,6 @@ pub fn decode_from_slice<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> StoreR
         bincode::serde::decode_from_slice(&decompressed, bincode::config::standard())
             .map_err(|e| StoreError::Corrupt(format!("bincode decode: {e}")))?;
     Ok(decoded)
-}
-
-/// Serializes Block<Transaction> using JSON.
-pub fn encode_block_to_vec(block: &Block<Transaction>) -> StoreResult<Vec<u8>> {
-    serde_json::to_vec(block).store_err()
-}
-
-/// Deserializes Block<Transaction> from JSON bytes.
-pub fn decode_block_from_slice(bytes: &[u8]) -> StoreResult<Block<Transaction>> {
-    serde_json::from_slice(bytes)
-        .map_err(|e| StoreError::Corrupt(format!("block json decode: {e}")))
 }
 
 #[cfg(test)]

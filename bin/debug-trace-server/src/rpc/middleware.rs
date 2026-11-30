@@ -39,7 +39,7 @@ use tower::Layer;
 
 use crate::{
     metrics::BatchMetrics,
-    timing::{CpuSampled, SpawnedCpuNanos},
+    middleware::timing::{CpuSampled, SpawnedCpuNanos},
 };
 
 /// Default bound on concurrently executing entries of one batch request.
@@ -400,6 +400,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{test_support::*, *};
+    use crate::rpc::admission::{
+        AdmissionLayer, AdmissionLimiter, QUEUE_FULL_CODE, QUEUE_FULL_MESSAGE,
+    };
 
     const SLOW_MS: u64 = 200;
     const SPIN_MS: u64 = 40;
@@ -429,8 +432,8 @@ mod tests {
         // is scheduling-independent) — for CPU-accounting tests.
         module
             .register_async_method("spin", |_, _, _| async {
-                let start = crate::timing::thread_cpu_time();
-                while crate::timing::thread_cpu_time().saturating_sub(start) <
+                let start = crate::middleware::timing::thread_cpu_time();
+                while crate::middleware::timing::thread_cpu_time().saturating_sub(start) <
                     Duration::from_millis(SPIN_MS)
                 {
                     std::hint::black_box(0u64);
@@ -459,12 +462,13 @@ mod tests {
         module: RpcModule<()>,
         concurrency: usize,
         max_response_body_size: usize,
-        limiter: Option<Arc<crate::admission::AdmissionLimiter>>,
+        limiter: Option<Arc<AdmissionLimiter>>,
     ) -> (SocketAddr, ServerHandle) {
         let rpc_middleware = RpcServiceBuilder::new()
             .layer(ConcurrentBatchLayer::new(concurrency, max_response_body_size))
-            .option_layer(limiter.map(crate::admission::AdmissionLayer::new));
-        let http_middleware = tower::ServiceBuilder::new().layer(crate::timing::TimingHeaderLayer);
+            .option_layer(limiter.map(AdmissionLayer::new));
+        let http_middleware =
+            tower::ServiceBuilder::new().layer(crate::middleware::timing::TimingHeaderLayer);
         let server = Server::builder()
             .set_rpc_middleware(rpc_middleware)
             .set_http_middleware(http_middleware)
@@ -595,7 +599,7 @@ mod tests {
             .unwrap();
         let cpu_ns: u64 = resp
             .headers()
-            .get(crate::timing::TIMING_HEADER_NAME)
+            .get(crate::middleware::timing::TIMING_HEADER_NAME)
             .expect("timing header present")
             .to_str()
             .unwrap()
@@ -808,7 +812,7 @@ mod tests {
             .unwrap();
 
         // A gate with no capacity at all: anything that were gated would be shed.
-        let limiter = crate::admission::AdmissionLimiter::new(1, 0, 1);
+        let limiter = AdmissionLimiter::new(1, 0, 1);
         let _held = limiter
             .acquire_execution(
                 crate::metrics::METHOD_TRACE_BLOCK,
@@ -846,7 +850,7 @@ mod tests {
     /// four entries succeeding against a gate with room for one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn batch_entries_are_individually_gated() {
-        let limiter = crate::admission::AdmissionLimiter::new(1, 0, 1);
+        let limiter = AdmissionLimiter::new(1, 0, 1);
         let (addr, _handle) =
             spawn_with_limits(admission_module(), 4, u32::MAX as usize, Some(limiter)).await;
 
@@ -860,10 +864,7 @@ mod tests {
         let entries = response.as_array().expect("a batch answers with an array");
         assert_eq!(entries.len(), 4);
 
-        let shed = entries
-            .iter()
-            .filter(|e| e["error"]["code"] == json!(crate::admission::QUEUE_FULL_CODE))
-            .count();
+        let shed = entries.iter().filter(|e| e["error"]["code"] == json!(QUEUE_FULL_CODE)).count();
         let served = entries.iter().filter(|e| e["result"].is_string()).count();
         assert!(served >= 1, "the gate's one unit of capacity must serve someone: {response}");
         assert!(
@@ -878,7 +879,7 @@ mod tests {
     /// whatever already backs off for the node backs off for us.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shed_response_matches_the_queue_full_contract() {
-        let limiter = crate::admission::AdmissionLimiter::new(1, 0, 1);
+        let limiter = AdmissionLimiter::new(1, 0, 1);
         let (addr, _handle) =
             spawn_with_limits(admission_module(), 4, u32::MAX as usize, Some(limiter)).await;
 
@@ -888,8 +889,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(SLOW_MS / 4)).await;
         let shed = post_raw(addr, call).await;
 
-        assert_eq!(shed["error"]["code"], json!(crate::admission::QUEUE_FULL_CODE));
-        assert_eq!(shed["error"]["message"], json!(crate::admission::QUEUE_FULL_MESSAGE));
+        assert_eq!(shed["error"]["code"], json!(QUEUE_FULL_CODE));
+        assert_eq!(shed["error"]["message"], json!(QUEUE_FULL_MESSAGE));
         assert_eq!(shed["id"], json!(1), "a shed response still answers the request it refused");
         held.await.unwrap();
     }
@@ -902,7 +903,7 @@ mod tests {
     /// exactly when it is needed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn exempt_method_answers_while_shedding() {
-        let limiter = crate::admission::AdmissionLimiter::new(1, 0, 1);
+        let limiter = AdmissionLimiter::new(1, 0, 1);
         let (addr, _handle) =
             spawn_with_limits(admission_module(), 4, u32::MAX as usize, Some(limiter)).await;
 
@@ -942,7 +943,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         metrics::with_local_recorder(&recorder, || {
             rt.block_on(async {
-                let limiter = crate::admission::AdmissionLimiter::new(1, 0, 1);
+                let limiter = AdmissionLimiter::new(1, 0, 1);
                 let (addr, _handle) =
                     spawn_with_limits(admission_module(), 4, u32::MAX as usize, Some(limiter))
                         .await;

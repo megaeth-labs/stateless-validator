@@ -384,7 +384,7 @@ pub async fn run() -> Result<()> {
 
     if args.metrics_enabled {
         let metrics_addr = std::net::SocketAddr::from(([0, 0, 0, 0], args.metrics_port));
-        metrics::init_metrics(metrics_addr)?;
+        metrics::ValidatorMetrics::init(metrics_addr)?;
         info!(port = args.metrics_port, "Metrics enabled");
     } else {
         info!("Metrics disabled");

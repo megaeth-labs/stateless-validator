@@ -164,7 +164,7 @@ async fn validation_reporter(
     stop: CancellationToken,
 ) -> Result<()> {
     info!("Starting validation reporter");
-    metrics::init_validated_chain_reports();
+    metrics::ReportMetrics::init();
     let mut reported = None;
 
     loop {
@@ -202,7 +202,7 @@ async fn validation_reporter(
 /// nothing to report. A refusal — the receiver does not (yet) hold both blocks on its canonical
 /// chain — and a failed call are logged here and settle nothing.
 ///
-/// Every call sent is counted by outcome ([`metrics::on_validated_chain_report`]), since a
+/// Every call sent is counted by outcome ([`metrics::ReportMetrics::record`]), since a
 /// refusal is a successful RPC to the RPC metrics and a receiver that keeps refusing — say, one
 /// that no longer holds the anchor's height — would otherwise show only in the logs.
 async fn report_chain_once(
@@ -256,7 +256,7 @@ async fn report_chain_once(
             ReportOutcome::Failed
         }
     };
-    metrics::on_validated_chain_report(outcome, validated.block_number);
+    metrics::ReportMetrics::record(outcome, validated.block_number);
     outcome == ReportOutcome::Accepted
 }
 

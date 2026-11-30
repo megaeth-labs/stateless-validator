@@ -19,7 +19,7 @@
 //! after the response cache has been consulted.
 //!
 //! Splitting them is not an aesthetic choice; a single gate in the middleware would break
-//! the metrics accounting identity. `CancelGuard` in [`crate::rpc_middleware`] arms on a
+//! the metrics accounting identity. `CancelGuard` in [`crate::rpc::middleware`] arms on a
 //! request's first poll, and today the handler records that request's *arrival*
 //! synchronously in that very same poll, before its first `.await`. Arming and arrival are
 //! therefore atomic. A middleware gate that parked before the handler would sever that: a
@@ -641,7 +641,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{metrics::METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER, rpc_middleware::test_support::far};
+    use crate::{metrics::METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER, rpc::middleware::test_support::far};
 
     const METHOD: &str = METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER;
 
