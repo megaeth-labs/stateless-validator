@@ -18,7 +18,10 @@ use crate::{
 pub trait DivergenceLookups {
     /// Hash for the block at `block_number`, or `None` if it's not in local history.
     fn get_hash(&self, block_number: BlockNumber) -> StoreResult<Option<BlockHash>>;
-    /// The oldest (lowest-number, highest-depth) block still in local history.
+    /// The lowest block from which local history is **hole-free up to the tip**: the
+    /// bisection walks `[earliest, tip]` and treats a missing hash inside that range as
+    /// fatal corruption, so a store that also keeps non-contiguous older records must
+    /// keep them out of this lookup surface.
     fn get_earliest(&self) -> StoreResult<Option<(BlockNumber, BlockHash)>>;
 }
 
@@ -32,7 +35,9 @@ pub trait DivergenceLookups {
 #[derive(Debug, thiserror::Error)]
 pub enum DivergenceError {
     /// Earliest local block doesn't match remote — reorg deeper than our history.
-    /// Requires manual restart with a new `--start-block`.
+    /// Fatal unless the [`ReorgResolver`](crate::pipeline::ReorgResolver) knows a floor below that
+    /// history; otherwise the store must be re-anchored on the current chain, the embedding
+    /// binary's way.
     #[error(
         "Catastrophic reorg: earliest local block {block_number} hash mismatch \
          (local: {local_hash:?}, remote: {remote_hash:?}). Manual restart required."
@@ -40,7 +45,7 @@ pub enum DivergenceError {
     CatastrophicReorg { block_number: BlockNumber, local_hash: BlockHash, remote_hash: BlockHash },
 
     /// A block that should exist locally is missing — database is inconsistent.
-    /// Requires manual restart with a new `--start-block`.
+    /// Fatal: the store must be re-anchored, the embedding binary's way.
     #[error(
         "Local chain corrupt: block {block_number} missing during reorg resolution. \
          Manual restart required."

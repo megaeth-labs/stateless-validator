@@ -11,7 +11,7 @@
 //! - [`evm_database`]: Witness-backed `DatabaseRef` for REVM
 //! - [`db`]: Shared storage traits (`ChainStore`, `ContractStore`); scenario stores are bin-local
 //! - [`data_types`]: SALT key/value encoding utilities
-//! - [`executor`]: Block validation via EVM replay, behind the pluggable `BlockValidator` seam
+//! - [`executor`]: Block validation via EVM replay
 //! - [`pipeline`]: Generic three-stage chain sync pipeline (fetch → process → advance) — requires
 //!   `std` feature
 //! - [`withdrawals`]: MPT witness verification for L2→L1 withdrawals
@@ -23,7 +23,7 @@ extern crate alloc as std;
 
 pub mod chain_spec;
 pub mod light_witness;
-pub use light_witness::{LightWitness, LightWitnessExecutor};
+pub use light_witness::{LightWitness, LightWitnessExecutor, LightWitnessFromSalt};
 pub mod evm_database;
 pub use evm_database::{WitnessDatabase, WitnessDatabaseError, WitnessExternalEnv};
 pub mod db;
@@ -31,11 +31,12 @@ pub use db::{
     BlockMeta, ChainStore, ContractStore, MissingDataKind, StoreError, StoreResult, StoreResultExt,
 };
 pub mod data_types;
-pub use data_types::{PlainKey, PlainValue, iter_code_hashes};
+pub use data_types::{PlainKey, PlainValue, collect_code_hashes, iter_code_hashes};
 pub mod executor;
 pub use executor::{
-    BlockInput, BlockValidator, MegaEvmValidator, ValidationError, ValidationInput,
-    ValidationStats, replay_block, validate_block,
+    BlockInput, BlockValidator, MegaEvmValidator, ParentAnchor, ValidationError, ValidationInput,
+    ValidationOptions, ValidationStats, replay_block, validate_block,
+    validate_block_deriving_updates,
 };
 #[cfg(feature = "std")]
 pub mod pipeline;

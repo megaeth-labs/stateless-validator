@@ -18,8 +18,9 @@ use stateless_core::{
 };
 use stateless_db::{
     ANCHOR_BLOCK, CANONICAL_CHAIN, CONTRACTS, DEFAULT_MAX_CHAIN_LENGTH, Database, GENESIS_CONFIG,
-    read_anchor, read_block_hash, read_canonical_tip, read_contracts, read_earliest_block,
-    write_add_contracts, write_advance_chain, write_reset_to_anchor, write_rollback_chain,
+    ValidatedChain, read_anchor, read_block_hash, read_canonical_tip, read_contracts,
+    read_earliest_block, read_validated_chain, write_add_contracts, write_advance_chain,
+    write_reset_to_anchor, write_rewind_validated_chain,
 };
 
 /// Minimal persistent storage backed by redb.
@@ -58,18 +59,6 @@ impl ValidatorDB {
 
         Ok(Self { database, max_chain_length })
     }
-
-    #[cfg(test)]
-    fn set_anchor_block(&self, tip: &BlockMeta) -> StoreResult<()> {
-        use stateless_db::block_meta_to_tuple;
-        let write_txn = self.database.begin_write().store_err()?;
-        {
-            let mut table = write_txn.open_table(ANCHOR_BLOCK).store_err()?;
-            table.insert("anchor", block_meta_to_tuple(tip)).store_err()?;
-        }
-        write_txn.commit().store_err()?;
-        Ok(())
-    }
 }
 
 impl ContractStore for ValidatorDB {
@@ -95,6 +84,12 @@ impl ValidatorDB {
         }
         write_txn.commit().store_err()?;
         Ok(())
+    }
+
+    /// The validated chain `(anchor, validated]`, both ends from one snapshot: what the reporter
+    /// sends upstream and what startup checks the anchor flags against.
+    pub fn validated_chain(&self) -> StoreResult<ValidatedChain> {
+        read_validated_chain(&self.database)
     }
 
     /// Load the persisted genesis config, if any.
@@ -131,8 +126,12 @@ impl ChainStore for ValidatorDB {
         read_block_hash(&self.database, block_number)
     }
 
+    /// Rewinds the validated chain to `to_block`, never below the anchor; see
+    /// [`write_rewind_validated_chain`]. The anchor is a valid target even after its row was
+    /// pruned, which is how a reorg below the retained window but above the anchor restarts
+    /// validation from the anchor (`ValidatorReorgResolver`).
     fn rollback_chain(&self, to_block: BlockNumber) -> StoreResult<()> {
-        write_rollback_chain(&self.database, to_block)
+        write_rewind_validated_chain(&self.database, to_block)
     }
 
     fn reset_to_anchor(&self, anchor: &BlockMeta) -> StoreResult<()> {
@@ -158,21 +157,7 @@ mod tests {
     use stateless_db::ContractCache;
 
     use super::*;
-
-    fn temp_store() -> (tempfile::TempDir, ValidatorDB) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ValidatorDB::new(dir.path().join("test.redb")).unwrap();
-        (dir, store)
-    }
-
-    fn make_block_meta(number: u64) -> BlockMeta {
-        BlockMeta {
-            block_number: number,
-            block_hash: BlockHash::from([number as u8; 32]),
-            post_state_root: B256::from([(number + 100) as u8; 32]),
-            post_withdrawals_root: B256::from([(number + 200) as u8; 32]),
-        }
-    }
+    use crate::test_support::{make_block_meta, temp_store};
 
     #[test]
     fn test_anchor_block_roundtrip() {
@@ -186,7 +171,7 @@ mod tests {
             post_state_root: B256::from([2u8; 32]),
             post_withdrawals_root: B256::from([3u8; 32]),
         };
-        store.set_anchor_block(&tip).unwrap();
+        store.reset_to_anchor(&tip).unwrap();
 
         let loaded = ChainStore::get_anchor(&store).unwrap().unwrap();
         assert_eq!(loaded, tip);
@@ -220,12 +205,14 @@ mod tests {
     fn test_contracts_roundtrip() {
         let (_dir, store) = temp_store();
 
-        let hash1 = B256::from([1u8; 32]);
-        let hash2 = B256::from([2u8; 32]);
-        let hash3 = B256::from([3u8; 32]);
-
         let bytecode1 = Bytecode::new_raw(alloy_primitives::Bytes::from_static(&[0x60, 0x00]));
         let bytecode2 = Bytecode::new_raw(alloy_primitives::Bytes::from_static(&[0x60, 0x01]));
+
+        // The read path re-checks that stored bytecode hashes back to its key, so
+        // stored entries must be keyed by their real code hashes.
+        let hash1 = bytecode1.hash_slow();
+        let hash2 = bytecode2.hash_slow();
+        let hash3 = B256::from([3u8; 32]);
 
         store.add_contracts(&[(hash1, bytecode1.clone()), (hash2, bytecode2.clone())]).unwrap();
 
@@ -276,8 +263,8 @@ mod tests {
         let (_dir, store) = temp_store();
         let cache = ContractCache::new(Arc::new(store));
 
-        let hash = B256::from([1u8; 32]);
         let bytecode = Bytecode::new_raw(alloy_primitives::Bytes::from_static(&[0x60, 0x00]));
+        let hash = bytecode.hash_slow();
 
         cache.insert(&[(hash, bytecode.clone())]).unwrap();
 
@@ -292,8 +279,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.redb");
 
-        let hash = B256::from([1u8; 32]);
         let bytecode = Bytecode::new_raw(alloy_primitives::Bytes::from_static(&[0x60, 0x00]));
+        // The disk tier re-checks that stored bytecode hashes back to its key, so the
+        // stored entry must be keyed by its real code hash.
+        let hash = bytecode.hash_slow();
 
         {
             let store = ValidatorDB::new(&db_path).unwrap();
@@ -344,6 +333,7 @@ mod tests {
     fn test_rollback_chain() {
         let (_dir, store) = temp_store();
 
+        store.reset_to_anchor(&make_block_meta(9)).unwrap();
         let blocks: Vec<BlockMeta> = (10..=15).map(make_block_meta).collect();
         ChainStore::advance_chain(&store, &blocks).unwrap();
 

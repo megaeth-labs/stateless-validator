@@ -8,12 +8,12 @@ use alloy_hardforks::{EthereumHardfork, EthereumHardforks, ForkCondition, Hardfo
 use alloy_op_hardforks::{OpHardfork, OpHardforks};
 use alloy_primitives::Address;
 use alloy_serde::OtherFields;
-use mega_evm::{HardforkParams, MegaHardfork, MegaHardforks, SequencerRegistryConfig};
+use mega_evm::{
+    HardforkParams, MegaHardfork, MegaHardforks, SequencerRegistryConfig,
+    SequencerRegistryRex6Config,
+};
 use reth_ethereum_forks::ChainHardforks;
 use reth_optimism_chainspec::OpChainSpec;
-
-/// Default blob gas price update fraction for Cancun (from EIP-4844)
-pub const BLOB_GASPRICE_UPDATE_FRACTION: u64 = 3338477;
 
 /// Chain specification for the Optimism network.
 ///
@@ -28,6 +28,11 @@ pub struct ChainSpec {
     ///
     /// `None` for pre-Rex5 chains; `Some(...)` when `rex5Time` is configured.
     pub sequencer_registry_config: Option<SequencerRegistryConfig>,
+    /// Rex6 `SequencerRegistry` rotation-hardening config, parsed from genesis `config` extra
+    /// fields.
+    ///
+    /// `None` for pre-Rex6 chains; `Some(...)` when `rex6Time` is configured.
+    pub sequencer_registry_rex6_config: Option<SequencerRegistryRex6Config>,
 }
 
 impl EthereumHardforks for ChainSpec {
@@ -52,34 +57,65 @@ impl MegaHardforks for ChainSpec {
             MegaHardfork::Rex5 => {
                 self.sequencer_registry_config.as_ref().map(|c| c as &(dyn Any + Send + Sync))
             }
+            MegaHardfork::Rex6 => {
+                self.sequencer_registry_rex6_config.as_ref().map(|c| c as &(dyn Any + Send + Sync))
+            }
             _ => None,
         }
     }
 }
 
 impl ChainSpec {
-    /// Creates a new [`ChainSpec`] from a [`Genesis`].
+    /// Create a new [`ChainSpec`] from a [`Genesis`].
     ///
     /// Ordering rules:
     /// - [`OpChainSpec`] already yields Optimism/Ethereum hardforks in the correct order, so they
     ///   do not require reordering.
-    /// - MegaETH hardforks are extracted from the genesis `extra_fields` and explicitly ordered to
-    ///   match the canonical sequence defined by [`mega_mainnet_hardforks()`]. Any remaining,
-    ///   unknown MegaETH hardforks are preserved and appended after the known ones so nothing is
-    ///   dropped.
+    /// - MegaETH hardforks are extracted from the genesis `extra_fields`;
+    ///   [`MegaethGenesisHardforks::into_vec`] yields them in canonical activation order.
     /// - The MegaETH set is then merged with the Optimism/Ethereum set to build a single
     ///   [`ChainHardforks`] that drives fork activation.
     ///
-    /// When `rex5Time` is configured, the genesis `config` extra fields must also carry the flat
-    /// `rex5InitialSequencer` / `rex5InitialAdmin` addresses; both are validated immediately so a
-    /// misconfigured genesis fails at load rather than at the first Rex5 block.
+    /// Panics if genesis schedules Rex5 (`rex5Time` set) or Rex6 (`rex6Time` set) but the bootstrap
+    /// config is missing or malformed. The bootstrap is conditionally required: dropping the
+    /// failure here would produce a chainspec that loads cleanly today and stalls the chain at
+    /// the fork's activation with `"... active but SequencerRegistry...Config not configured"`.
+    /// Surfacing it at chainspec-load means an operator typo fails fast on node start, before
+    /// any block is ever produced.
+    ///
+    /// Also panics if genesis schedules Rex6 without Rex5, or with Rex5 after it
+    /// (`rex5Time > rex6Time`; equal timestamps are legal — both forks activate together).
+    /// Rex6 depends on the SequencerRegistry that the Rex5 activation deploys, so such a
+    /// schedule would activate Rex6 with no registry in state and stall every block from the
+    /// activation on with `"Rex5 active but SequencerRegistryConfig not configured"` — the
+    /// same late-failure mode the load-time validation above exists to prevent.
     pub fn from_genesis(genesis: Genesis) -> Self {
-        // A malformed `rex5Time` treated as "Rex5 absent" would skip the bootstrap-required
-        // check and diverge from mega-reth at the activation timestamp, so surface parse errors.
+        // A malformed `rex5Time`/`rex6Time` treated as "fork absent" would skip the
+        // bootstrap-required check and diverge from mega-reth at the activation timestamp, so
+        // surface parse errors.
         let megaeth_hardforks = MegaethGenesisHardforks::extract_from(&genesis.config.extra_fields)
             .unwrap_or_else(|err| panic!("malformed MegaETH hardforks in genesis: {err}"));
         let rex5_scheduled = megaeth_hardforks.rex_5_time.is_some();
-        let mut megaeth_hardforks = megaeth_hardforks.into_vec();
+        let rex6_scheduled = megaeth_hardforks.rex_6_time.is_some();
+
+        // Rex6 needs the SequencerRegistry deployed by the Rex5 activation. A partial ladder
+        // (Rex6 without Rex5, or Rex5 after Rex6) would load cleanly and then stall at the
+        // Rex6 activation block, so reject it here. Equal timestamps are fine: both forks
+        // activate together.
+        if rex6_scheduled &&
+            megaeth_hardforks
+                .rex_5_time
+                .zip(megaeth_hardforks.rex_6_time)
+                .is_none_or(|(rex5, rex6)| rex5 > rex6)
+        {
+            panic!(
+                "genesis schedules Rex6 but Rex5 is missing or scheduled after it \
+                 (rex5Time={:?}, rex6Time={:?})",
+                megaeth_hardforks.rex_5_time, megaeth_hardforks.rex_6_time
+            );
+        }
+
+        let megaeth_hardforks = megaeth_hardforks.into_vec();
 
         // Rex5 SequencerRegistry bootstrap, required iff `rex5Time` is scheduled. Parsed from
         // the same flat schema mega-reth uses (`rex5InitialSequencer` / `rex5InitialAdmin` as
@@ -98,6 +134,23 @@ impl ChainSpec {
             None
         };
 
+        // Rex6 `SequencerRegistry` rotation hardening, required iff `rex6Time` is scheduled.
+        // Same flat schema as mega-reth (`rex6MinRotationDelay` as a top-level `config` field).
+        let sequencer_registry_rex6_config = if rex6_scheduled {
+            let parsed = MegaethGenesisSequencerRegistryRex6Config::parse_required_from(
+                &genesis.config.extra_fields,
+            )
+            .unwrap_or_else(|err| {
+                panic!("malformed or missing SequencerRegistryRex6Config in genesis: {err}")
+            });
+            let cfg = parsed.into_config();
+            cfg.validate()
+                .unwrap_or_else(|err| panic!("invalid SequencerRegistryRex6Config: {err}"));
+            Some(cfg)
+        } else {
+            None
+        };
+
         let chain_id = genesis.config.chain_id;
         let op_chain_spec = OpChainSpec::from_genesis(genesis);
 
@@ -109,23 +162,17 @@ impl ChainSpec {
             .map(|(f, b)| (dyn_clone::clone_box(f), b))
             .collect();
 
-        let hardfork_order = mega_mainnet_hardforks();
-        let mut all_hardforks = Vec::with_capacity(op_hardforks.len() + megaeth_hardforks.len());
-        for (order, _) in hardfork_order.forks_iter() {
-            if let Some(mega_hardfork_index) =
-                megaeth_hardforks.iter().position(|(hardfork, _)| **hardfork == *order)
-            {
-                all_hardforks.push(megaeth_hardforks.remove(mega_hardfork_index));
-            }
-        }
-
-        // append the remaining unknown hardforks to ensure we don't filter any out
-        all_hardforks.append(&mut megaeth_hardforks);
-
-        // we merge megaeth_hardforks with op_hardforks
+        // `into_vec` yields the MegaETH hardforks already in canonical activation order,
+        // so the merge is a straight concatenation.
+        let mut all_hardforks = megaeth_hardforks;
         all_hardforks.append(&mut op_hardforks);
 
-        Self { chain_id, hardforks: ChainHardforks::new(all_hardforks), sequencer_registry_config }
+        Self {
+            chain_id,
+            hardforks: ChainHardforks::new(all_hardforks),
+            sequencer_registry_config,
+            sequencer_registry_rex6_config,
+        }
     }
 }
 
@@ -151,6 +198,8 @@ pub struct MegaethGenesisHardforks {
     pub rex_4_time: Option<u64>,
     /// Rex5 hardfork timestamp.
     pub rex_5_time: Option<u64>,
+    /// Rex6 hardfork timestamp.
+    pub rex_6_time: Option<u64>,
 }
 
 impl MegaethGenesisHardforks {
@@ -162,6 +211,14 @@ impl MegaethGenesisHardforks {
     }
 
     /// Convert the MegaETH genesis hardforks into a vector of hardforks and their conditions.
+    ///
+    /// Fork selection never reads this order: mega-evm resolves the active fork through
+    /// [`MegaHardforks::mega_fork_activation`], a name-keyed lookup on [`ChainHardforks`], so
+    /// insertion order cannot change which hardfork params a block gets. What the literal
+    /// must agree with is mega-evm's own [`MegaHardfork`] declaration, in membership and
+    /// order: the chain-spec tests pin it against `MegaHardfork::VARIANTS`, so a fork the
+    /// pinned mega-evm supports cannot go unscheduled unnoticed. Add a new fork here at its
+    /// declaration position, with its genesis field above.
     pub fn into_vec(self) -> Vec<(Box<dyn Hardfork>, ForkCondition)> {
         vec![
             (MegaHardfork::MiniRex.boxed(), self.mini_rex_time.map(ForkCondition::Timestamp)),
@@ -173,6 +230,7 @@ impl MegaethGenesisHardforks {
             (MegaHardfork::Rex3.boxed(), self.rex_3_time.map(ForkCondition::Timestamp)),
             (MegaHardfork::Rex4.boxed(), self.rex_4_time.map(ForkCondition::Timestamp)),
             (MegaHardfork::Rex5.boxed(), self.rex_5_time.map(ForkCondition::Timestamp)),
+            (MegaHardfork::Rex6.boxed(), self.rex_6_time.map(ForkCondition::Timestamp)),
         ]
         .into_iter()
         .filter_map(|(hardfork, condition)| condition.map(|c| (hardfork, c)))
@@ -212,28 +270,64 @@ impl MegaethGenesisSequencerRegistryConfig {
     }
 }
 
-/// Build a fresh `ChainHardforks` describing MegaETH's canonical hardfork sequence.
-pub fn mega_mainnet_hardforks() -> ChainHardforks {
-    ChainHardforks::new(vec![
-        (MegaHardfork::MiniRex.boxed(), ForkCondition::Timestamp(0)),
-        (MegaHardfork::MiniRex1.boxed(), ForkCondition::Timestamp(0)),
-        (MegaHardfork::MiniRex2.boxed(), ForkCondition::Timestamp(0)),
-        (MegaHardfork::Rex.boxed(), ForkCondition::Timestamp(0)),
-        (MegaHardfork::Rex1.boxed(), ForkCondition::Timestamp(0)),
-        (MegaHardfork::Rex2.boxed(), ForkCondition::Timestamp(0)),
-        (MegaHardfork::Rex3.boxed(), ForkCondition::Timestamp(0)),
-        (MegaHardfork::Rex4.boxed(), ForkCondition::Timestamp(0)),
-        (MegaHardfork::Rex5.boxed(), ForkCondition::Timestamp(0)),
-    ])
+/// Optional SequencerRegistryRex6 bootstrap config embedded in genesis extra fields.
+///
+/// Only relevant when Rex6 is enabled.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MegaethGenesisSequencerRegistryRex6Config {
+    /// Minimum rotation delay (governance parameter) for the SequencerRegistry at Rex6 activation.
+    pub rex6_min_rotation_delay: u64,
+}
+
+impl MegaethGenesisSequencerRegistryRex6Config {
+    /// Parse the required SequencerRegistryRex6 bootstrap config from genesis extra fields.
+    ///
+    /// Missing fields and malformed u64 are returned as serde errors. Callers should only
+    /// invoke it after deciding the bootstrap is required, e.g. when `rex6Time` is configured.
+    pub fn parse_required_from(others: &OtherFields) -> serde_json::Result<Self> {
+        others.deserialize_as()
+    }
+
+    /// Convert to the canonical mega-evm [`SequencerRegistryRex6Config`].
+    pub fn into_config(self) -> SequencerRegistryRex6Config {
+        SequencerRegistryRex6Config { rex6_min_rotation_delay: self.rex6_min_rotation_delay }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::string::ToString;
+    use std::{
+        format,
+        string::{String, ToString},
+    };
 
     use alloy_serde::OtherFields;
 
     use super::*;
+
+    /// Inserts a complete, valid Rex5 schedule (`rex5Time` plus both bootstrap seeds) into
+    /// `genesis`, so Rex6 fixtures can build on a well-formed ladder and exercise only the
+    /// Rex6 behavior their names describe.
+    fn schedule_valid_rex5(genesis: &mut Genesis, rex5_time: u64) {
+        genesis.config.extra_fields.insert_value("rex5Time".to_string(), rex5_time).unwrap();
+        genesis
+            .config
+            .extra_fields
+            .insert_value(
+                "rex5InitialSequencer".to_string(),
+                "0x0000000000000000000000000000000000000001",
+            )
+            .unwrap();
+        genesis
+            .config
+            .extra_fields
+            .insert_value(
+                "rex5InitialAdmin".to_string(),
+                "0x0000000000000000000000000000000000000002",
+            )
+            .unwrap();
+    }
 
     #[test]
     fn test_create_from_default_genesis() {
@@ -267,6 +361,56 @@ mod tests {
         assert_eq!(spec.hardforks.fork(MegaHardfork::MiniRex), ForkCondition::Timestamp(3));
     }
 
+    /// Pins [`MegaethGenesisHardforks::into_vec`], end-to-end through `from_genesis`, against
+    /// mega-evm's own `MegaHardfork` declaration: every variant the pinned mega-evm declares
+    /// comes out scheduled, in declaration order. A variant `into_vec` lacks, duplicates, or
+    /// misplaces fails here, whichever end of the ladder it sits at.
+    #[test]
+    fn test_mega_hardforks_iterate_in_activation_order() {
+        let mut genesis = Genesis::default();
+        for (index, fork) in MegaHardfork::VARIANTS.iter().enumerate() {
+            let activation = index as u64 + 1;
+            if *fork == MegaHardfork::Rex5 {
+                // `from_genesis` refuses a scheduled Rex5 without its bootstrap seeds.
+                schedule_valid_rex5(&mut genesis, activation);
+            } else {
+                genesis
+                    .config
+                    .extra_fields
+                    .insert_value(genesis_time_field(*fork), activation)
+                    .unwrap();
+            }
+        }
+        // Likewise required alongside `rex6Time`.
+        genesis.config.extra_fields.insert_value("rex6MinRotationDelay".to_string(), 7200).unwrap();
+        let spec = ChainSpec::from_genesis(genesis);
+
+        let expected: Vec<&str> = MegaHardfork::VARIANTS.iter().map(|fork| fork.name()).collect();
+        // `expected` is the complete MegaETH membership, so filtering by it drops only the
+        // Optimism/Ethereum forks `from_genesis` merges in after the MegaETH ones; a MegaETH
+        // fork `into_vec` omits is missing from `mega_order`, not filtered out of it.
+        let mega_order: Vec<&str> = spec
+            .hardforks
+            .forks_iter()
+            .map(|(hardfork, _)| hardfork.name())
+            .filter(|name| expected.contains(name))
+            .collect();
+        assert_eq!(
+            mega_order, expected,
+            "the scheduled MegaETH forks must match mega-evm's `MegaHardfork` declaration \
+             exactly, in order — a new variant needs its `MegaethGenesisHardforks` field and \
+             its `into_vec` entry at the declaration position; fix those, not this test"
+        );
+    }
+
+    /// The genesis `config` field that schedules `fork`, under the naming every MegaETH fork
+    /// follows: the variant name with its first letter lowercased, plus `Time`
+    /// (`MiniRex1` → `miniRex1Time`).
+    fn genesis_time_field(fork: MegaHardfork) -> String {
+        let (head, tail) = fork.name().split_at(1);
+        format!("{}{tail}Time", head.to_ascii_lowercase())
+    }
+
     #[test]
     fn test_extract_from_json() {
         let genesis_info = r#"
@@ -279,7 +423,8 @@ mod tests {
           "rex2Time": 6,
           "rex3Time": 7,
           "rex4Time": 8,
-          "rex5Time": 9
+          "rex5Time": 9,
+          "rex6Time": 10
         }
         "#;
         let fields = serde_json::from_str::<OtherFields>(genesis_info).unwrap();
@@ -293,6 +438,7 @@ mod tests {
         assert_eq!(hardforks.rex_3_time, Some(7));
         assert_eq!(hardforks.rex_4_time, Some(8));
         assert_eq!(hardforks.rex_5_time, Some(9));
+        assert_eq!(hardforks.rex_6_time, Some(10));
     }
 
     #[test]
@@ -385,6 +531,149 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "malformed MegaETH hardforks in genesis")]
+    fn test_chain_spec_malformed_rex6_time_panics() {
+        let mut genesis = Genesis::default();
+        genesis.config.extra_fields.insert_value("rex6Time".to_string(), "not-a-number").unwrap();
+        let _ = ChainSpec::from_genesis(genesis);
+    }
+
+    #[test]
+    fn test_parse_sequencer_registry_rex6_from_flat_json() {
+        let genesis_info = r#"
+        {
+          "rex6Time": 0,
+          "rex6MinRotationDelay": 7200
+        }
+        "#;
+        let fields = serde_json::from_str::<OtherFields>(genesis_info).unwrap();
+        let parsed =
+            MegaethGenesisSequencerRegistryRex6Config::parse_required_from(&fields).unwrap();
+        assert_eq!(parsed.rex6_min_rotation_delay, 7200);
+    }
+
+    #[test]
+    fn test_chain_spec_carries_rex6_registry_as_fork_params() {
+        let mut genesis = Genesis::default();
+        schedule_valid_rex5(&mut genesis, 0);
+        genesis.config.extra_fields.insert_value("rex6Time".to_string(), 10).unwrap();
+        genesis.config.extra_fields.insert_value("rex6MinRotationDelay".to_string(), 7200).unwrap();
+        let spec = ChainSpec::from_genesis(genesis);
+        let params =
+            spec.fork_params::<SequencerRegistryRex6Config>().expect("Rex6 params present");
+        assert_eq!(params.rex6_min_rotation_delay, 7200);
+        assert_eq!(spec.hardforks.fork(MegaHardfork::Rex6), ForkCondition::Timestamp(10));
+    }
+
+    #[test]
+    fn test_chain_spec_no_rex6_returns_none() {
+        let genesis = Genesis::default();
+        let spec = ChainSpec::from_genesis(genesis);
+        assert!(spec.fork_params::<SequencerRegistryRex6Config>().is_none());
+        assert!(spec.sequencer_registry_rex6_config.is_none());
+    }
+
+    #[test]
+    fn test_chain_spec_rex6_delay_without_time_ignored() {
+        let mut genesis = Genesis::default();
+        genesis.config.extra_fields.insert_value("rex6MinRotationDelay".to_string(), 7200).unwrap();
+        let spec = ChainSpec::from_genesis(genesis);
+        assert_eq!(spec.hardforks.fork(MegaHardfork::Rex6), ForkCondition::Never);
+        assert!(spec.sequencer_registry_rex6_config.is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "malformed or missing SequencerRegistryRex6Config in genesis")]
+    fn test_chain_spec_rex6_without_bootstrap_panics() {
+        let mut genesis = Genesis::default();
+        schedule_valid_rex5(&mut genesis, 0);
+        genesis.config.extra_fields.insert_value("rex6Time".to_string(), 0).unwrap();
+        let _ = ChainSpec::from_genesis(genesis);
+    }
+
+    #[test]
+    #[should_panic(expected = "malformed or missing SequencerRegistryRex6Config in genesis")]
+    fn test_chain_spec_rex6_malformed_delay_panics() {
+        let mut genesis = Genesis::default();
+        schedule_valid_rex5(&mut genesis, 0);
+        genesis.config.extra_fields.insert_value("rex6Time".to_string(), 0).unwrap();
+        genesis
+            .config
+            .extra_fields
+            .insert_value("rex6MinRotationDelay".to_string(), "not-a-number")
+            .unwrap();
+        let _ = ChainSpec::from_genesis(genesis);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid SequencerRegistryRex6Config")]
+    fn test_chain_spec_rex6_zero_delay_panics() {
+        let mut genesis = Genesis::default();
+        schedule_valid_rex5(&mut genesis, 0);
+        genesis.config.extra_fields.insert_value("rex6Time".to_string(), 0).unwrap();
+        genesis.config.extra_fields.insert_value("rex6MinRotationDelay".to_string(), 0).unwrap();
+        let _ = ChainSpec::from_genesis(genesis);
+    }
+
+    /// `from_genesis` must reject a genesis that schedules Rex6 without Rex5: mega-evm's
+    /// `hardfork()` would report REX6 at activation, but the Rex5-gated SequencerRegistry
+    /// deploy never runs, so `resolve_system_address` fails every block from the activation
+    /// on — a permanent stall this load-time check turns into a fail-fast on node start.
+    #[test]
+    #[should_panic(expected = "genesis schedules Rex6 but Rex5 is missing or scheduled after it")]
+    fn test_chain_spec_rex6_without_rex5_panics() {
+        let mut genesis = Genesis::default();
+        genesis.config.extra_fields.insert_value("rex6Time".to_string(), 0).unwrap();
+        genesis.config.extra_fields.insert_value("rex6MinRotationDelay".to_string(), 7200).unwrap();
+        // Intentionally omit rex5Time (and the Rex5 bootstrap).
+        let _ = ChainSpec::from_genesis(genesis);
+    }
+
+    /// Rex5 scheduled after Rex6 is the same hazard as a missing Rex5 — Rex6 activates first
+    /// with no registry deployed — and must fail at load, not at the activation block.
+    #[test]
+    #[should_panic(expected = "genesis schedules Rex6 but Rex5 is missing or scheduled after it")]
+    fn test_chain_spec_rex5_after_rex6_panics() {
+        let mut genesis = Genesis::default();
+        schedule_valid_rex5(&mut genesis, 10);
+        genesis.config.extra_fields.insert_value("rex6Time".to_string(), 5).unwrap();
+        genesis.config.extra_fields.insert_value("rex6MinRotationDelay".to_string(), 7200).unwrap();
+        let _ = ChainSpec::from_genesis(genesis);
+    }
+
+    /// Rex5 and Rex6 at the same timestamp is a legal ladder — both forks activate together.
+    #[test]
+    fn test_chain_spec_rex5_and_rex6_at_same_timestamp_ok() {
+        let mut genesis = Genesis::default();
+        schedule_valid_rex5(&mut genesis, 5);
+        genesis.config.extra_fields.insert_value("rex6Time".to_string(), 5).unwrap();
+        genesis.config.extra_fields.insert_value("rex6MinRotationDelay".to_string(), 7200).unwrap();
+        let spec = ChainSpec::from_genesis(genesis);
+        assert!(spec.fork_params::<SequencerRegistryConfig>().is_some(), "Rex5 config loaded");
+        assert!(spec.fork_params::<SequencerRegistryRex6Config>().is_some(), "Rex6 config loaded");
+    }
+
+    #[test]
+    fn test_chain_spec_rex5_and_rex6_coexist_in_canonical_order() {
+        let mut genesis = Genesis::default();
+        schedule_valid_rex5(&mut genesis, 100);
+        genesis.config.extra_fields.insert_value("rex6Time".to_string(), 200).unwrap();
+        genesis.config.extra_fields.insert_value("rex6MinRotationDelay".to_string(), 7200).unwrap();
+        let spec = ChainSpec::from_genesis(genesis);
+
+        assert_eq!(spec.hardforks.fork(MegaHardfork::Rex5), ForkCondition::Timestamp(100));
+        assert_eq!(spec.hardforks.fork(MegaHardfork::Rex6), ForkCondition::Timestamp(200));
+        assert!(spec.fork_params::<SequencerRegistryConfig>().is_some());
+        assert!(spec.fork_params::<SequencerRegistryRex6Config>().is_some());
+
+        // Rex6 must sort after Rex5 in the merged canonical ordering.
+        let names: Vec<_> = spec.hardforks.forks_iter().map(|(f, _)| f.name()).collect();
+        let rex5_pos = names.iter().position(|n| *n == MegaHardfork::Rex5.name()).unwrap();
+        let rex6_pos = names.iter().position(|n| *n == MegaHardfork::Rex6.name()).unwrap();
+        assert!(rex5_pos < rex6_pos, "Rex6 must come after Rex5 in the hardfork order");
+    }
+
+    #[test]
     #[should_panic(expected = "invalid SequencerRegistryConfig")]
     fn test_chain_spec_zero_admin_panics() {
         let mut genesis = Genesis::default();
@@ -406,5 +695,48 @@ mod tests {
             )
             .unwrap();
         let _ = ChainSpec::from_genesis(genesis);
+    }
+
+    /// Every fork the pinned mega-evm declares (`MegaHardfork::VARIANTS`) must be scheduled by
+    /// the shipped mainnet genesis file, minus an explicit not-yet-scheduled allowlist.
+    ///
+    /// The schema tests above all run on synthetic genesis JSON, so none of them can notice
+    /// the shipped data file missing a fork — the shape of a real production failure: the
+    /// pinned mega-evm already supports the fork, genesis never schedules it, chain-spec
+    /// loading stays green, and every block past the activation timestamp fails to replay.
+    /// A mega-evm bump that brings a new fork without its genesis field fails here at test
+    /// time instead of at the activation boundary.
+    #[cfg(feature = "std")]
+    #[test]
+    fn mainnet_genesis_schedules_every_canonical_hardfork() {
+        use stateless_test_utils::fixtures::TestFixtures;
+
+        // Forks mainnet has deliberately not scheduled yet — empty today, every fork through
+        // Rex6 is live. An entry here must actually be unscheduled: once its genesis field
+        // lands, the assertion below demands the entry's removal, so the allowlist cannot rot
+        // into shadowing the check.
+        const NOT_YET_SCHEDULED: &[MegaHardfork] = &[];
+
+        let genesis = TestFixtures::mainnet_shared().load_genesis().expect("mainnet genesis");
+        let spec = ChainSpec::from_genesis(genesis);
+
+        for fork in MegaHardfork::VARIANTS {
+            // The same name-keyed lookup fork selection resolves through at runtime.
+            let activation = spec.hardforks.fork(*fork);
+            if NOT_YET_SCHEDULED.contains(fork) {
+                assert_eq!(
+                    activation,
+                    ForkCondition::Never,
+                    "{fork} is scheduled now — remove it from NOT_YET_SCHEDULED"
+                );
+            } else {
+                assert!(
+                    matches!(activation, ForkCondition::Timestamp(_)),
+                    "mainnet genesis does not schedule {fork} (activation: {activation:?}); add \
+                     its genesis field, or allowlist it in NOT_YET_SCHEDULED if it is \
+                     genuinely not scheduled yet"
+                );
+            }
+        }
     }
 }

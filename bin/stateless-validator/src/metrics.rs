@@ -10,12 +10,16 @@ use std::{
 
 use eyre::Result;
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
-use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 pub use stateless_common::{
-    DEFAULT_METRICS_PORT, WitnessSizeBreakdown,
-    metrics::{BYTE_BUCKETS, REORG_DEPTH_BUCKETS, RpcMethod, RpcMetrics},
+    DEFAULT_METRICS_PORT, R2Metrics, WitnessSizeBreakdown,
+    metrics::{
+        BYTE_BUCKETS, REORG_DEPTH_BUCKETS, RpcAttemptOutcome, RpcMethod, RpcMetrics,
+        install_prometheus_exporter,
+    },
 };
 use tracing::info;
+
+use crate::r2_witness::R2WitnessError;
 
 /// Metrics callback implementation for RPC client.
 ///
@@ -25,16 +29,40 @@ use tracing::info;
 pub struct ValidatorMetrics;
 
 impl RpcMetrics for ValidatorMetrics {
-    fn on_rpc_complete(&self, method: RpcMethod, success: bool, duration_secs: Option<f64>) {
-        on_rpc_complete(method, success, duration_secs);
+    fn on_rpc_attempt(
+        &self,
+        method: RpcMethod,
+        _provider: &str,
+        outcome: RpcAttemptOutcome,
+        duration_secs: f64,
+    ) {
+        on_rpc_attempt(method, outcome, duration_secs);
     }
 
     fn on_rpc_retry(&self, method: RpcMethod) {
         on_rpc_retry(method);
     }
 
+    fn on_rpc_deadline_exceeded(&self, method: RpcMethod, _elapsed_secs: f64) {
+        on_rpc_deadline_exceeded(method);
+    }
+
     fn on_witness_fetch(&self, breakdown: WitnessSizeBreakdown) {
         on_witness_fetch(breakdown);
+    }
+}
+
+impl R2Metrics for ValidatorMetrics {
+    fn on_target(&self, target: &'static str) {
+        record_r2_target(target);
+    }
+
+    fn on_connections(&self, connections: usize) {
+        record_r2_connections(connections);
+    }
+
+    fn on_negotiated_version(&self, version: &'static str) {
+        record_r2_negotiated_version(version);
     }
 }
 
@@ -71,9 +99,23 @@ pub mod names {
     metric!(RPC_REQUESTS_TOTAL, "rpc_requests_total");
     metric!(RPC_ERRORS_TOTAL, "rpc_errors_total");
     metric!(RPC_RETRY_ATTEMPTS_TOTAL, "rpc_retry_attempts_total");
+    metric!(RPC_DEADLINE_EXCEEDED_TOTAL, "rpc_deadline_exceeded_total");
     metric!(BLOCK_FETCH_TIME, "block_fetch_time_seconds");
     metric!(CODE_FETCH_TIME, "code_fetch_time_seconds");
     metric!(WITNESS_FETCH_RPC_TIME, "witness_fetch_rpc_time_seconds");
+
+    // Validated-chain reports (live with `--report-validation-endpoint`)
+    metric!(VALIDATED_CHAIN_REPORTS, "validated_chain_reports_total");
+    metric!(REPORTED_VALIDATED_HEIGHT, "reported_validated_height");
+
+    // R2 witness source (live once the `--r2-*` flags configure a target)
+    metric!(WITNESS_FETCH_R2_TIME, "witness_fetch_r2_time_seconds");
+    metric!(R2_WITNESS_RETRY_ATTEMPTS_TOTAL, "r2_witness_retry_attempts_total");
+    metric!(R2_WITNESS_ERRORS_TOTAL, "r2_witness_errors_total");
+    metric!(R2_WITNESS_FRONTIER_MISSES_TOTAL, "r2_witness_frontier_misses_total");
+    metric!(R2_TARGET_INFO, "r2_target_info");
+    metric!(R2_NEGOTIATED_VERSION_INFO, "r2_negotiated_http_version_info");
+    metric!(R2_CONNECTIONS, "r2_connections");
 
     // Contract cache
     metric!(CONTRACT_CACHE_HITS, "contract_cache_hits_total");
@@ -106,18 +148,11 @@ const BUCKET_SPECS: &[(&str, &[f64])] = &[
 
 /// Initialize the Prometheus metrics exporter at the given address.
 pub fn init_metrics(addr: SocketAddr) -> Result<()> {
-    let builder = BUCKET_SPECS.iter().fold(PrometheusBuilder::new(), |b, &(name, buckets)| {
-        b.set_buckets_for_metric(Matcher::Full(name.to_owned()), buckets)
-            .expect("valid bucket config")
-    });
-
-    builder
-        .with_http_listener(addr)
-        .install()
-        .map_err(|e| eyre::eyre!("Failed to install Prometheus exporter: {}", e))?;
+    install_prometheus_exporter(addr, BUCKET_SPECS)?;
 
     register_metric_descriptions();
     init_rpc_method_counters();
+    init_r2_witness_counters();
     info!("Prometheus exporter listening on {}", addr);
     Ok(())
 }
@@ -155,9 +190,56 @@ fn register_metric_descriptions() {
         names::RPC_RETRY_ATTEMPTS_TOTAL,
         "RPC transient retry attempts (before final outcome)"
     );
+    describe_counter!(
+        names::RPC_DEADLINE_EXCEEDED_TOTAL,
+        "Logical RPC calls that gave up because their overall deadline elapsed"
+    );
     describe_histogram!(names::BLOCK_FETCH_TIME, "Block fetch time (s)");
     describe_histogram!(names::CODE_FETCH_TIME, "Code fetch time (s)");
     describe_histogram!(names::WITNESS_FETCH_RPC_TIME, "Witness RPC fetch time (s)");
+
+    // Validated-chain reports
+    describe_counter!(
+        names::VALIDATED_CHAIN_REPORTS,
+        "mega_setValidatedChain reports by outcome: `accepted`, `refused` (the receiver does not \
+         hold both blocks on its canonical chain and recorded nothing) or `failed` (the call \
+         itself failed). A round with nothing new to report sends nothing and counts nothing"
+    );
+    describe_gauge!(
+        names::REPORTED_VALIDATED_HEIGHT,
+        "Validated block of the last chain the receiver accepted, 0 until one is. Flat while \
+         `local_chain_height` advances means reports are not landing"
+    );
+
+    // R2 witness source
+    describe_histogram!(
+        names::WITNESS_FETCH_R2_TIME,
+        "R2 witness fetch+decode time incl. internal retries, excl. concurrency-cap queue wait (s)"
+    );
+    describe_counter!(
+        names::R2_WITNESS_RETRY_ATTEMPTS_TOTAL,
+        "R2 witness GET retry attempts (before final outcome)"
+    );
+    describe_counter!(
+        names::R2_WITNESS_ERRORS_TOTAL,
+        "Failed R2 witness fetches by kind, each a block that fell back to RPC. Excludes \
+         near-tip misses (`r2_witness_frontier_misses_total`), so `missing` is a bucket hole"
+    );
+    describe_counter!(
+        names::R2_WITNESS_FRONTIER_MISSES_TOTAL,
+        "R2 witness fetches with no object inside the frontier band below the polled head: \
+         the uploader has not reached the block yet. Routine, so not counted as an error"
+    );
+    describe_gauge!(
+        names::R2_NEGOTIATED_VERSION_INFO,
+        "Protocol the R2 custom-domain target negotiated, as a constant-1 gauge labeled \
+         `version` (h2 is the point of that target; http/1.1 means it silently degraded)"
+    );
+    describe_gauge!(
+        names::R2_TARGET_INFO,
+        "Configured R2 target, as a constant-1 gauge labeled `target` (join to give the \
+         target-less R2 series a target dimension during a rollout)"
+    );
 
     // Contract cache
     describe_counter!(names::CONTRACT_CACHE_HITS, "Contract cache hits");
@@ -178,16 +260,58 @@ fn init_rpc_method_counters() {
         RpcMethod::EthGetBlock,
         RpcMethod::EthBlockNumber,
         RpcMethod::EthGetHeader,
-        RpcMethod::EthGetTransactionByHash,
         RpcMethod::MegaGetBlockWitness,
-        RpcMethod::MegaSetValidatedBlocks,
+        RpcMethod::MegaSetValidatedChain,
     ];
     for method in methods {
         let method_str = method.as_str();
         counter!(names::RPC_REQUESTS_TOTAL, "method" => method_str).increment(0);
         counter!(names::RPC_ERRORS_TOTAL, "method" => method_str).increment(0);
         counter!(names::RPC_RETRY_ATTEMPTS_TOTAL, "method" => method_str).increment(0);
+        counter!(names::RPC_DEADLINE_EXCEEDED_TOTAL, "method" => method_str).increment(0);
     }
+}
+
+/// Pre-register the R2 witness-source counters (every error kind, plus the retry and
+/// frontier-miss totals) so they appear in Prometheus output from startup, like the RPC method
+/// counters above.
+fn init_r2_witness_counters() {
+    counter!(names::R2_WITNESS_RETRY_ATTEMPTS_TOTAL).increment(0);
+    counter!(names::R2_WITNESS_FRONTIER_MISSES_TOTAL).increment(0);
+    for kind in R2WitnessError::KINDS {
+        counter!(names::R2_WITNESS_ERRORS_TOTAL, "kind" => *kind).increment(0);
+    }
+}
+
+/// Publishes the configured R2 target once at startup.
+///
+/// The R2 series carry no target dimension, so during a fleet rollout — some hosts on the
+/// custom domain, some still on the S3 endpoint — a spike in `r2_witness_errors_total` cannot
+/// be attributed to either. Joining on this gauge supplies that dimension without changing the
+/// established metric contract.
+fn record_r2_target(target: &'static str) {
+    gauge!(names::R2_TARGET_INFO, "target" => target).set(1.0);
+}
+
+/// The protocol the R2 custom-domain target actually negotiated, as a constant-1 info gauge
+/// labeled `version`, published once the first response has been seen.
+///
+/// Separate from the target gauge on purpose: that one answers "what was configured" and can be
+/// published at startup, while this one is only knowable after a request. Folding both into one
+/// gauge would mean publishing it twice with different label sets, leaving the startup series
+/// stuck at 1 forever alongside the corrected one.
+fn record_r2_negotiated_version(version: &'static str) {
+    gauge!(names::R2_NEGOTIATED_VERSION_INFO, "version" => version).set(1.0);
+}
+
+/// How many HTTP/2 connections the custom-domain target spreads its GETs over.
+///
+/// A plain value rather than an info label: it is the divisor for the per-connection stream
+/// budget, so a dashboard reads it against `--r2-max-concurrent-requests` and against the
+/// edge's limit rather than grouping by it. Published only for the custom-domain target, where
+/// one client is one connection and the count is a real property of the transport.
+fn record_r2_connections(connections: usize) {
+    gauge!(names::R2_CONNECTIONS).set(connections as f64);
 }
 
 /// Record validation timing and block statistics after successful validation.
@@ -255,27 +379,76 @@ pub fn on_rpc_retry(method: RpcMethod) {
     counter!(names::RPC_RETRY_ATTEMPTS_TOTAL, "method" => method.as_str()).increment(1);
 }
 
-pub fn on_rpc_complete(method: RpcMethod, success: bool, duration_secs: Option<f64>) {
+pub fn on_rpc_attempt(method: RpcMethod, outcome: RpcAttemptOutcome, duration_secs: f64) {
     let method_str = method.as_str();
     counter!(names::RPC_REQUESTS_TOTAL, "method" => method_str).increment(1);
-    if !success {
+    if !outcome.is_success() {
         counter!(names::RPC_ERRORS_TOTAL, "method" => method_str).increment(1);
     }
 
-    if let Some(duration) = duration_secs {
-        match method {
-            RpcMethod::EthGetCodeByHash => {
-                histogram!(names::CODE_FETCH_TIME).record(duration);
-            }
-            RpcMethod::EthGetBlock => {
-                histogram!(names::BLOCK_FETCH_TIME).record(duration);
-            }
-            RpcMethod::MegaGetBlockWitness => {
-                histogram!(names::WITNESS_FETCH_RPC_TIME).record(duration);
-            }
-            _ => {}
+    match method {
+        RpcMethod::EthGetCodeByHash => {
+            histogram!(names::CODE_FETCH_TIME).record(duration_secs);
+        }
+        RpcMethod::EthGetBlock => {
+            histogram!(names::BLOCK_FETCH_TIME).record(duration_secs);
+        }
+        RpcMethod::MegaGetBlockWitness => {
+            histogram!(names::WITNESS_FETCH_RPC_TIME).record(duration_secs);
+        }
+        _ => {}
+    }
+}
+
+/// How one `mega_setValidatedChain` report ended: the `outcome` label of
+/// [`names::VALIDATED_CHAIN_REPORTS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportOutcome {
+    /// The receiver recorded the chain.
+    Accepted,
+    /// The receiver answered `accepted: false`: it does not hold both blocks on its canonical
+    /// chain, and recorded nothing.
+    Refused,
+    /// The call itself failed: transport or RPC error, or the per-attempt timeout.
+    Failed,
+}
+
+impl ReportOutcome {
+    pub(crate) const ALL: [Self; 3] = [Self::Accepted, Self::Refused, Self::Failed];
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
         }
     }
+}
+
+/// Pre-registers the report series once the reporter starts, so a receiver that never accepts a
+/// report shows as `accepted` stuck at 0 and a reported height of 0 rather than as missing
+/// series. Not part of [`init_metrics`]: with reporting disabled, a published height of 0 would
+/// read as reports failing to land.
+pub fn init_validated_chain_reports() {
+    for outcome in ReportOutcome::ALL {
+        counter!(names::VALIDATED_CHAIN_REPORTS, "outcome" => outcome.as_str()).increment(0);
+    }
+    gauge!(names::REPORTED_VALIDATED_HEIGHT).set(0.0);
+}
+
+/// Records one report of the chain ending at `validated`. An accepted one also sets
+/// [`names::REPORTED_VALIDATED_HEIGHT`] to `validated`, which goes down when the report is of a
+/// chain a reorg rewound.
+pub fn on_validated_chain_report(outcome: ReportOutcome, validated: u64) {
+    counter!(names::VALIDATED_CHAIN_REPORTS, "outcome" => outcome.as_str()).increment(1);
+    if outcome == ReportOutcome::Accepted {
+        gauge!(names::REPORTED_VALIDATED_HEIGHT).set(validated as f64);
+    }
+}
+
+/// Record a logical RPC call giving up because its overall deadline elapsed.
+pub fn on_rpc_deadline_exceeded(method: RpcMethod) {
+    counter!(names::RPC_DEADLINE_EXCEEDED_TOTAL, "method" => method.as_str()).increment(1);
 }
 
 pub fn on_contract_cache_read(hits: u64, misses: u64) {
@@ -293,4 +466,30 @@ pub fn on_witness_fetch(b: WitnessSizeBreakdown) {
     histogram!(names::SALT_WITNESS_KEYS).record(b.kvs_count as f64);
     histogram!(names::SALT_WITNESS_KVS_SIZE).record(b.salt_kvs_size as f64);
     histogram!(names::MPT_WITNESS_SIZE).record(b.mpt_size as f64);
+}
+
+// R2 witness source metrics (live once the `--r2-*` flags configure a target)
+
+/// Record a successful R2 witness fetch: duration (see [`names::WITNESS_FETCH_R2_TIME`]'s
+/// description for what it covers) plus the same size breakdown as [`on_witness_fetch`], so the
+/// witness-size histograms count the blocks R2 serves as well as the ones RPC does.
+pub fn on_r2_witness_fetch_success(duration: f64, breakdown: WitnessSizeBreakdown) {
+    histogram!(names::WITNESS_FETCH_R2_TIME).record(duration);
+    on_witness_fetch(breakdown);
+}
+
+/// Record one retried R2 witness GET attempt (transport/429/5xx, before the final outcome).
+pub fn on_r2_witness_retry() {
+    counter!(names::R2_WITNESS_RETRY_ATTEMPTS_TOTAL).increment(1);
+}
+
+/// Record a failed R2 witness fetch, labelled by [`R2WitnessError::kind`].
+pub fn on_r2_witness_error(kind: &'static str) {
+    counter!(names::R2_WITNESS_ERRORS_TOTAL, "kind" => kind).increment(1);
+}
+
+/// Record an R2 witness fetch that found no object near the polled head — the uploader still
+/// catching up. Deliberately not an error: see [`names::R2_WITNESS_FRONTIER_MISSES_TOTAL`].
+pub fn on_r2_witness_frontier_miss() {
+    counter!(names::R2_WITNESS_FRONTIER_MISSES_TOTAL).increment(1);
 }

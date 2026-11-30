@@ -26,7 +26,7 @@
 use std::{collections::BTreeMap, vec::Vec};
 
 pub use alloy_primitives::Bytes;
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, FixedBytes, U256};
 use revm::primitives::KECCAK_EMPTY;
 use salt::{SaltKey, SaltValue};
 
@@ -59,7 +59,10 @@ pub enum PlainKey {
 }
 
 impl PlainKey {
-    /// Encodes the key into a byte vector.
+    /// Encodes the key into a byte vector — the owned form, for callers that must *keep* the
+    /// key (a map key, a stored key). A lookup that only borrows the bytes for the duration of
+    /// the call should use [`Self::account_key_bytes`] / [`Self::storage_key_bytes`], which
+    /// this delegates to; the choice is about ownership, not about how hot the path is.
     ///
     /// # Returns
     /// - Account: 20-byte address
@@ -67,12 +70,31 @@ impl PlainKey {
     /// - Unknown: preserved raw bytes from decode
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            PlainKey::Account(addr) => addr.as_slice().to_vec(),
-            PlainKey::Storage(addr, slot) => {
-                addr.concat_const::<SLOT_KEY_LEN, STORAGE_SLOT_KEY_LEN>(*slot).as_slice().to_vec()
-            }
+            PlainKey::Account(addr) => Self::account_key_bytes(addr).to_vec(),
+            PlainKey::Storage(addr, slot) => Self::storage_key_bytes(*addr, *slot).to_vec(),
             PlainKey::Unknown(data) => data.clone(),
         }
+    }
+
+    /// Encoding of an account key — the raw address bytes.
+    ///
+    /// The primary definition of this encoding; [`Self::encode`] is the owned form derived
+    /// from it, so the two cannot disagree about what key a lookup targets.
+    #[inline]
+    pub(crate) fn account_key_bytes(address: &Address) -> &[u8] {
+        address.as_slice()
+    }
+
+    /// Stack-allocated encoding of a storage-slot key — address (20) ++ slot (32).
+    ///
+    /// The primary definition of this encoding; [`Self::encode`] is the owned form derived
+    /// from it, so the two cannot disagree about what key a lookup targets.
+    #[inline]
+    pub(crate) fn storage_key_bytes(
+        address: Address,
+        slot: B256,
+    ) -> FixedBytes<STORAGE_SLOT_KEY_LEN> {
+        address.concat_const::<SLOT_KEY_LEN, STORAGE_SLOT_KEY_LEN>(slot)
     }
 
     /// Decodes a byte slice into a PlainKey.
@@ -208,6 +230,15 @@ pub fn iter_code_hashes(
     })
 }
 
+/// [`iter_code_hashes`], deduplicated and sorted for stable ordering — the
+/// form witness fetchers want (e.g. the trace server).
+pub fn collect_code_hashes(kvs: &BTreeMap<SaltKey, Option<SaltValue>>) -> Vec<B256> {
+    let mut hashes: Vec<B256> = iter_code_hashes(kvs).collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
 #[cfg(test)]
 mod tests {
     use std::vec;
@@ -228,6 +259,27 @@ mod tests {
 
     fn kvs(entries: Vec<Option<SaltValue>>) -> BTreeMap<SaltKey, Option<SaltValue>> {
         entries.into_iter().enumerate().map(|(i, v)| (SaltKey::from((0u32, i as u64)), v)).collect()
+    }
+
+    /// Both forms of each key encoding must produce one specific byte layout: the witness read
+    /// path uses the borrowing form and `encode()` the owning one, and they have to name the
+    /// same SALT entry. Each is asserted against the literal bytes rather than against the
+    /// other, so the pin still holds if `encode()` ever stops delegating — comparing the two
+    /// would pass by construction while they delegate, and prove nothing.
+    #[test]
+    fn stack_key_encodings_match_encode() {
+        let addr = Address::from([0x11; ACCOUNT_ADDRESS_LEN]);
+        let slot = B256::from([0xAB; SLOT_KEY_LEN]);
+
+        let expected_account = [0x11u8; ACCOUNT_ADDRESS_LEN];
+        assert_eq!(PlainKey::account_key_bytes(&addr), expected_account);
+        assert_eq!(PlainKey::Account(addr).encode(), expected_account);
+
+        // Address first, then slot — a swapped concatenation would look up a different entry.
+        let mut expected_storage = [0xABu8; STORAGE_SLOT_KEY_LEN];
+        expected_storage[..ACCOUNT_ADDRESS_LEN].fill(0x11);
+        assert_eq!(PlainKey::storage_key_bytes(addr, slot).as_slice(), expected_storage);
+        assert_eq!(PlainKey::Storage(addr, slot).encode(), expected_storage);
     }
 
     #[test]
@@ -312,5 +364,19 @@ mod tests {
     #[test]
     fn test_iter_code_hashes_empty() {
         assert_eq!(iter_code_hashes(&BTreeMap::new()).count(), 0);
+    }
+
+    #[test]
+    fn test_collect_code_hashes_dedups_and_sorts() {
+        let hi = B256::from([0xEE; 32]);
+        let lo = B256::from([0x11; 32]);
+        // Iteration order yields [hi, lo, hi]: unsorted and with a duplicate.
+        let map = kvs(vec![
+            Some(account_kv(1, Some(hi))),
+            Some(account_kv(2, Some(lo))),
+            Some(account_kv(3, Some(hi))),
+        ]);
+        assert_eq!(iter_code_hashes(&map).collect::<Vec<_>>(), vec![hi, lo, hi]);
+        assert_eq!(collect_code_hashes(&map), vec![lo, hi]);
     }
 }
