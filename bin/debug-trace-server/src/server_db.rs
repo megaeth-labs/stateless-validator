@@ -9,7 +9,7 @@ use alloy_primitives::{B256, BlockHash, BlockNumber, map::HashMap};
 use alloy_rpc_types_eth::Block;
 use op_alloy_rpc_types::Transaction;
 use rayon::prelude::*;
-use redb::{ReadableDatabase, ReadableTable};
+use redb::{ReadableTable, TableDefinition};
 use revm::state::Bytecode;
 use stateless_core::{
     DivergenceLookups, LightWitness,
@@ -18,12 +18,27 @@ use stateless_core::{
         StoreResultExt,
     },
 };
-use stateless_db::{
-    ANCHOR_BLOCK, BLOCK_DATA, BLOCK_RECORDS, CANONICAL_CHAIN, CONTRACTS, Database, WITNESSES,
-    decode_block_from_slice, decode_from_slice, encode_block_to_vec, encode_to_vec, read_anchor,
-    read_block_hash, read_canonical_tip, read_contracts, read_earliest_block, write_add_contracts,
-    write_advance_chain, write_reset_to_anchor, write_rollback_chain,
-};
+use stateless_db::{RedbStore, decode_from_slice, encode_to_vec};
+
+/// Complete block data. Maps BlockHash → JSON-serialized Block<Transaction>.
+const BLOCK_DATA: TableDefinition<[u8; 32], Vec<u8>> = TableDefinition::new("block_data");
+
+/// Light witness data. Maps BlockHash → bincode+lz4 serialized LightWitness.
+const WITNESSES: TableDefinition<[u8; 32], Vec<u8>> = TableDefinition::new("witnesses");
+
+/// Block registry for pruning. Maps (BlockNumber, BlockHash) → ().
+const BLOCK_RECORDS: TableDefinition<(u64, [u8; 32]), ()> = TableDefinition::new("block_records");
+
+/// Serializes `Block<Transaction>` using JSON.
+fn encode_block_to_vec(block: &Block<Transaction>) -> StoreResult<Vec<u8>> {
+    serde_json::to_vec(block).store_err()
+}
+
+/// Deserializes `Block<Transaction>` from JSON bytes.
+fn decode_block_from_slice(bytes: &[u8]) -> StoreResult<Block<Transaction>> {
+    serde_json::from_slice(bytes)
+        .map_err(|e| StoreError::Corrupt(format!("block json decode: {e}")))
+}
 
 /// Block/witness storage — **debug-trace-server-only** (no other scenario stores raw
 /// blocks/witnesses), so it lives here rather than as a stateless-core trait.
@@ -42,26 +57,23 @@ pub trait BlockStore: ChainStore + DivergenceLookups {
 
 /// Block storage and chain tracking database for debug-trace-server.
 pub struct ServerDB {
-    database: Database,
+    store: RedbStore,
 }
 
 impl ServerDB {
     /// Create a new redb instance or open an existing one.
     pub fn new(db_path: impl AsRef<Path>) -> StoreResult<Self> {
-        let database = Database::create(db_path).store_err()?;
+        let store = RedbStore::open_unbounded(db_path)?;
 
-        let write_txn = database.begin_write().store_err()?;
+        let write_txn = store.begin_write()?;
         {
-            let _canonical_chain = write_txn.open_table(CANONICAL_CHAIN).store_err()?;
             let _block_data = write_txn.open_table(BLOCK_DATA).store_err()?;
             let _witnesses = write_txn.open_table(WITNESSES).store_err()?;
             let _block_records = write_txn.open_table(BLOCK_RECORDS).store_err()?;
-            let _contracts = write_txn.open_table(CONTRACTS).store_err()?;
-            let _anchor_block = write_txn.open_table(ANCHOR_BLOCK).store_err()?;
         }
         write_txn.commit().store_err()?;
 
-        Ok(Self { database })
+        Ok(Self { store })
     }
 
     /// Stores block data and witnesses.
@@ -89,7 +101,7 @@ impl ServerDB {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let write_txn = self.database.begin_write().store_err()?;
+        let write_txn = self.store.begin_write()?;
         {
             let mut block_data = write_txn.open_table(BLOCK_DATA).store_err()?;
             let mut witnesses = write_txn.open_table(WITNESSES).store_err()?;
@@ -107,12 +119,7 @@ impl ServerDB {
 
     /// Gets the latest block in the local chain.
     pub fn get_local_tip(&self) -> StoreResult<Option<(BlockNumber, BlockHash)>> {
-        let read_txn = self.database.begin_read().store_err()?;
-        let chain = read_txn.open_table(CANONICAL_CHAIN).store_err()?;
-        Ok(chain.last().store_err()?.map(|(k, v)| {
-            let (hash, _, _) = v.value();
-            (k.value(), BlockHash::from(hash))
-        }))
+        Ok(self.store.get_canonical_tip()?.map(|m| (m.block_number, m.block_hash)))
     }
 
     /// Cleans up old block data to save storage space.
@@ -124,9 +131,8 @@ impl ServerDB {
     pub fn prune_history(&self, before_block: BlockNumber) -> StoreResult<u64> {
         // Single write txn: scan + delete under one snapshot so a concurrently-committed
         // row below `before_block` can't slip past the scan and leak as an orphan.
-        let write_txn = self.database.begin_write().store_err()?;
+        let write_txn = self.store.begin_write()?;
         let pruned_count = {
-            let mut canonical_chain = write_txn.open_table(CANONICAL_CHAIN).store_err()?;
             let mut block_records = write_txn.open_table(BLOCK_RECORDS).store_err()?;
             let mut block_data = write_txn.open_table(BLOCK_DATA).store_err()?;
             let mut witnesses = write_txn.open_table(WITNESSES).store_err()?;
@@ -139,28 +145,17 @@ impl ServerDB {
                 .store_err()?;
             let pruned_count = keys_to_remove.len() as u64;
 
-            for (block_number, block_hash) in keys_to_remove {
-                canonical_chain.remove(block_number).store_err()?;
+            for &(block_number, block_hash) in &keys_to_remove {
                 block_records.remove((block_number, block_hash)).store_err()?;
                 block_data.remove(block_hash).store_err()?;
                 witnesses.remove(block_hash).store_err()?;
             }
 
-            // Remove orphaned CANONICAL_CHAIN entries not tracked in BLOCK_RECORDS, so
-            // the chain window stays contiguous-from-its-first-row.
-            loop {
-                let block_number = match canonical_chain.first().store_err()? {
-                    Some((k, _)) => {
-                        let n = k.value();
-                        if n >= before_block {
-                            break;
-                        }
-                        n
-                    }
-                    None => break,
-                };
-                canonical_chain.remove(block_number).store_err()?;
-            }
+            RedbStore::prune_canonical_chain_in(
+                &write_txn,
+                before_block,
+                keys_to_remove.iter().map(|&(n, _)| n),
+            )?;
 
             pruned_count
         };
@@ -171,7 +166,7 @@ impl ServerDB {
     /// Earliest BLOCK_RECORDS entry — the lower edge of body/witness retention, distinct
     /// from `get_earliest` (the chain window's start).
     pub fn get_earliest_block_record(&self) -> StoreResult<Option<BlockNumber>> {
-        let read_txn = self.database.begin_read().store_err()?;
+        let read_txn = self.store.begin_read()?;
         let records = read_txn.open_table(BLOCK_RECORDS).store_err()?;
         Ok(records.first().store_err()?.map(|(k, _)| k.value().0))
     }
@@ -183,7 +178,7 @@ impl ServerDB {
     ) -> StoreResult<(Block<Transaction>, LightWitness)> {
         let start = std::time::Instant::now();
 
-        let read_txn = self.database.begin_read().store_err()?;
+        let read_txn = self.store.begin_read()?;
         let block_data = read_txn.open_table(BLOCK_DATA).store_err()?;
         let witnesses = read_txn.open_table(WITNESSES).store_err()?;
         let txn_ms = start.elapsed().as_millis();
@@ -228,53 +223,48 @@ impl ServerDB {
 
 impl ContractStore for ServerDB {
     fn get_contracts(&self, hashes: &[B256]) -> StoreResult<(HashMap<B256, Bytecode>, Vec<B256>)> {
-        read_contracts(&self.database, hashes)
+        self.store.get_contracts(hashes)
     }
 
     fn add_contracts(&self, codes: &[(B256, Bytecode)]) -> StoreResult<()> {
-        write_add_contracts(&self.database, codes)
+        self.store.add_contracts(codes)
     }
 }
 
 impl ChainStore for ServerDB {
     fn get_canonical_tip(&self) -> StoreResult<Option<BlockMeta>> {
-        read_canonical_tip(&self.database)
+        self.store.get_canonical_tip()
     }
 
     fn get_anchor(&self) -> StoreResult<Option<BlockMeta>> {
-        read_anchor(&self.database)
+        self.store.get_anchor()
     }
 
     fn advance_chain(&self, blocks: &[BlockMeta]) -> StoreResult<()> {
-        // `None`: trace server's retention is handled by the background `history_pruner`
-        // task, not inline. See `bin/debug-trace-server/src/main.rs::history_pruner`.
-        write_advance_chain(&self.database, blocks, None)
+        // Retention is handled by the background `history_pruner` task, not inline.
+        self.store.advance_chain(blocks)
     }
 
     fn get_block_hash(&self, block_number: BlockNumber) -> StoreResult<Option<BlockHash>> {
-        read_block_hash(&self.database, block_number)
+        self.store.get_block_hash(block_number)
     }
 
     fn rollback_chain(&self, to_block: BlockNumber) -> StoreResult<()> {
-        write_rollback_chain(&self.database, to_block)
+        self.store.rollback_chain(to_block)
     }
 
     fn reset_to_anchor(&self, anchor: &BlockMeta) -> StoreResult<()> {
-        write_reset_to_anchor(&self.database, anchor)
+        self.store.reset_to_anchor(anchor)
     }
 }
 
 impl DivergenceLookups for ServerDB {
     fn get_hash(&self, block_number: BlockNumber) -> StoreResult<Option<BlockHash>> {
-        // Same as the canonical block-hash read; delegate so the two can't drift.
-        ChainStore::get_block_hash(self, block_number)
+        self.store.get_hash(block_number)
     }
 
     fn get_earliest(&self) -> StoreResult<Option<(BlockNumber, BlockHash)>> {
-        // The bounded chain window is contiguous by construction (append at tip, prune
-        // from below, wipe-and-reseed on reset), so its first row is exactly the
-        // hole-free lower bound divergence bisection requires.
-        read_earliest_block(&self.database)
+        self.store.get_earliest()
     }
 }
 
