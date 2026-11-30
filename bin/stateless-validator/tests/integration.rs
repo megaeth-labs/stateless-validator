@@ -24,10 +24,11 @@ use stateless_common::{
     SetValidatedChainResponse, WitnessRequestKeys, block_list::parse_block_list,
     encode_witness_payload, encode_witness_response,
 };
+#[cfg(feature = "kona")]
+use stateless_core::executor::BlockValidator;
 use stateless_core::{
     BisectResolver, ChainStore, ContractStore, MegaEvmValidator, PipelineConfig,
     db::BlockMeta,
-    executor::BlockValidator,
     pipeline::{BlockFetcher, run_pipeline},
     withdrawals::MptWitness,
 };
