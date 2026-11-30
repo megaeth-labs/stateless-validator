@@ -89,7 +89,11 @@ impl WitnessSizeBreakdown {
 /// term: a light witness holds no proof in memory. Suitable for byte-weighing caches that
 /// retain the witness without its MPT counterpart.
 pub fn light_witness_memory_bytes(light: &LightWitness) -> usize {
-    light.kvs.len() * SALT_KV_BYTES + light.levels.len() * SALT_LEVEL_BYTES
+    light_witness_counts_memory_bytes(light.kvs.len(), light.levels.len())
+}
+
+fn light_witness_counts_memory_bytes(kvs_len: usize, levels_len: usize) -> usize {
+    kvs_len * SALT_KV_BYTES + levels_len * SALT_LEVEL_BYTES
 }
 
 /// Approximate in-memory footprint of a [`LightWitnessExecutor`]: the wrapped
@@ -99,7 +103,7 @@ pub fn light_witness_memory_bytes(light: &LightWitness) -> usize {
 /// its execution form.
 pub fn light_witness_executor_memory_bytes(executor: &LightWitnessExecutor) -> usize {
     let lookup_table: usize = executor.plain_keys().map(|k| k.len() + LOOKUP_ENTRY_BYTES).sum();
-    light_witness_memory_bytes(executor.light_witness()) + lookup_table
+    light_witness_counts_memory_bytes(executor.kvs_len(), executor.levels_len()) + lookup_table
 }
 
 #[cfg(test)]
@@ -114,12 +118,12 @@ mod tests {
     fn executor_footprint_charges_the_lookup_table() {
         let fixtures = TestFixtures::mainnet_shared();
         let (_, hash) = fixtures.paired_blocks().into_iter().next().expect("paired fixture");
-        let executor =
-            LightWitnessExecutor::from(LightWitness::from(&fixtures.salt_witnesses[&hash]));
+        let light = LightWitness::from(&fixtures.salt_witnesses[&hash]);
+        let light_bytes = light_witness_memory_bytes(&light);
+        let executor = LightWitnessExecutor::from(light);
 
         assert!(
-            light_witness_executor_memory_bytes(&executor) >
-                light_witness_memory_bytes(executor.light_witness()),
+            light_witness_executor_memory_bytes(&executor) > light_bytes,
             "a fixture witness must populate the lookup table"
         );
     }

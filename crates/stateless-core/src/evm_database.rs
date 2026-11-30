@@ -5,7 +5,6 @@
 //! validation.
 
 use std::{
-    collections::BTreeMap,
     format,
     string::{String, ToString},
 };
@@ -28,7 +27,7 @@ use tracing::trace;
 
 use crate::{
     data_types::{PlainKey, PlainValue},
-    light_witness::LightWitness,
+    light_witness::{LightWitness, LightWitnessExecutor},
 };
 
 /// Error type for witness database operations
@@ -228,17 +227,16 @@ impl WitnessExternalEnv {
         salt_witness: &SaltWitness,
         block_number: BlockNumber,
     ) -> Result<Self, WitnessDatabaseError> {
-        Self::from_metadata_kvs(&salt_witness.kvs, block_number)
+        Self::from_metadata_entries(salt_witness.kvs.range(METADATA_KEYS_RANGE), block_number)
     }
 
-    /// Shared constructor body: scans the metadata key range of a witness's `kvs` map and
-    /// collects the bucket capacities (both witness types expose the same map layout).
-    fn from_metadata_kvs(
-        kvs: &BTreeMap<SaltKey, Option<SaltValue>>,
+    /// Shared constructor body: collects bucket capacities from the metadata key range of
+    /// a witness's `kvs` map.
+    fn from_metadata_entries<'a>(
+        entries: impl Iterator<Item = (&'a SaltKey, &'a Option<SaltValue>)>,
         block_number: BlockNumber,
     ) -> Result<Self, WitnessDatabaseError> {
-        let bucket_capacities = kvs
-            .range(METADATA_KEYS_RANGE)
+        let bucket_capacities = entries
             .map(|(key, value)| Self::parse_metadata_entry(key, value))
             .collect::<Result<HashMap<_, _>, _>>()?;
 
@@ -269,7 +267,16 @@ impl WitnessExternalEnv {
         light_witness: &LightWitness,
         block_number: BlockNumber,
     ) -> Result<Self, WitnessDatabaseError> {
-        Self::from_metadata_kvs(&light_witness.kvs, block_number)
+        Self::from_metadata_entries(light_witness.kvs.range(METADATA_KEYS_RANGE), block_number)
+    }
+
+    /// [`Self::from_light_witness`] directly over a [`LightWitnessExecutor`], without
+    /// exposing its wrapped [`LightWitness`].
+    pub fn from_light_witness_executor(
+        executor: &LightWitnessExecutor,
+        block_number: BlockNumber,
+    ) -> Result<Self, WitnessDatabaseError> {
+        Self::from_metadata_entries(executor.kvs_range(METADATA_KEYS_RANGE), block_number)
     }
 }
 
