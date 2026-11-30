@@ -17,16 +17,30 @@ pub use stateless_common::{
         install_prometheus_exporter,
     },
 };
+use stateless_core::executor::ValidationStats;
 use tracing::info;
 
 use crate::r2_witness::R2WitnessError;
 
-/// Metrics callback implementation for RPC client.
+/// Metrics callback implementation for RPC client and R2 transport, plus exporter setup.
 ///
-/// This struct implements the `RpcMetrics` trait from stateless-core,
-/// allowing the RPC client to report metrics through the stateless validator's
-/// Prometheus metrics system.
+/// This struct implements the `RpcMetrics` and `R2Metrics` traits from `stateless-common`,
+/// allowing the RPC client and R2 witness transport to report metrics through the stateless
+/// validator's Prometheus metrics system.
 pub struct ValidatorMetrics;
+
+impl ValidatorMetrics {
+    /// Initialize the Prometheus metrics exporter at the given address.
+    pub fn init(addr: SocketAddr) -> Result<()> {
+        install_prometheus_exporter(addr, BUCKET_SPECS)?;
+
+        register_metric_descriptions();
+        init_rpc_method_counters();
+        init_r2_witness_counters();
+        info!("Prometheus exporter listening on {}", addr);
+        Ok(())
+    }
+}
 
 impl RpcMetrics for ValidatorMetrics {
     fn on_rpc_attempt(
@@ -145,17 +159,6 @@ const BUCKET_SPECS: &[(&str, &[f64])] = &[
     (names::MPT_WITNESS_SIZE, BYTE_BUCKETS),
     (names::REORG_DEPTH, REORG_DEPTH_BUCKETS),
 ];
-
-/// Initialize the Prometheus metrics exporter at the given address.
-pub fn init_metrics(addr: SocketAddr) -> Result<()> {
-    install_prometheus_exporter(addr, BUCKET_SPECS)?;
-
-    register_metric_descriptions();
-    init_rpc_method_counters();
-    init_r2_witness_counters();
-    info!("Prometheus exporter listening on {}", addr);
-    Ok(())
-}
 
 /// Register metric descriptions for Prometheus.
 fn register_metric_descriptions() {
@@ -314,39 +317,6 @@ fn record_r2_connections(connections: usize) {
     gauge!(names::R2_CONNECTIONS).set(connections as f64);
 }
 
-/// Record validation timing and block statistics after successful validation.
-#[allow(clippy::too_many_arguments)]
-pub fn on_validation_success(
-    duration: f64,
-    wit_verify: f64,
-    replay: f64,
-    salt_update: f64,
-    tx_count: u64,
-    gas_used: u64,
-    state_reads: usize,
-    state_writes: usize,
-) {
-    histogram!(names::BLOCK_VALIDATION_TIME).record(duration);
-    histogram!(names::WITNESS_VERIFICATION_TIME).record(wit_verify);
-    histogram!(names::BLOCK_REPLAY_TIME).record(replay);
-    histogram!(names::SALT_UPDATE_TIME).record(salt_update);
-    counter!(names::TRANSACTIONS_TOTAL).increment(tx_count);
-    counter!(names::GAS_USED_TOTAL).increment(gas_used);
-    histogram!(names::BLOCK_STATE_READS).record(state_reads as f64);
-    histogram!(names::BLOCK_STATE_WRITES).record(state_writes as f64);
-}
-
-// Worker metrics
-pub fn on_worker_task_done(worker_id: usize, success: bool) {
-    let worker = worker_id.to_string();
-    if success {
-        counter!(names::WORKER_TASKS_COMPLETED, "worker_id" => worker).increment(1);
-    } else {
-        counter!(names::WORKER_TASKS_FAILED, "worker_id" => worker).increment(1);
-    }
-}
-
-// Chain metrics
 /// Tracks the latest known local and remote heights for lag computation.
 static LOCAL_HEIGHT: AtomicU64 = AtomicU64::new(0);
 static REMOTE_HEIGHT: AtomicU64 = AtomicU64::new(0);
@@ -357,29 +327,69 @@ fn update_lag() {
     gauge!(names::VALIDATION_LAG).set(remote.saturating_sub(local) as f64);
 }
 
-pub fn set_chain_height(local: u64) {
-    gauge!(names::LOCAL_CHAIN_HEIGHT).set(local as f64);
-    LOCAL_HEIGHT.store(local, Ordering::Relaxed);
-    update_lag();
+/// Sync, validation, worker, and contract-cache metrics for the chain pipeline.
+pub struct ChainMetrics;
+
+impl ChainMetrics {
+    /// Record validation timing and block statistics after successful validation.
+    pub fn on_validation_success(
+        duration: f64,
+        stats: &ValidationStats,
+        tx_count: u64,
+        gas_used: u64,
+    ) {
+        histogram!(names::BLOCK_VALIDATION_TIME).record(duration);
+        histogram!(names::WITNESS_VERIFICATION_TIME).record(stats.witness_verification_time);
+        histogram!(names::BLOCK_REPLAY_TIME).record(stats.block_replay_time);
+        histogram!(names::SALT_UPDATE_TIME).record(stats.salt_update_time);
+        counter!(names::TRANSACTIONS_TOTAL).increment(tx_count);
+        counter!(names::GAS_USED_TOTAL).increment(gas_used);
+        histogram!(names::BLOCK_STATE_READS).record(stats.state_reads as f64);
+        histogram!(names::BLOCK_STATE_WRITES).record(stats.state_writes as f64);
+    }
+
+    pub fn on_worker_task_done(worker_id: usize, success: bool) {
+        let worker = worker_id.to_string();
+        if success {
+            counter!(names::WORKER_TASKS_COMPLETED, "worker_id" => worker).increment(1);
+        } else {
+            counter!(names::WORKER_TASKS_FAILED, "worker_id" => worker).increment(1);
+        }
+    }
+
+    pub fn on_contract_cache_read(hits: u64, misses: u64) {
+        if hits > 0 {
+            counter!(names::CONTRACT_CACHE_HITS).increment(hits);
+        }
+        if misses > 0 {
+            counter!(names::CONTRACT_CACHE_MISSES).increment(misses);
+        }
+    }
+
+    pub fn set_local_height(local: u64) {
+        gauge!(names::LOCAL_CHAIN_HEIGHT).set(local as f64);
+        LOCAL_HEIGHT.store(local, Ordering::Relaxed);
+        update_lag();
+    }
+
+    pub fn set_remote_height(remote: u64) {
+        gauge!(names::REMOTE_CHAIN_HEIGHT).set(remote as f64);
+        REMOTE_HEIGHT.store(remote, Ordering::Relaxed);
+        update_lag();
+    }
+
+    pub fn on_reorg(depth: u64) {
+        counter!(names::REORGS_DETECTED).increment(1);
+        histogram!(names::REORG_DEPTH).record(depth as f64);
+    }
 }
 
-pub fn set_remote_chain_height(remote: u64) {
-    gauge!(names::REMOTE_CHAIN_HEIGHT).set(remote as f64);
-    REMOTE_HEIGHT.store(remote, Ordering::Relaxed);
-    update_lag();
-}
-
-pub fn on_reorg(depth: u64) {
-    counter!(names::REORGS_DETECTED).increment(1);
-    histogram!(names::REORG_DEPTH).record(depth as f64);
-}
-
-// RPC metrics
-pub fn on_rpc_retry(method: RpcMethod) {
+// RPC metrics (internal to `ValidatorMetrics`'s `RpcMetrics` impl)
+fn on_rpc_retry(method: RpcMethod) {
     counter!(names::RPC_RETRY_ATTEMPTS_TOTAL, "method" => method.as_str()).increment(1);
 }
 
-pub fn on_rpc_attempt(method: RpcMethod, outcome: RpcAttemptOutcome, duration_secs: f64) {
+fn on_rpc_attempt(method: RpcMethod, outcome: RpcAttemptOutcome, duration_secs: f64) {
     let method_str = method.as_str();
     counter!(names::RPC_REQUESTS_TOTAL, "method" => method_str).increment(1);
     if !outcome.is_success() {
@@ -398,6 +408,19 @@ pub fn on_rpc_attempt(method: RpcMethod, outcome: RpcAttemptOutcome, duration_se
         }
         _ => {}
     }
+}
+
+/// Record a logical RPC call giving up because its overall deadline elapsed.
+fn on_rpc_deadline_exceeded(method: RpcMethod) {
+    counter!(names::RPC_DEADLINE_EXCEEDED_TOTAL, "method" => method.as_str()).increment(1);
+}
+
+/// Record witness fetch size histograms.
+fn on_witness_fetch(b: WitnessSizeBreakdown) {
+    histogram!(names::SALT_WITNESS_SIZE).record(b.salt_size as f64);
+    histogram!(names::SALT_WITNESS_KEYS).record(b.kvs_count as f64);
+    histogram!(names::SALT_WITNESS_KVS_SIZE).record(b.salt_kvs_size as f64);
+    histogram!(names::MPT_WITNESS_SIZE).record(b.mpt_size as f64);
 }
 
 /// How one `mega_setValidatedChain` report ended: the `outcome` label of
@@ -425,71 +448,57 @@ impl ReportOutcome {
     }
 }
 
-/// Pre-registers the report series once the reporter starts, so a receiver that never accepts a
-/// report shows as `accepted` stuck at 0 and a reported height of 0 rather than as missing
-/// series. Not part of [`init_metrics`]: with reporting disabled, a published height of 0 would
-/// read as reports failing to land.
-pub fn init_validated_chain_reports() {
-    for outcome in ReportOutcome::ALL {
-        counter!(names::VALIDATED_CHAIN_REPORTS, "outcome" => outcome.as_str()).increment(0);
-    }
-    gauge!(names::REPORTED_VALIDATED_HEIGHT).set(0.0);
-}
+/// Metrics for the `mega_setValidatedChain` validation reporter.
+pub struct ReportMetrics;
 
-/// Records one report of the chain ending at `validated`. An accepted one also sets
-/// [`names::REPORTED_VALIDATED_HEIGHT`] to `validated`, which goes down when the report is of a
-/// chain a reorg rewound.
-pub fn on_validated_chain_report(outcome: ReportOutcome, validated: u64) {
-    counter!(names::VALIDATED_CHAIN_REPORTS, "outcome" => outcome.as_str()).increment(1);
-    if outcome == ReportOutcome::Accepted {
-        gauge!(names::REPORTED_VALIDATED_HEIGHT).set(validated as f64);
+impl ReportMetrics {
+    /// Pre-registers the report series once the reporter starts, so a receiver that never accepts
+    /// a report shows as `accepted` stuck at 0 and a reported height of 0 rather than as missing
+    /// series. Not part of [`ValidatorMetrics::init`]: with reporting disabled, a published
+    /// height of 0 would read as reports failing to land.
+    pub fn init() {
+        for outcome in ReportOutcome::ALL {
+            counter!(names::VALIDATED_CHAIN_REPORTS, "outcome" => outcome.as_str()).increment(0);
+        }
+        gauge!(names::REPORTED_VALIDATED_HEIGHT).set(0.0);
     }
-}
 
-/// Record a logical RPC call giving up because its overall deadline elapsed.
-pub fn on_rpc_deadline_exceeded(method: RpcMethod) {
-    counter!(names::RPC_DEADLINE_EXCEEDED_TOTAL, "method" => method.as_str()).increment(1);
-}
-
-pub fn on_contract_cache_read(hits: u64, misses: u64) {
-    if hits > 0 {
-        counter!(names::CONTRACT_CACHE_HITS).increment(hits);
-    }
-    if misses > 0 {
-        counter!(names::CONTRACT_CACHE_MISSES).increment(misses);
+    /// Records one report of the chain ending at `validated`. An accepted one also sets
+    /// [`names::REPORTED_VALIDATED_HEIGHT`] to `validated`, which goes down when the report is of
+    /// a chain a reorg rewound.
+    pub fn record(outcome: ReportOutcome, validated: u64) {
+        counter!(names::VALIDATED_CHAIN_REPORTS, "outcome" => outcome.as_str()).increment(1);
+        if outcome == ReportOutcome::Accepted {
+            gauge!(names::REPORTED_VALIDATED_HEIGHT).set(validated as f64);
+        }
     }
 }
 
-/// Record witness fetch metrics.
-pub fn on_witness_fetch(b: WitnessSizeBreakdown) {
-    histogram!(names::SALT_WITNESS_SIZE).record(b.salt_size as f64);
-    histogram!(names::SALT_WITNESS_KEYS).record(b.kvs_count as f64);
-    histogram!(names::SALT_WITNESS_KVS_SIZE).record(b.salt_kvs_size as f64);
-    histogram!(names::MPT_WITNESS_SIZE).record(b.mpt_size as f64);
-}
+/// R2 witness-source metrics (live once the `--r2-*` flags configure a target).
+pub struct R2WitnessMetrics;
 
-// R2 witness source metrics (live once the `--r2-*` flags configure a target)
+impl R2WitnessMetrics {
+    /// Record a successful R2 witness fetch: duration (see [`names::WITNESS_FETCH_R2_TIME`]'s
+    /// description for what it covers) plus the same size breakdown as `on_witness_fetch`, so the
+    /// witness-size histograms count the blocks R2 serves as well as the ones RPC does.
+    pub fn on_fetch_success(duration: f64, breakdown: WitnessSizeBreakdown) {
+        histogram!(names::WITNESS_FETCH_R2_TIME).record(duration);
+        on_witness_fetch(breakdown);
+    }
 
-/// Record a successful R2 witness fetch: duration (see [`names::WITNESS_FETCH_R2_TIME`]'s
-/// description for what it covers) plus the same size breakdown as [`on_witness_fetch`], so the
-/// witness-size histograms count the blocks R2 serves as well as the ones RPC does.
-pub fn on_r2_witness_fetch_success(duration: f64, breakdown: WitnessSizeBreakdown) {
-    histogram!(names::WITNESS_FETCH_R2_TIME).record(duration);
-    on_witness_fetch(breakdown);
-}
+    /// Record one retried R2 witness GET attempt (transport/429/5xx, before the final outcome).
+    pub fn on_retry() {
+        counter!(names::R2_WITNESS_RETRY_ATTEMPTS_TOTAL).increment(1);
+    }
 
-/// Record one retried R2 witness GET attempt (transport/429/5xx, before the final outcome).
-pub fn on_r2_witness_retry() {
-    counter!(names::R2_WITNESS_RETRY_ATTEMPTS_TOTAL).increment(1);
-}
+    /// Record a failed R2 witness fetch, labelled by [`R2WitnessError::kind`].
+    pub fn on_error(kind: &'static str) {
+        counter!(names::R2_WITNESS_ERRORS_TOTAL, "kind" => kind).increment(1);
+    }
 
-/// Record a failed R2 witness fetch, labelled by [`R2WitnessError::kind`].
-pub fn on_r2_witness_error(kind: &'static str) {
-    counter!(names::R2_WITNESS_ERRORS_TOTAL, "kind" => kind).increment(1);
-}
-
-/// Record an R2 witness fetch that found no object near the polled head — the uploader still
-/// catching up. Deliberately not an error: see [`names::R2_WITNESS_FRONTIER_MISSES_TOTAL`].
-pub fn on_r2_witness_frontier_miss() {
-    counter!(names::R2_WITNESS_FRONTIER_MISSES_TOTAL).increment(1);
+    /// Record an R2 witness fetch that found no object near the polled head — the uploader still
+    /// catching up. Deliberately not an error: see [`names::R2_WITNESS_FRONTIER_MISSES_TOTAL`].
+    pub fn on_frontier_miss() {
+        counter!(names::R2_WITNESS_FRONTIER_MISSES_TOTAL).increment(1);
+    }
 }
