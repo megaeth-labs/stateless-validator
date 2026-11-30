@@ -20,6 +20,7 @@ cargo build --release
 cargo test                                    # all tests
 cargo test -p stateless-core                  # core crate only
 cargo test -p stateless-core -- test_name     # single test
+cargo test -p stateless-validator --features kona # kona backend: fixture sweeps + integration
 
 # Check compiler errors (preferred over clippy for quick checks)
 cargo check

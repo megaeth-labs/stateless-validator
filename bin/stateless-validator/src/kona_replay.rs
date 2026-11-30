@@ -498,7 +498,7 @@ mod tests {
             .expect("mainnet fixtures must contain a block whose parent is also a fixture")
     }
 
-    fn mainnet_validator(fx: &TestFixtures) -> KonaValidator {
+    fn validator_for(fx: &TestFixtures) -> KonaValidator {
         let chain_spec = ChainSpec::from_genesis(fx.load_genesis().unwrap());
         KonaValidator::new(&chain_spec).unwrap()
     }
@@ -517,7 +517,7 @@ mod tests {
             &fx.contracts,
         )
         .with_parent_header(parent);
-        mainnet_validator(fx).validate_block(input)
+        validator_for(fx).validate_block(input)
     }
 
     #[test]
@@ -525,7 +525,7 @@ mod tests {
         let fx = TestFixtures::mainnet_shared();
         let (_, hash) = paired_block_with_parent(fx);
 
-        let err = mainnet_validator(fx)
+        let err = validator_for(fx)
             .validate_block(ValidationInput::new(
                 &fx.blocks[&hash],
                 fx.salt_witnesses[&hash].clone(),
@@ -540,7 +540,7 @@ mod tests {
     fn kona_validator_validate_block_mainnet_fixtures() {
         let _logging = init_test_logging("stateless_validator");
         let fx = TestFixtures::mainnet_shared();
-        let validator = mainnet_validator(fx);
+        let validator = validator_for(fx);
         let paired = fx.paired_blocks();
         assert!(!paired.is_empty(), "no paired mainnet fixtures in test_data/mainnet");
 
@@ -571,6 +571,40 @@ mod tests {
                 .unwrap_or_else(|e| panic!("Kona validation failed for {number} ({hash}): {e:?}"));
             assert!(stats.block_replay_time > 0.0, "replay time should be measured");
         }
+    }
+
+    /// The same full sweep over the synthetic fixture set. The integration test drives these
+    /// blocks through the pipeline, but this pins the backend itself: every block with a local
+    /// parent is rebuilt by `kona_executor` and its derived header matches the claimed one.
+    #[test]
+    fn kona_validator_validate_synthetic_fixtures() {
+        let _logging = init_test_logging("stateless_validator");
+        let fx = TestFixtures::synthetic_shared();
+        let validator = validator_for(fx);
+
+        let mut checked = 0usize;
+        for (number, hash) in fx.paired_blocks() {
+            let block = &fx.blocks[&hash];
+            let Some(parent) = fx.blocks.get(&block.header.parent_hash) else {
+                // The fixture set's first block has no parent in the archive.
+                continue;
+            };
+
+            let input = ValidationInput::new(
+                block,
+                fx.salt_witnesses[&hash].clone(),
+                fx.mpt_witness(&hash),
+                &fx.contracts,
+            )
+            .with_parent_header(&parent.header.inner);
+
+            let stats = validator
+                .validate_block(input)
+                .unwrap_or_else(|e| panic!("Kona validation failed for {number} ({hash}): {e:?}"));
+            assert!(stats.block_replay_time > 0.0, "replay time should be measured");
+            checked += 1;
+        }
+        assert!(checked > 1, "synthetic fixtures must contain parent-linked blocks");
     }
 
     /// Every corrupted post-execution header field must be rejected, and the error must name
@@ -651,7 +685,7 @@ mod tests {
     #[test]
     fn kona_validator_requires_parent_header_flag_is_set() {
         let fx = TestFixtures::mainnet_shared();
-        let validator = mainnet_validator(fx);
+        let validator = validator_for(fx);
         // The generic parameter is irrelevant to the flag; pin it to the RPC block type.
         assert!(BlockValidator::<Block<Transaction>>::requires_parent_header(&validator));
     }

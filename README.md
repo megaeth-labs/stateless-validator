@@ -536,6 +536,7 @@ Metrics are available at `http://0.0.0.0:<port>/metrics`.
 cargo test                                    # all tests
 cargo test -p stateless-core                  # core crate only
 cargo test -p stateless-core -- test_name     # single test
+cargo test -p stateless-validator --features kona # kona backend: fixture sweeps + integration
 ```
 
 ### Linting
