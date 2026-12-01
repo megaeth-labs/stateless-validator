@@ -10,12 +10,15 @@
 //! sealed). The tests below pin exactly that by driving requests through this stack,
 //! not a replica.
 
+mod body_metrics;
+mod compression;
+mod response_size;
+pub(crate) mod timing;
+
 use tower::{
     ServiceBuilder,
     layer::util::{Identity, Stack},
 };
-
-use crate::{body_metrics, compression, response_size, timing};
 
 /// The middleware stack [`http_middleware`] composes, innermost layer first.
 pub(crate) type HttpMiddleware = ServiceBuilder<
@@ -60,9 +63,8 @@ mod tests {
     use http_body_util::{BodyExt, Full};
     use tower::{Service, ServiceExt};
 
-    use super::http_middleware;
-    use crate::{
-        compression::MIN_COMPRESS_SIZE, response_size::RESPONSE_SIZE_HEADER_NAME,
+    use super::{
+        compression::MIN_COMPRESS_SIZE, http_middleware, response_size::RESPONSE_SIZE_HEADER_NAME,
         timing::TIMING_HEADER_NAME,
     };
 

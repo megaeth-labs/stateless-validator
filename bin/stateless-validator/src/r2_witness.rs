@@ -90,10 +90,10 @@ impl R2WitnessClient {
         let result = self.get_witness_inner(number, hash).await;
         if let Err(e) = &result {
             if e.is_frontier_miss(r2_band(remote_head, number)) {
-                metrics::on_r2_witness_frontier_miss();
+                metrics::R2WitnessMetrics::on_frontier_miss();
                 debug!(number, %hash, "Frontier witness not in R2 yet; fetching over RPC");
             } else {
-                metrics::on_r2_witness_error(e.kind());
+                metrics::R2WitnessMetrics::on_error(e.kind());
                 warn!(
                     number,
                     %hash,
@@ -122,7 +122,7 @@ impl R2WitnessClient {
                 hash,
                 MAX_ATTEMPTS,
                 Some(deadline),
-                metrics::on_r2_witness_retry,
+                metrics::R2WitnessMetrics::on_retry,
             )
             .await?;
         let (bytes, queue_wait) = (fetched.bytes, fetched.queue_wait);
@@ -136,7 +136,7 @@ impl R2WitnessClient {
         trace!(number, "R2 witness fetched and decoded");
         // Queue wait on the self-imposed concurrency cap is subtracted: folded in, it would
         // masquerade as R2 slowness.
-        metrics::on_r2_witness_fetch_success(
+        metrics::R2WitnessMetrics::on_fetch_success(
             started.elapsed().saturating_sub(queue_wait).as_secs_f64(),
             WitnessSizeBreakdown::new(&witness.0, &witness.1),
         );

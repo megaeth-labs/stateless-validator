@@ -13,6 +13,13 @@ use tracing::{Instrument, debug, error, info, info_span, warn};
 
 use crate::pipeline::{config::PipelineConfig, traits::BlockFetcher};
 
+/// Outcome of awaiting the next completed task from [`FetcherState`].
+enum FetchCompletion<T> {
+    Succeeded { block_number: u64, item: T },
+    Failed { block_number: u64, error: eyre::Report },
+    Panicked { block_number: Option<u64>, error: tokio::task::JoinError },
+}
+
 /// Invariant: every block in `[base_block, next_block)` is in exactly one of
 /// `in_flight`, `sent`, or `failed`. All mutations go through the methods below.
 struct FetcherState<F: BlockFetcher> {
@@ -115,6 +122,26 @@ impl<F: BlockFetcher> FetcherState<F> {
     fn advance_base(&mut self) {
         while self.sent.remove(&self.base_block) {
             self.base_block += 1;
+        }
+    }
+
+    /// Awaits the next completed fetch task and updates `in_flight` / `sent` / `failed`.
+    ///
+    /// Cancel-safe: `JoinSet::join_next_with_id` does not mutate state until a task resolves.
+    async fn join_next(&mut self) -> Option<FetchCompletion<F::Output>> {
+        match self.tasks.join_next_with_id().await? {
+            Ok((_, (block_number, Ok(item)))) => {
+                self.on_success(block_number);
+                Some(FetchCompletion::Succeeded { block_number, item })
+            }
+            Ok((_, (block_number, Err(error)))) => {
+                self.on_failure(block_number);
+                Some(FetchCompletion::Failed { block_number, error })
+            }
+            Err(error) => {
+                let block_number = self.on_panic(error.id());
+                Some(FetchCompletion::Panicked { block_number, error })
+            }
         }
     }
 
@@ -243,7 +270,7 @@ pub async fn block_fetcher<F: BlockFetcher>(
             state.spawn(&fetcher, bn);
         }
         while state.in_flight_len() < max_in_flight &&
-            state.next_block <= spawn_ceiling &&
+            !state.window_exhausted(spawn_ceiling) &&
             state.window_width() < max_window &&
             !state.next_past_target(config.sync_target)
         {
@@ -259,35 +286,30 @@ pub async fn block_fetcher<F: BlockFetcher>(
             continue;
         }
 
-        // `_with_id` so a panicked task's `JoinError` maps back to its block number.
         let joined = tokio::select! {
-            r = state.tasks.join_next_with_id() => r,
+            r = state.join_next() => r,
             _ = shutdown.cancelled() => return Ok(()),
         };
 
         match joined {
-            Some(Ok((_, (bn, Ok(item))))) => {
-                state.on_success(bn);
+            Some(FetchCompletion::Succeeded { block_number: bn, item }) => {
                 if tx.send(item).await.is_err() {
                     info!("Channel closed, stopping");
                     return Ok(());
                 }
                 debug!(block_number = bn, "Block sent to pipeline");
             }
-            Some(Ok((_, (bn, Err(e))))) => {
+            Some(FetchCompletion::Failed { block_number: bn, error: e }) => {
                 // RPC client handles transient errors; anything here is deterministic
-                // (integrity check fails, etc.). Re-enqueue — next attempt rotates
-                // round-robin to a different provider.
-                state.on_failure(bn);
+                // (integrity check fails, etc.). Already re-enqueued — next attempt
+                // rotates round-robin to a different provider.
                 warn!(block_number = bn, error = %e, "Block fetch failed, re-enqueueing");
             }
-            Some(Err(join_err)) => {
-                let id = join_err.id();
-                if let Some(bn) = state.on_panic(id) {
-                    error!(block_number = bn, error = %join_err, "Fetch task panicked, re-enqueueing");
-                } else {
-                    error!(error = %join_err, "Fetch task panicked with unknown task id");
-                }
+            Some(FetchCompletion::Panicked { block_number: Some(bn), error: join_err }) => {
+                error!(block_number = bn, error = %join_err, "Fetch task panicked, re-enqueueing");
+            }
+            Some(FetchCompletion::Panicked { block_number: None, error: join_err }) => {
+                error!(error = %join_err, "Fetch task panicked with unknown task id");
             }
             None => {
                 // JoinSet drained unexpectedly — tolerable; loop will refill.

@@ -1,27 +1,16 @@
 //! Shared redb persistence layer for stateless validation.
 //!
-//! Provides table definitions, serialization helpers, and common database
-//! operations used by both `ValidatorDB` (stateless-validator) and
-//! `ServerDB` (debug-trace-server).
-//!
-//! Also contains [`ContractCache`], an in-memory write-through cache
-//! backed by any [`stateless_core::db::ContractStore`] implementation.
+//! Provides [`RedbStore`], the common redb-backed chain and contract store composed by both
+//! `ValidatorDB` (stateless-validator) and `ServerDB` (debug-trace-server), along with the
+//! bincode+lz4 codec helpers ([`encode_to_vec`] / [`decode_from_slice`]) and [`ContractCache`],
+//! an in-memory write-through cache backed by any [`stateless_core::db::ContractStore`].
 
 pub mod cache;
-pub mod helpers;
 pub mod serialize;
-pub mod tables;
+mod store;
+mod tables;
 
 pub use cache::{ContractCache, bytecode_weight};
-pub use helpers::{
-    ValidatedChain, read_anchor, read_block_hash, read_canonical_tip, read_contracts,
-    read_earliest_block, read_validated_chain, write_add_contracts, write_advance_chain,
-    write_reset_to_anchor, write_rewind_validated_chain, write_rollback_chain,
-};
-pub use serialize::{
-    decode_block_from_slice, decode_from_slice, encode_block_to_vec, encode_to_vec,
-};
-pub use tables::{
-    ANCHOR_BLOCK, BLOCK_DATA, BLOCK_RECORDS, CANONICAL_CHAIN, CONTRACTS, DEFAULT_MAX_CHAIN_LENGTH,
-    Database, GENESIS_CONFIG, WITNESSES, block_meta_from_tuple, block_meta_to_tuple,
-};
+pub use serialize::{decode_from_slice, encode_to_vec};
+pub use store::{RedbStore, ValidatedChain};
+pub use tables::DEFAULT_MAX_CHAIN_LENGTH;

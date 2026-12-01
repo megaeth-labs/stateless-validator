@@ -7806,16 +7806,13 @@ name = "stateless-db"
 version = "2.2.0"
 dependencies = [
  "alloy-primitives",
- "alloy-rpc-types-eth 2.0.5",
  "bincode 2.0.1",
  "dashmap",
  "lz4_flex",
- "op-alloy-rpc-types 2.0.0",
  "quick_cache",
  "redb",
  "revm",
  "serde",
- "serde_json",
  "stateless-core",
  "tempfile",
  "tracing",

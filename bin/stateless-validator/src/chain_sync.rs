@@ -120,7 +120,7 @@ impl BlockFetcher for ValidatorFetcher {
     async fn latest_block_number(&self) -> Result<u64> {
         let n = self.rpc_client.get_latest_block_number().await;
         self.remote_head.store(n, Ordering::Relaxed);
-        metrics::set_remote_chain_height(n);
+        metrics::ChainMetrics::set_remote_height(n);
         Ok(n)
     }
 
@@ -251,7 +251,10 @@ where
             .get(&codehashes)
             .map_err(|e| fail(format!("Failed to get contracts: {e}"), true))?;
 
-        metrics::on_contract_cache_read(contracts.len() as u64, missing_contracts.len() as u64);
+        metrics::ChainMetrics::on_contract_cache_read(
+            contracts.len() as u64,
+            missing_contracts.len() as u64,
+        );
 
         if !missing_contracts.is_empty() {
             // The unbounded `get_codes` retries transport errors forever, so the only way this
@@ -308,15 +311,11 @@ where
         match &validation_result {
             Ok(stats) => {
                 debug!(block_number, "Successfully validated block");
-                metrics::on_validation_success(
+                metrics::ChainMetrics::on_validation_success(
                     start.elapsed().as_secs_f64(),
-                    stats.witness_verification_time,
-                    stats.block_replay_time,
-                    stats.salt_update_time,
+                    stats,
                     tx_count,
                     gas_used,
-                    stats.state_reads,
-                    stats.state_writes,
                 );
                 Ok(ValidatedBlock {
                     block_number,
@@ -340,7 +339,7 @@ where
     }
 
     fn on_task_done(&self, worker_id: usize, success: bool) {
-        metrics::on_worker_task_done(worker_id, success);
+        metrics::ChainMetrics::on_worker_task_done(worker_id, success);
     }
 }
 
@@ -351,7 +350,7 @@ impl PipelineHooks for ValidatorHooks {
     type Output = ValidatedBlock;
 
     fn post_advance(&self, new_tip: &BlockMeta) -> eyre::Result<()> {
-        metrics::set_chain_height(new_tip.block_number);
+        metrics::ChainMetrics::set_local_height(new_tip.block_number);
         Ok(())
     }
 
@@ -361,7 +360,7 @@ impl PipelineHooks for ValidatorHooks {
         depth: u64,
         _reverted_hashes: &[alloy_primitives::BlockHash],
     ) -> eyre::Result<()> {
-        metrics::on_reorg(depth);
+        metrics::ChainMetrics::on_reorg(depth);
         Ok(())
     }
 }

@@ -19,8 +19,8 @@ use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use stateless_core::chain_spec::ChainSpec;
 use tracing::{trace, warn};
 
+use super::admission::{AdmissionError, AdmissionLimiter, ExecutionPermit};
 use crate::{
-    admission::{AdmissionError, AdmissionLimiter, ExecutionPermit},
     data_provider::{
         BlockData, DataProvider, DataProviderError, SLOW_STAGE_THRESHOLD_MS, TimeoutStage,
     },
@@ -415,7 +415,7 @@ fn classify_and_gate(
 /// sides itself through `metrics::record_admission_shed`.
 fn overloaded_err(method: &'static str) -> jsonrpsee::types::ErrorObjectOwned {
     metrics::record_rpc_error(method, ErrorReason::Overloaded);
-    crate::admission::queue_full_error()
+    super::admission::queue_full_error()
 }
 
 /// Maps a [`DataProviderError`] to a JSON-RPC error object.
@@ -1290,7 +1290,7 @@ mod tests {
             .acquire_execution(
                 METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
                 crate::response_cache::TraceWeight::Normal,
-                crate::rpc_middleware::test_support::far(),
+                crate::rpc::middleware::test_support::far(),
             )
             .await
             .expect("the test holds the gate's only permit");
@@ -1312,7 +1312,7 @@ mod tests {
             .acquire_execution(
                 METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
                 crate::response_cache::TraceWeight::Normal,
-                crate::rpc_middleware::test_support::far(),
+                crate::rpc::middleware::test_support::far(),
             )
             .await
             .expect("the test holds the gate's only permit");
@@ -1323,8 +1323,8 @@ mod tests {
             .trace_block_by_hash(B256::from([3u8; 32]), None)
             .await
             .expect_err("no permit is available and none will be");
-        assert_eq!(err.code(), crate::admission::QUEUE_FULL_CODE);
-        assert_eq!(err.message(), crate::admission::QUEUE_FULL_MESSAGE);
+        assert_eq!(err.code(), crate::rpc::admission::QUEUE_FULL_CODE);
+        assert_eq!(err.message(), crate::rpc::admission::QUEUE_FULL_MESSAGE);
         assert!(started.elapsed() < Duration::from_secs(5), "refused promptly, not timed out");
     }
 
