@@ -56,6 +56,42 @@ jobs:
         with:
           skip: ./target,*.zst
 
+  # Runs without an allowlist. The four runs cover the workspace `cfg` combinations.
+  # To upgrade, change DESLOP_VERSION and set DESLOP_SHA256 to the hash of that
+  # release's x86_64-unknown-linux-musl tarball (see its `.sha256` asset).
+  deslop-please:
+    name: Architecture lints (deslop-please)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      DESLOP_VERSION: 0.2.0
+      DESLOP_SHA256: af80470b3d7cccb7218e066f8d505d72492d00fc1736c5843955badbeef2ac0d
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install deslop-please
+        run: |
+          set -euo pipefail
+          archive="deslop-please-x86_64-unknown-linux-musl-v${DESLOP_VERSION}.tar.gz"
+          base_url="https://github.com/deterministic-machines/deslop-please/releases/download/v${DESLOP_VERSION}"
+          workdir="$RUNNER_TEMP/deslop-please"
+          mkdir -p "$workdir"
+          curl -fsSL -o "$workdir/$archive" "$base_url/$archive"
+          echo "${DESLOP_SHA256}  ${workdir}/${archive}" | sha256sum -c -
+          tar -xzf "$workdir/$archive" -C "$workdir" deslop-please
+          echo "$workdir" >> "$GITHUB_PATH"
+
+      - name: Run deslop-please
+        run: |
+          deslop-please --version
+          deslop-please
+          deslop-please --all-features
+          deslop-please --no-default-features
+          RUSTFLAGS="--cfg coverage_replayer_instrumented" deslop-please --all-features
+
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 60

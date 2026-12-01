@@ -114,9 +114,8 @@ impl<'a> TracingEnv<'a> {
             return Err(ValidationError::BlockIncomplete);
         };
 
-        let ext_env =
-            WitnessExternalEnv::from_light_witness(witness.light_witness(), block.header.number)
-                .map_err(ValidationError::EnvOracleConstructionFailed)?;
+        let ext_env = WitnessExternalEnv::from_light_witness_executor(witness, block.header.number)
+            .map_err(ValidationError::EnvOracleConstructionFailed)?;
 
         let exec = create_block_execution_env(chain_spec, &block.header.inner, ext_env);
 

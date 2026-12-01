@@ -295,9 +295,22 @@ impl StateReader for LightWitnessExecutor {
 }
 
 impl LightWitnessExecutor {
-    /// The wrapped witness.
-    pub fn light_witness(&self) -> &LightWitness {
-        &self.light_witness
+    /// Number of key-value entries in the underlying witness.
+    pub fn kvs_len(&self) -> usize {
+        self.light_witness.kvs.len()
+    }
+
+    /// Number of bucket-level entries in the underlying witness.
+    pub fn levels_len(&self) -> usize {
+        self.light_witness.levels.len()
+    }
+
+    /// Iterates over the underlying witness key-value entries in `range`.
+    pub(crate) fn kvs_range(
+        &self,
+        range: RangeInclusive<SaltKey>,
+    ) -> impl Iterator<Item = (&SaltKey, &Option<SaltValue>)> {
+        self.light_witness.kvs.range(range)
     }
 
     /// The plain keys indexed by the direct-lookup table, one per non-meta

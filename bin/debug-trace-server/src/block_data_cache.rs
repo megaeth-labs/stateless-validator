@@ -20,20 +20,49 @@ use std::{
 };
 
 use alloy_consensus::Transaction;
-use alloy_primitives::B256;
-use alloy_rpc_types_eth::BlockTransactions;
+use alloy_primitives::{B256, map::HashMap};
+use alloy_rpc_types_eth::{Block, BlockTransactions};
+use op_alloy_rpc_types::Transaction as OpTransaction;
 use quick_cache::{
     OptionsBuilder, Weighter,
     sync::{Cache, DefaultLifecycle},
 };
+use revm::state::Bytecode;
 use stateless_common::witness_size::light_witness_executor_memory_bytes;
+use stateless_core::{LightWitness, LightWitnessExecutor};
 use stateless_db::bytecode_weight;
 use tracing::debug;
 
-use crate::{
-    data_provider::BlockData,
-    metrics::{CACHE_TYPE_BLOCK_DATA, CacheMetrics, CacheStats},
-};
+use crate::metrics::{CACHE_TYPE_BLOCK_DATA, CacheMetrics, CacheStats};
+
+/// Block data required for EVM tracing/execution.
+///
+/// Not `Clone`: all callers hold `Arc<BlockData>` and clone the `Arc`, not the inner
+/// struct. The full block + witness + contract map is megabytes, so deep-cloning was
+/// never cheap and is never needed.
+pub struct BlockData {
+    /// The block with full transaction data.
+    pub block: Block<OpTransaction>,
+    /// The witness in execution form (light witness plus direct-lookup table), built once
+    /// per block and shared by every trace request.
+    pub witness: LightWitnessExecutor,
+    /// Contract bytecodes keyed by code hash, required for EVM execution.
+    /// `Bytecode` is internally reference-counted, so values share their underlying allocation
+    /// with the `ContractCache` (and across `BlockData` clones) via cheap refcount-bump clones.
+    pub contracts: HashMap<B256, Bytecode>,
+}
+
+impl BlockData {
+    /// Assembles a block's data, wrapping the witness in its execution form — the one place
+    /// its direct-lookup table is built.
+    pub fn new(
+        block: Block<OpTransaction>,
+        witness: LightWitness,
+        contracts: HashMap<B256, Bytecode>,
+    ) -> Self {
+        Self { block, witness: witness.into(), contracts }
+    }
+}
 
 /// Default maximum memory for the block-data cache (1 GB).
 pub const DEFAULT_BLOCK_DATA_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
@@ -228,6 +257,34 @@ impl BlockDataCache {
     }
 }
 
+/// Synthetic [`BlockData`] fixtures shared with `data_provider` and `tracing_executor` tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use stateless_test_utils::fixtures::TestFixtures;
+
+    use super::*;
+
+    /// The `(block, light witness, full fixture contract map)` triple behind
+    /// [`fixture_block_data`], before the witness is wrapped in its execution form — for
+    /// callers that need the plain `LightWitness` (e.g. the stub block store).
+    pub(crate) fn fixture_parts() -> (Block<OpTransaction>, LightWitness, HashMap<B256, Bytecode>) {
+        let fixtures = TestFixtures::synthetic_shared();
+        let (_, hash) = fixtures.paired_blocks().into_iter().next().expect("paired fixture");
+        let block = fixtures.blocks[&hash].clone();
+        let witness = LightWitness::from(&fixtures.salt_witnesses[&hash]);
+        let contracts: HashMap<B256, Bytecode> =
+            fixtures.contracts.iter().map(|(h, code)| (*h, code.clone())).collect();
+        (block, witness, contracts)
+    }
+
+    /// Builds a real [`BlockData`] (block, witness in execution form, full fixture contract
+    /// map) from the shared synthetic fixture set.
+    pub(crate) fn fixture_block_data() -> BlockData {
+        let (block, witness, contracts) = fixture_parts();
+        BlockData::new(block, witness, contracts)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloy_consensus::{Signed, TxEip7702, transaction::Recovered};
@@ -239,10 +296,8 @@ mod tests {
         },
         op_alloy_consensus::OpTxEnvelope,
     };
-    use revm::state::Bytecode;
 
-    use super::*;
-    use crate::data_provider::test_support::fixture_block_data;
+    use super::{test_support::fixture_block_data, *};
 
     #[test]
     fn weigher_charges_witness_contracts_and_transactions() {
