@@ -24,24 +24,21 @@
 //! ## Parity-style (trace_* methods)
 //! - `LocalizedTransactionTrace` - Flat call traces with block/tx context
 
-use alloy_consensus::Transaction;
+use alloy_consensus::{Transaction, transaction::Recovered};
 use alloy_evm::{Evm as EvmTrait, block::BlockExecutor};
-use alloy_op_evm::block::OpAlloyReceiptBuilder;
 use alloy_primitives::{B256, map::HashMap};
 use alloy_rpc_types_eth::{Block, BlockTransactions, TransactionInfo};
 use alloy_rpc_types_trace::{
     geth::{
-        FourByteFrame, GethDebugBuiltInTracerType, GethDebugTracerType, GethDebugTracingOptions,
-        GethTrace, NoopFrame, TraceResult,
+        FourByteFrame, GethDebugBuiltInTracerType, GethDebugTracerConfig, GethDebugTracerType,
+        GethDebugTracingOptions, GethTrace, NoopFrame, TraceResult,
         call::{CallConfig, FlatCallConfig},
         pre_state::{AccountState, PreStateConfig, PreStateFrame},
     },
     parity::LocalizedTransactionTrace,
 };
 use eyre::Result;
-use mega_evm::{
-    BlockLimits, MegaBlockExecutionCtx, MegaBlockExecutorFactory, MegaEvmFactory, MegaHardforks,
-};
+use op_alloy_consensus::OpTxEnvelope;
 use op_alloy_network::TransactionResponse;
 use op_alloy_rpc_types::Transaction as OpTransaction;
 use revm::{
@@ -56,19 +53,15 @@ use revm_inspectors::tracing::{
 };
 use stateless_core::{
     chain_spec::ChainSpec,
-    data_types::iter_code_hashes,
     evm_database::{WitnessDatabase, WitnessExternalEnv},
-    executor::{ValidationError, create_evm_env},
+    executor::{BlockExecutionEnv, ValidationError, create_block_execution_env},
     light_witness::{LightWitness, LightWitnessExecutor},
 };
 use tracing::{instrument, trace, warn};
 
 /// Returns distinct contract code hashes referenced by the witness, sorted for stable ordering.
 pub fn extract_code_hashes(witness: &LightWitness) -> Vec<B256> {
-    let mut code_hashes: Vec<B256> = iter_code_hashes(&witness.kvs).collect();
-    code_hashes.sort();
-    code_hashes.dedup();
-    code_hashes
+    stateless_core::collect_code_hashes(&witness.kvs)
 }
 
 // TracerKind - Unified enum for TracingInspector-based tracers
@@ -101,73 +94,35 @@ impl TracerKind {
 // Fast Tracing Environment Setup (for LightWitness)
 /// Pre-built execution environment for fast tracing operations.
 struct TracingEnv<'a> {
-    /// Consensus header of the block this env was built from — the single projection point,
-    /// so the witness DB can never be paired with a different block's header.
-    header: &'a alloy_consensus::Header,
     transactions: &'a [OpTransaction],
-    executor_factory: MegaBlockExecutorFactory<
-        ChainSpec,
-        MegaEvmFactory<WitnessExternalEnv>,
-        OpAlloyReceiptBuilder,
-    >,
-    block_ctx: MegaBlockExecutionCtx,
-    evm_env: alloy_evm::EvmEnv<mega_evm::MegaSpecId>,
-    light_witness_executor: LightWitnessExecutor,
+    /// Shared with `replay_block`: the same env, factory, hardfork → limits mapping, and
+    /// extra_data (system transactions) the validator executes with.
+    exec: BlockExecutionEnv<WitnessExternalEnv>,
+    /// Witness DB built from the consensus header of the block this env was built from —
+    /// the single projection point, so it can never be paired with a different block's header.
+    db: WitnessDatabase<'a, LightWitnessExecutor>,
 }
 
 impl<'a> TracingEnv<'a> {
     fn new(
         chain_spec: &ChainSpec,
         block: &'a Block<OpTransaction>,
-        light_witness: LightWitness,
+        witness: &'a LightWitnessExecutor,
+        contracts: &'a HashMap<B256, Bytecode>,
     ) -> Result<Self, ValidationError> {
         let BlockTransactions::Full(transactions) = &block.transactions else {
             return Err(ValidationError::BlockIncomplete);
         };
 
-        let ext_env = WitnessExternalEnv::from_light_witness(&light_witness, block.header.number)
-            .map_err(ValidationError::EnvOracleConstructionFailed)?;
+        let ext_env =
+            WitnessExternalEnv::from_light_witness(witness.light_witness(), block.header.number)
+                .map_err(ValidationError::EnvOracleConstructionFailed)?;
 
-        let light_witness_executor = LightWitnessExecutor::from(light_witness);
-        let evm_env = create_evm_env(&block.header.inner, chain_spec);
+        let exec = create_block_execution_env(chain_spec, &block.header.inner, ext_env);
 
-        let evm_factory = MegaEvmFactory::new().with_external_env_factory(ext_env);
-        let executor_factory = MegaBlockExecutorFactory::new(
-            chain_spec.clone(),
-            evm_factory,
-            OpAlloyReceiptBuilder::default(),
-        );
+        let db = WitnessDatabase { header: &block.header.inner, witness, contracts };
 
-        let hardfork = chain_spec.hardfork(block.header.timestamp);
-        let block_limits = if let Some(hardfork) = hardfork {
-            BlockLimits::from_hardfork_and_block_gas_limit(hardfork, block.header.gas_limit)
-        } else {
-            BlockLimits::no_limits()
-        };
-
-        // Use actual extra_data (contains system transactions) to match validator behavior.
-        let block_ctx = MegaBlockExecutionCtx::new(
-            block.header.parent_hash,
-            block.header.parent_beacon_block_root,
-            block.header.extra_data.clone(),
-            block_limits,
-        );
-
-        Ok(Self {
-            header: &block.header.inner,
-            transactions,
-            executor_factory,
-            block_ctx,
-            evm_env,
-            light_witness_executor,
-        })
-    }
-
-    fn create_witness_db<'b>(
-        &'b self,
-        contracts: &'b HashMap<B256, Bytecode>,
-    ) -> WitnessDatabase<'b, LightWitnessExecutor> {
-        WitnessDatabase { header: self.header, witness: &self.light_witness_executor, contracts }
+        Ok(Self { transactions, exec, db })
     }
 }
 
@@ -178,11 +133,124 @@ fn tx_info_at(block: &Block<OpTransaction>, tx: &OpTransaction, index: usize) ->
         block_hash: Some(block.header.hash),
         block_number: Some(block.header.number),
         base_fee: block.header.base_fee_per_gas,
+        block_timestamp: Some(block.header.timestamp),
     }
 }
 
-fn replay_error(msg: impl std::fmt::Display) -> ValidationError {
-    ValidationError::BlockReplayFailed(alloy_evm::block::BlockExecutionError::msg(msg))
+/// Why a trace failed — the discriminant the RPC layer keys cache hygiene off.
+///
+/// Only [`Self::Data`] may evict the block's entry from the block-data cache: the block's
+/// witness/env failed to replay, so the cached data itself is bad and must be refetched.
+/// [`Self::Request`] failures (invalid tracer configs, tracer construction or output
+/// errors) say nothing about the data — evicting on them would let any client drop hot
+/// entries at will with one cheap invalid request, since mux/JS shapes bypass the
+/// response cache.
+#[derive(Debug, thiserror::Error)]
+pub enum TraceError {
+    /// The request is at fault; the block data is fine.
+    #[error("{0}")]
+    Request(String),
+    /// The block's data failed to replay (bad or incomplete witness, env mismatch).
+    #[error(transparent)]
+    Data(#[from] ValidationError),
+}
+
+/// Request-attributable error: tracer config parsing, inspector construction, or tracer
+/// output — nothing about the block's data. New sites pick a constructor by failure kind
+/// instead of hand-assembling a [`TraceError`] variant.
+fn request_error(context: &str, e: impl std::fmt::Debug) -> TraceError {
+    TraceError::Request(format!("{context}: {e:?}"))
+}
+
+/// Data-attributable error for a trace frame that failed to build: the prestate/mux frame
+/// builders fail only on witness/DB reads (`DB::Error`), so a failure indicates bad block
+/// data just like a replay failure.
+fn frame_build_error(context: &str, e: impl std::fmt::Debug) -> ValidationError {
+    ValidationError::BlockReplayFailed(alloy_evm::block::BlockExecutionError::msg(format!(
+        "{context}: {e:?}"
+    )))
+}
+
+/// Logs and types a per-transaction replay failure. A canonical block's transactions
+/// always execute (reverts included) against correct state, so a replay failure means the
+/// witness/env data is bad — callers abort the trace with this data-attributable error so
+/// the RPC layer drops the poisoned data, instead of returning a cacheable `Ok` full of
+/// `TraceResult::Error` entries.
+fn tx_replay_failure(
+    index: usize,
+    tx_hash: B256,
+    e: alloy_evm::block::BlockExecutionError,
+) -> ValidationError {
+    warn!(tx_index = index, tx_hash = %tx_hash, %e, "Transaction trace failed");
+    ValidationError::BlockReplayFailed(e)
+}
+
+/// Parses the mux `tracerConfig` and builds its inspector — the one home for the mux
+/// construction path shared by the block and transaction dispatchers. Per-tx resets
+/// clone the pristine inspector instead of re-parsing the config.
+fn mux_inspector(tracer_config: &GethDebugTracerConfig) -> Result<MuxInspector, TraceError> {
+    let config = tracer_config
+        .clone()
+        .into_mux_config()
+        .map_err(|e| request_error("invalid muxTracer tracerConfig", e))?;
+    // Since alloy 2.x, an unknown tracer name inside a mux config parses (as a JS
+    // tracer key) and is only rejected here by the inspector — still config-attributable,
+    // so the context matches the serde-failure wording.
+    MuxInspector::try_from_config(config)
+        .map_err(|e| request_error("invalid muxTracer tracerConfig", e))
+}
+
+/// Parses a config-reading builtin's `tracerConfig` into its [`TracerKind`] — the one
+/// home for the strict-parse contract shared by the block and transaction dispatchers.
+///
+/// Defense in depth: RPC handlers already reject malformed configs via
+/// `RequestShape::classify` (-32602) before the executor runs, so from the current entry
+/// points this rejection is unreachable — but a malformed config must never silently
+/// trace with default settings if a future entry point skips the boundary gate. The
+/// executor guarantees only that much: its rejection surfaces as a request-attributable
+/// [`TraceError`], not as the gate's `-32602` wire code.
+fn builtin_tracer_kind(
+    builtin: GethDebugBuiltInTracerType,
+    tracer_config: &GethDebugTracerConfig,
+) -> Result<TracerKind, TraceError> {
+    let config = tracer_config.clone();
+    match builtin {
+        GethDebugBuiltInTracerType::CallTracer => config
+            .into_call_config()
+            .map(TracerKind::Call)
+            .map_err(|e| request_error("invalid callTracer tracerConfig", e)),
+        GethDebugBuiltInTracerType::PreStateTracer => config
+            .into_pre_state_config()
+            .map(TracerKind::PreState)
+            .map_err(|e| request_error("invalid prestateTracer tracerConfig", e)),
+        GethDebugBuiltInTracerType::FlatCallTracer => config
+            .into_flat_call_config()
+            .map(TracerKind::FlatCall)
+            .map_err(|e| request_error("invalid flatCallTracer tracerConfig", e)),
+        // Unsupported: normally rejected by `RequestShape::classify` (-32602) before
+        // the executor runs; the dispatchers route it here so the message has one home.
+        GethDebugBuiltInTracerType::Erc7562Tracer => {
+            Err(request_error("Unsupported tracer", "erc7562Tracer"))
+        }
+        // Not TracingInspector tracers: the dispatchers execute these in their own arms
+        // (mux via `mux_inspector`) and never route them here; kept total — a request
+        // error rather than a panic.
+        GethDebugBuiltInTracerType::FourByteTracer |
+        GethDebugBuiltInTracerType::NoopTracer |
+        GethDebugBuiltInTracerType::MuxTracer => {
+            Err(request_error("tracer takes no typed tracerConfig here", builtin))
+        }
+    }
+}
+
+/// Builds a [`JsInspector`] for one transaction context (request-attributable on failure).
+fn js_inspector(
+    code: String,
+    config: serde_json::Value,
+    ctx: TransactionContext,
+) -> Result<JsInspector, TraceError> {
+    JsInspector::with_transaction_context(code, config, ctx)
+        .map_err(|e| request_error("Failed to create JsInspector", e))
 }
 
 fn make_tx_ctx(info: &TransactionInfo) -> TransactionContext {
@@ -193,29 +261,97 @@ fn make_tx_ctx(info: &TransactionInfo) -> TransactionContext {
     }
 }
 
-macro_rules! setup_executor {
-    ($env:expr, $state:expr, $inspector:expr => $executor:ident) => {
-        let mut $executor = $env.executor_factory.create_executor_with_inspector(
-            $state,
-            $env.block_ctx.clone(),
-            $env.evm_env.clone(),
-            $inspector,
-        );
-        $executor.apply_pre_execution_changes().map_err(ValidationError::BlockReplayFailed)?;
-    };
-}
-
-macro_rules! replay_preceding_txs {
-    ($executor:expr, $env:expr, $tx_index:expr) => {
-        for tx in $env.transactions.iter().take($tx_index) {
-            $executor
-                .execute_transaction(&tx.inner.inner)
-                .map_err(ValidationError::BlockReplayFailed)?;
-        }
-    };
+/// Replays the transactions preceding `tx_index` through `executor` (discarding their
+/// output) so the target transaction executes against its true intra-block prestate.
+fn replay_preceding_txs<E>(
+    executor: &mut E,
+    env: &TracingEnv<'_>,
+    tx_index: usize,
+) -> Result<(), ValidationError>
+where
+    E: BlockExecutor,
+    for<'t> &'t Recovered<OpTxEnvelope>: alloy_evm::block::ExecutableTx<E>,
+{
+    for tx in env.transactions.iter().take(tx_index) {
+        executor
+            .execute_transaction(&tx.inner.inner)
+            .map_err(ValidationError::BlockReplayFailed)?;
+    }
+    Ok(())
 }
 
 // TracingInspector-based helpers (shared by Call, PreState, FlatCall, Default)
+/// Extracts the traced transaction's frame from the executor's inspector — the one
+/// home for the four `TracerKind` frame builders, shared by the block and
+/// single-transaction paths.
+///
+/// Evaluates to `Result<GethTrace, ValidationError>`. The `FlatCall` arm takes the
+/// inspector by value (leaving a fresh one behind, which doubles as its per-tx
+/// reset); every other arm leaves the recorded inspector in place for the caller to
+/// reset. `$info` is only evaluated by the `FlatCall` arm.
+macro_rules! extract_trace_frame {
+    ($executor:ident, $tracer:expr, $result_and_state:expr, $tx_gas_limit:expr, $info:expr) => {{
+        let result_and_state = &$result_and_state;
+        match $tracer {
+            TracerKind::Call(call_config) => {
+                let gas_used = result_and_state.result.tx_gas_used();
+                let inspector = $executor.inspector_mut();
+                inspector.set_transaction_gas_limit($tx_gas_limit);
+                Ok(GethTrace::from(
+                    inspector.geth_builder().geth_call_traces(*call_config, gas_used),
+                ))
+            }
+            TracerKind::PreState(prestate_config) => {
+                $executor.inspector_mut().set_transaction_gas_limit($tx_gas_limit);
+                let frame_result = {
+                    let db = $executor.evm.db();
+                    let inspector = $executor.inspector();
+                    inspector.geth_builder().geth_prestate_traces(
+                        result_and_state,
+                        prestate_config,
+                        db,
+                    )
+                };
+                match frame_result {
+                    Ok(frame) => {
+                        let final_frame = if prestate_config.is_diff_mode() {
+                            let db = $executor.evm.db();
+                            add_accessed_unchanged_accounts(frame, &result_and_state.state, db)
+                        } else {
+                            frame
+                        };
+                        Ok(GethTrace::from(final_frame))
+                    }
+                    Err(e) => Err(frame_build_error("PreState trace failed", e)),
+                }
+            }
+            TracerKind::FlatCall(_) => {
+                // Take the inspector rather than cloning its recorded trace arena.
+                let frame: alloy_rpc_types_trace::geth::call::FlatCallFrame =
+                    core::mem::replace($executor.inspector_mut(), $tracer.create_inspector())
+                        .with_transaction_gas_limit($tx_gas_limit)
+                        .into_parity_builder()
+                        .into_localized_transaction_traces($info);
+                Ok(GethTrace::from(frame))
+            }
+            TracerKind::Default(opts) => {
+                let gas_used = result_and_state.result.tx_gas_used();
+                let return_value = result_and_state.result.output().cloned().unwrap_or_default();
+                let inspector = $executor.inspector_mut();
+                inspector.set_transaction_gas_limit($tx_gas_limit);
+                // alloy-rpc-types-trace 2.x serializes `returnValue` with a "0x" prefix
+                // on both sides, so the frame is emitted as-is (the 1.x era needed a
+                // prefix-stripping shim to match mega-reth).
+                Ok(GethTrace::from(inspector.geth_builder().geth_traces(
+                    gas_used,
+                    return_value,
+                    opts.config,
+                )))
+            }
+        }
+    }};
+}
+
 /// Traces all transactions in a block using a `TracingInspector`-based tracer.
 ///
 /// Handles executor creation, pre-execution, tx loop, trace extraction, inspector
@@ -228,7 +364,7 @@ fn trace_block_with_tracing_inspector(
     >,
     tracer: &TracerKind,
 ) -> Result<Vec<TraceResult>, ValidationError> {
-    setup_executor!(env, state, tracer.create_inspector() => executor);
+    let mut executor = env.exec.start_executor_with_inspector(state, tracer.create_inspector())?;
 
     let mut results = Vec::with_capacity(env.transactions.len());
     for (index, tx) in env.transactions.iter().enumerate() {
@@ -238,101 +374,25 @@ fn trace_block_with_tracing_inspector(
 
         match executor.run_transaction(recovered_tx) {
             Ok(outcome) => {
-                let state_changes = outcome.inner.state.clone();
+                let result_and_state = outcome.inner.result_and_state;
+                let trace_result = extract_trace_frame!(
+                    executor,
+                    tracer,
+                    result_and_state,
+                    tx.inner.gas_limit(),
+                    tx_info_at(block, tx, index)
+                )?;
 
-                let trace_result = match tracer {
-                    TracerKind::Call(call_config) => {
-                        let gas_used = outcome.inner.result.gas_used();
-                        let inspector = executor.inspector_mut();
-                        inspector.set_transaction_gas_limit(tx.inner.gas_limit());
-                        let frame =
-                            inspector.geth_builder().geth_call_traces(*call_config, gas_used);
-                        Ok(GethTrace::from(frame))
-                    }
-                    TracerKind::PreState(prestate_config) => {
-                        let result_and_state = revm::context::result::ResultAndState {
-                            result: outcome.inner.result,
-                            state: outcome.inner.state,
-                        };
-                        executor.inspector_mut().set_transaction_gas_limit(tx.inner.gas_limit());
-                        let frame_result = {
-                            let db = executor.evm.db();
-                            let inspector = executor.inspector();
-                            inspector.geth_builder().geth_prestate_traces(
-                                &result_and_state,
-                                prestate_config,
-                                db,
-                            )
-                        };
-                        match frame_result {
-                            Ok(frame) => {
-                                let final_frame = if prestate_config.is_diff_mode() {
-                                    let db = executor.evm.db();
-                                    add_accessed_unchanged_accounts(frame, &state_changes, db)
-                                } else {
-                                    frame
-                                };
-                                Ok(GethTrace::from(final_frame))
-                            }
-                            Err(e) => Err(format!("PreState trace failed: {:?}", e)),
-                        }
-                    }
-                    TracerKind::FlatCall(_) => {
-                        let info = tx_info_at(block, tx, index);
-                        let frame: alloy_rpc_types_trace::geth::call::FlatCallFrame = executor
-                            .inspector()
-                            .clone()
-                            .with_transaction_gas_limit(tx.inner.gas_limit())
-                            .into_parity_builder()
-                            .into_localized_transaction_traces(info);
-                        Ok(GethTrace::from(frame))
-                    }
-                    TracerKind::Default(opts) => {
-                        let gas_used = outcome.inner.result.gas_used();
-                        let return_value =
-                            outcome.inner.result.output().cloned().unwrap_or_default();
-                        let inspector = executor.inspector_mut();
-                        inspector.set_transaction_gas_limit(tx.inner.gas_limit());
-                        let frame = inspector.geth_builder().geth_traces(
-                            gas_used,
-                            return_value,
-                            opts.config,
-                        );
+                results.push(TraceResult::Success { result: trace_result, tx_hash: Some(tx_hash) });
 
-                        // Convert DefaultFrame to JSON and fix returnValue serialization.
-                        // alloy-rpc-types-trace 1.1.2 serializes Bytes with "0x" prefix,
-                        // but mega-reth uses v1.0.23 which serializes without prefix.
-                        let mut frame_value = serde_json::to_value(frame).unwrap();
-                        if let Some(rv) = frame_value.get_mut("returnValue") &&
-                            let Some(s) = rv.as_str()
-                        {
-                            *rv = serde_json::Value::String(
-                                s.strip_prefix("0x").unwrap_or(s).to_string(),
-                            );
-                        }
-                        Ok(GethTrace::JS(frame_value))
-                    }
-                };
-
-                match trace_result {
-                    Ok(geth_trace) => {
-                        results.push(TraceResult::Success {
-                            result: geth_trace,
-                            tx_hash: Some(tx_hash),
-                        });
-                    }
-                    Err(e) => {
-                        results.push(TraceResult::Error { error: e, tx_hash: Some(tx_hash) });
-                    }
+                // The FlatCall arm already left a fresh inspector behind when it took
+                // the recorded one.
+                if !matches!(tracer, TracerKind::FlatCall(_)) {
+                    *executor.inspector_mut() = tracer.create_inspector();
                 }
-
-                *executor.inspector_mut() = tracer.create_inspector();
-                executor.evm.db_mut().commit(state_changes);
+                executor.evm.db_mut().commit(result_and_state.state);
             }
-            Err(e) => {
-                warn!(tx_index = index, tx_hash = %tx_hash, %e, "Transaction trace failed");
-                results.push(TraceResult::Error { error: e.to_string(), tx_hash: Some(tx_hash) });
-            }
+            Err(e) => return Err(tx_replay_failure(index, tx_hash, e)),
         }
     }
     Ok(results)
@@ -340,8 +400,8 @@ fn trace_block_with_tracing_inspector(
 
 /// Traces a single transaction using a `TracingInspector`-based tracer.
 ///
-/// Creates executor, applies pre-execution, replays preceding txs, resets
-/// inspector, runs the target tx, and extracts the trace.
+/// Creates executor, applies pre-execution, replays preceding txs (without
+/// recording), installs the real tracer, runs the target tx, and extracts the trace.
 fn trace_tx_with_tracing_inspector(
     env: &TracingEnv<'_>,
     block: &Block<OpTransaction>,
@@ -350,9 +410,14 @@ fn trace_tx_with_tracing_inspector(
     >,
     tx_index: usize,
     tracer: &TracerKind,
-) -> Result<GethTrace, ValidationError> {
-    setup_executor!(env, state, tracer.create_inspector() => executor);
-    replay_preceding_txs!(executor, env, tx_index);
+) -> Result<GethTrace, TraceError> {
+    // Preceding transactions only rebuild state; a none-config inspector skips
+    // recording their every step just to discard it.
+    let mut executor = env.exec.start_executor_with_inspector(
+        state,
+        TracingInspector::new(TracingInspectorConfig::none()),
+    )?;
+    replay_preceding_txs(&mut executor, env, tx_index)?;
 
     *executor.inspector_mut() = tracer.create_inspector();
 
@@ -363,72 +428,14 @@ fn trace_tx_with_tracing_inspector(
     let outcome =
         executor.run_transaction(recovered_target).map_err(ValidationError::BlockReplayFailed)?;
 
-    match tracer {
-        TracerKind::Call(call_config) => {
-            let gas_used = outcome.inner.result.gas_used();
-            let inspector = executor.inspector_mut();
-            inspector.set_transaction_gas_limit(tx_gas_limit);
-            let frame = inspector.geth_builder().geth_call_traces(*call_config, gas_used);
-            Ok(frame.into())
-        }
-        TracerKind::PreState(prestate_config) => {
-            let state_changes = outcome.inner.state.clone();
-            let result_and_state = revm::context::result::ResultAndState {
-                result: outcome.inner.result,
-                state: outcome.inner.state,
-            };
-
-            executor.inspector_mut().set_transaction_gas_limit(tx_gas_limit);
-            let frame_result = {
-                let db = executor.evm.db();
-                let inspector = executor.inspector();
-                inspector.geth_builder().geth_prestate_traces(
-                    &result_and_state,
-                    prestate_config,
-                    db,
-                )
-            };
-
-            match frame_result {
-                Ok(frame) => {
-                    let final_frame = if prestate_config.is_diff_mode() {
-                        let db = executor.evm.db();
-                        add_accessed_unchanged_accounts(frame, &state_changes, db)
-                    } else {
-                        frame
-                    };
-                    Ok(final_frame.into())
-                }
-                Err(e) => Err(replay_error(format!("PreState trace failed: {:?}", e))),
-            }
-        }
-        TracerKind::FlatCall(_) => {
-            let info = tx_info_at(block, target_tx, tx_index);
-            let frame: alloy_rpc_types_trace::geth::call::FlatCallFrame = executor
-                .inspector()
-                .clone()
-                .with_transaction_gas_limit(tx_gas_limit)
-                .into_parity_builder()
-                .into_localized_transaction_traces(info);
-            Ok(frame.into())
-        }
-        TracerKind::Default(opts) => {
-            let gas_used = outcome.inner.result.gas_used();
-            let return_value = outcome.inner.result.output().cloned().unwrap_or_default();
-
-            let inspector = executor.inspector_mut();
-            inspector.set_transaction_gas_limit(tx_gas_limit);
-            let frame = inspector.geth_builder().geth_traces(gas_used, return_value, opts.config);
-
-            let mut frame_value = serde_json::to_value(frame).unwrap();
-            if let Some(rv) = frame_value.get_mut("returnValue") &&
-                let Some(s) = rv.as_str()
-            {
-                *rv = serde_json::Value::String(s.strip_prefix("0x").unwrap_or(s).to_string());
-            }
-            Ok(GethTrace::JS(frame_value))
-        }
-    }
+    extract_trace_frame!(
+        executor,
+        tracer,
+        outcome.inner.result_and_state,
+        tx_gas_limit,
+        tx_info_at(block, target_tx, tx_index)
+    )
+    .map_err(TraceError::from)
 }
 
 // Public API - Geth-style Tracing
@@ -441,16 +448,15 @@ fn trace_tx_with_tracing_inspector(
 pub fn trace_block(
     chain_spec: &ChainSpec,
     block: &Block<OpTransaction>,
-    witness: LightWitness,
+    witness: &LightWitnessExecutor,
     contracts: &HashMap<B256, Bytecode>,
     opts: GethDebugTracingOptions,
-) -> Result<Vec<TraceResult>, ValidationError> {
-    let env = TracingEnv::new(chain_spec, block, witness)?;
+) -> Result<Vec<TraceResult>, TraceError> {
+    let env = TracingEnv::new(chain_spec, block, witness, contracts)?;
 
     trace!(tx_count = env.transactions.len(), "Starting block trace");
 
-    let witness_db = env.create_witness_db(contracts);
-    let cache_db = CacheDB::new(&witness_db);
+    let cache_db = CacheDB::new(&env.db);
     let mut state = State::builder().with_database_ref(&cache_db).build();
 
     let GethDebugTracingOptions { tracer, tracer_config, .. } = &opts;
@@ -467,40 +473,23 @@ pub fn trace_block(
                     })
                     .collect(),
 
-                GethDebugBuiltInTracerType::CallTracer => {
-                    let call_config = tracer_config.clone().into_call_config().unwrap_or_default();
-                    trace_block_with_tracing_inspector(
-                        &env,
-                        block,
-                        &mut state,
-                        &TracerKind::Call(call_config),
-                    )?
-                }
-
-                GethDebugBuiltInTracerType::PreStateTracer => {
-                    let prestate_config =
-                        tracer_config.clone().into_pre_state_config().unwrap_or_default();
-                    trace_block_with_tracing_inspector(
-                        &env,
-                        block,
-                        &mut state,
-                        &TracerKind::PreState(prestate_config),
-                    )?
-                }
-
-                GethDebugBuiltInTracerType::FlatCallTracer => {
-                    let flat_call_config =
-                        tracer_config.clone().into_flat_call_config().unwrap_or_default();
-                    trace_block_with_tracing_inspector(
-                        &env,
-                        block,
-                        &mut state,
-                        &TracerKind::FlatCall(flat_call_config),
-                    )?
-                }
+                // Strict parse in `builtin_tracer_kind` — see its doc for why the
+                // executor re-rejects what the boundary gate already screens. The
+                // unsupported erc7562Tracer errors there before any execution.
+                GethDebugBuiltInTracerType::CallTracer |
+                GethDebugBuiltInTracerType::PreStateTracer |
+                GethDebugBuiltInTracerType::FlatCallTracer |
+                GethDebugBuiltInTracerType::Erc7562Tracer => trace_block_with_tracing_inspector(
+                    &env,
+                    block,
+                    &mut state,
+                    &builtin_tracer_kind(*builtin, tracer_config)?,
+                )?,
 
                 GethDebugBuiltInTracerType::FourByteTracer => {
-                    setup_executor!(&env, &mut state, FourByteInspector::default() => executor);
+                    let mut executor = env
+                        .exec
+                        .start_executor_with_inspector(&mut state, FourByteInspector::default())?;
 
                     let mut results = Vec::with_capacity(env.transactions.len());
                     for (index, tx) in env.transactions.iter().enumerate() {
@@ -512,35 +501,24 @@ pub fn trace_block(
                             Ok(outcome) => {
                                 let frame = FourByteFrame::from(executor.inspector());
                                 *executor.inspector_mut() = FourByteInspector::default();
-                                executor.evm.db_mut().commit(outcome.inner.state);
+                                executor.evm.db_mut().commit(outcome.inner.result_and_state.state);
                                 results.push(TraceResult::Success {
                                     result: frame.into(),
                                     tx_hash: Some(tx_hash),
                                 });
                             }
-                            Err(e) => {
-                                warn!(tx_index = index, tx_hash = %tx_hash, %e, "Transaction trace failed");
-                                results.push(TraceResult::Error {
-                                    error: e.to_string(),
-                                    tx_hash: Some(tx_hash),
-                                });
-                            }
+                            Err(e) => return Err(tx_replay_failure(index, tx_hash, e).into()),
                         }
                     }
                     results
                 }
 
                 GethDebugBuiltInTracerType::MuxTracer => {
-                    let mux_config = tracer_config
-                        .clone()
-                        .into_mux_config()
-                        .map_err(|_| replay_error("Invalid mux tracer config"))?;
-                    let inspector =
-                        MuxInspector::try_from_config(mux_config.clone()).map_err(|e| {
-                            replay_error(format!("MuxInspector creation failed: {:?}", e))
-                        })?;
+                    let inspector = mux_inspector(tracer_config)?;
+                    let template = inspector.clone();
 
-                    setup_executor!(&env, &mut state, inspector => executor);
+                    let mut executor =
+                        env.exec.start_executor_with_inspector(&mut state, inspector)?;
 
                     let mut results = Vec::with_capacity(env.transactions.len());
                     for (index, tx) in env.transactions.iter().enumerate() {
@@ -551,12 +529,7 @@ pub fn trace_block(
 
                         match executor.run_transaction(recovered_tx) {
                             Ok(outcome) => {
-                                let result = outcome.inner.result;
-                                let state_changes = outcome.inner.state.clone();
-                                let result_and_state = revm::context::result::ResultAndState {
-                                    result,
-                                    state: outcome.inner.state,
-                                };
+                                let result_and_state = outcome.inner.result_and_state;
 
                                 let mux_result = {
                                     let db = executor.evm.db();
@@ -564,9 +537,8 @@ pub fn trace_block(
                                     inspector.try_into_mux_frame(&result_and_state, db, info)
                                 };
 
-                                *executor.inspector_mut() =
-                                    MuxInspector::try_from_config(mux_config.clone()).unwrap();
-                                executor.evm.db_mut().commit(state_changes);
+                                *executor.inspector_mut() = template.clone();
+                                executor.evm.db_mut().commit(result_and_state.state);
 
                                 match mux_result {
                                     Ok(frame) => {
@@ -575,21 +547,19 @@ pub fn trace_block(
                                             tx_hash: Some(tx_hash),
                                         });
                                     }
+                                    // The mux frame builder fails only via `DB::Error`
+                                    // (witness reads), so this aborts as data, like the
+                                    // plain prestate path.
                                     Err(e) => {
-                                        results.push(TraceResult::Error {
-                                            error: format!("MuxFrame creation failed: {:?}", e),
-                                            tx_hash: Some(tx_hash),
-                                        });
+                                        return Err(frame_build_error(
+                                            "MuxFrame creation failed",
+                                            e,
+                                        )
+                                        .into());
                                     }
                                 }
                             }
-                            Err(e) => {
-                                warn!(tx_index = index, tx_hash = %tx_hash, %e, "Transaction trace failed");
-                                results.push(TraceResult::Error {
-                                    error: e.to_string(),
-                                    tx_hash: Some(tx_hash),
-                                });
-                            }
+                            Err(e) => return Err(tx_replay_failure(index, tx_hash, e).into()),
                         }
                     }
                     results
@@ -604,14 +574,10 @@ pub fn trace_block(
                 }
 
                 let first_info = tx_info_at(block, &env.transactions[0], 0);
-                let inspector = JsInspector::with_transaction_context(
-                    code.clone(),
-                    config_json.clone(),
-                    make_tx_ctx(&first_info),
-                )
-                .map_err(|e| replay_error(format!("Failed to create JsInspector: {:?}", e)))?;
+                let inspector =
+                    js_inspector(code.clone(), config_json.clone(), make_tx_ctx(&first_info))?;
 
-                setup_executor!(&env, &mut state, inspector => executor);
+                let mut executor = env.exec.start_executor_with_inspector(&mut state, inspector)?;
 
                 let mut results = Vec::with_capacity(env.transactions.len());
                 for (index, tx) in env.transactions.iter().enumerate() {
@@ -639,14 +605,10 @@ pub fn trace_block(
 
                     match executor.run_transaction(recovered_tx) {
                         Ok(outcome) => {
-                            let result = outcome.inner.result;
-                            let state_changes = outcome.inner.state.clone();
-                            let result_and_state = revm::context::result::ResultAndState {
-                                result,
-                                state: outcome.inner.state,
-                            };
+                            let result_and_state = outcome.inner.result_and_state;
+                            let state_changes = result_and_state.state.clone();
 
-                            let evm_env_ref = env.evm_env.clone();
+                            let evm_env_ref = env.exec.evm_env.clone();
                             let tx_env = TxEnv::default();
                             let json_result = {
                                 let (db, js_inspector, _) =
@@ -676,13 +638,7 @@ pub fn trace_block(
                                 }
                             }
                         }
-                        Err(e) => {
-                            warn!(tx_index = index, tx_hash = %tx_hash, %e, "Transaction trace failed");
-                            results.push(TraceResult::Error {
-                                error: e.to_string(),
-                                tx_hash: Some(tx_hash),
-                            });
-                        }
+                        Err(e) => return Err(tx_replay_failure(index, tx_hash, e).into()),
                     }
                 }
                 results
@@ -707,14 +663,14 @@ pub fn trace_transaction(
     chain_spec: &ChainSpec,
     block: &Block<OpTransaction>,
     tx_index: usize,
-    light_witness: LightWitness,
+    witness: &LightWitnessExecutor,
     contracts: &HashMap<B256, Bytecode>,
     opts: GethDebugTracingOptions,
-) -> Result<GethTrace, ValidationError> {
-    let env = TracingEnv::new(chain_spec, block, light_witness)?;
+) -> Result<GethTrace, TraceError> {
+    let env = TracingEnv::new(chain_spec, block, witness, contracts)?;
 
     if tx_index >= env.transactions.len() {
-        return Err(ValidationError::BlockIncomplete);
+        return Err(ValidationError::BlockIncomplete.into());
     }
 
     let target_tx = &env.transactions[tx_index];
@@ -723,12 +679,10 @@ pub fn trace_transaction(
         "Starting transaction trace"
     );
 
-    let witness_db = env.create_witness_db(contracts);
-    let cache_db = CacheDB::new(&witness_db);
+    let cache_db = CacheDB::new(&env.db);
     let mut state = State::builder().with_database_ref(&cache_db).build();
 
     let GethDebugTracingOptions { tracer, tracer_config, .. } = &opts;
-    let target_tx = &env.transactions[tx_index];
     let recovered_target = &target_tx.inner.inner;
     let info = tx_info_at(block, target_tx, tx_index);
 
@@ -739,44 +693,25 @@ pub fn trace_transaction(
                     Ok(GethTrace::NoopTracer(NoopFrame::default()))
                 }
 
-                GethDebugBuiltInTracerType::CallTracer => {
-                    let call_config = tracer_config.clone().into_call_config().unwrap_or_default();
-                    trace_tx_with_tracing_inspector(
-                        &env,
-                        block,
-                        &mut state,
-                        tx_index,
-                        &TracerKind::Call(call_config),
-                    )
-                }
-
-                GethDebugBuiltInTracerType::PreStateTracer => {
-                    let prestate_config =
-                        tracer_config.clone().into_pre_state_config().unwrap_or_default();
-                    trace_tx_with_tracing_inspector(
-                        &env,
-                        block,
-                        &mut state,
-                        tx_index,
-                        &TracerKind::PreState(prestate_config),
-                    )
-                }
-
-                GethDebugBuiltInTracerType::FlatCallTracer => {
-                    let flat_call_config =
-                        tracer_config.clone().into_flat_call_config().unwrap_or_default();
-                    trace_tx_with_tracing_inspector(
-                        &env,
-                        block,
-                        &mut state,
-                        tx_index,
-                        &TracerKind::FlatCall(flat_call_config),
-                    )
-                }
+                // Strict parse in `builtin_tracer_kind` — see its doc for why the
+                // executor re-rejects what the boundary gate already screens. The
+                // unsupported erc7562Tracer errors there before any execution.
+                GethDebugBuiltInTracerType::CallTracer |
+                GethDebugBuiltInTracerType::PreStateTracer |
+                GethDebugBuiltInTracerType::FlatCallTracer |
+                GethDebugBuiltInTracerType::Erc7562Tracer => trace_tx_with_tracing_inspector(
+                    &env,
+                    block,
+                    &mut state,
+                    tx_index,
+                    &builtin_tracer_kind(*builtin, tracer_config)?,
+                ),
 
                 GethDebugBuiltInTracerType::FourByteTracer => {
-                    setup_executor!(&env, &mut state, FourByteInspector::default() => executor);
-                    replay_preceding_txs!(executor, &env, tx_index);
+                    let mut executor = env
+                        .exec
+                        .start_executor_with_inspector(&mut state, FourByteInspector::default())?;
+                    replay_preceding_txs(&mut executor, &env, tx_index)?;
 
                     *executor.inspector_mut() = FourByteInspector::default();
 
@@ -788,75 +723,54 @@ pub fn trace_transaction(
                 }
 
                 GethDebugBuiltInTracerType::MuxTracer => {
-                    let mux_config = tracer_config
-                        .clone()
-                        .into_mux_config()
-                        .map_err(|_| replay_error("Invalid mux tracer config"))?;
-                    let inspector =
-                        MuxInspector::try_from_config(mux_config.clone()).map_err(|e| {
-                            replay_error(format!("MuxInspector creation failed: {:?}", e))
-                        })?;
+                    let inspector = mux_inspector(tracer_config)?;
+                    let template = inspector.clone();
 
-                    setup_executor!(&env, &mut state, inspector => executor);
-                    replay_preceding_txs!(executor, &env, tx_index);
+                    let mut executor =
+                        env.exec.start_executor_with_inspector(&mut state, inspector)?;
+                    replay_preceding_txs(&mut executor, &env, tx_index)?;
 
-                    *executor.inspector_mut() =
-                        MuxInspector::try_from_config(mux_config).map_err(|e| {
-                            replay_error(format!("MuxInspector creation failed: {:?}", e))
-                        })?;
+                    *executor.inspector_mut() = template;
 
                     let outcome = executor
                         .run_transaction(recovered_target)
                         .map_err(ValidationError::BlockReplayFailed)?;
-                    let result = outcome.inner.result;
-                    let result_and_state = revm::context::result::ResultAndState {
-                        result,
-                        state: outcome.inner.state,
-                    };
+                    let result_and_state = outcome.inner.result_and_state;
 
                     let db = executor.evm.db();
                     let inspector = executor.inspector();
+                    // Data-attributable: the mux frame builder fails only via
+                    // `DB::Error` (witness reads), like the plain prestate path.
                     inspector
                         .try_into_mux_frame(&result_and_state, db, info)
                         .map(|frame| frame.into())
-                        .map_err(|e| replay_error(format!("MuxFrame creation failed: {:?}", e)))
+                        .map_err(|e| frame_build_error("MuxFrame creation failed", e).into())
                 }
             },
 
             GethDebugTracerType::JsTracer(code) => {
                 let config_json = tracer_config.clone().into_json();
-                let tx_ctx = make_tx_ctx(&info);
-                let inspector = JsInspector::with_transaction_context(
-                    code.clone(),
-                    config_json.clone(),
-                    tx_ctx,
-                )
-                .map_err(|e| replay_error(format!("Failed to create JsInspector: {:?}", e)))?;
+                let inspector =
+                    js_inspector(code.clone(), config_json.clone(), make_tx_ctx(&info))?;
 
-                setup_executor!(&env, &mut state, inspector => executor);
-                replay_preceding_txs!(executor, &env, tx_index);
+                let mut executor = env.exec.start_executor_with_inspector(&mut state, inspector)?;
+                replay_preceding_txs(&mut executor, &env, tx_index)?;
 
-                *executor.inspector_mut() = JsInspector::with_transaction_context(
-                    code.clone(),
-                    config_json,
-                    make_tx_ctx(&info),
-                )
-                .map_err(|e| replay_error(format!("Failed to create JsInspector: {:?}", e)))?;
+                *executor.inspector_mut() =
+                    js_inspector(code.clone(), config_json, make_tx_ctx(&info))?;
 
                 let outcome = executor
                     .run_transaction(recovered_target)
                     .map_err(ValidationError::BlockReplayFailed)?;
-                let result = outcome.inner.result;
-                let result_and_state =
-                    revm::context::result::ResultAndState { result, state: outcome.inner.state };
+                let result_and_state = outcome.inner.result_and_state;
 
-                let evm_env_ref = env.evm_env.clone();
+                let evm_env_ref = env.exec.evm_env.clone();
                 let tx_env = TxEnv::default();
                 let (db, js_inspector, _) = EvmTrait::components_mut(&mut executor.evm);
                 js_inspector
                     .json_result(result_and_state, &tx_env, &evm_env_ref.block_env, &*db)
                     .map(GethTrace::JS)
-                    .map_err(|e| replay_error(format!("JS tracer execution failed: {:?}", e)))
+                    .map_err(|e| request_error("JS tracer execution failed", e))
             }
         };
     }
@@ -874,17 +788,16 @@ pub fn trace_transaction(
 pub fn parity_trace_block(
     chain_spec: &ChainSpec,
     block: &Block<OpTransaction>,
-    light_witness: LightWitness,
+    witness: &LightWitnessExecutor,
     contracts: &HashMap<B256, Bytecode>,
-) -> Result<Vec<LocalizedTransactionTrace>, ValidationError> {
-    let env = TracingEnv::new(chain_spec, block, light_witness)?;
+) -> Result<Vec<LocalizedTransactionTrace>, TraceError> {
+    let env = TracingEnv::new(chain_spec, block, witness, contracts)?;
 
-    let witness_db = env.create_witness_db(contracts);
-    let cache_db = CacheDB::new(&witness_db);
+    let cache_db = CacheDB::new(&env.db);
     let mut state = State::builder().with_database_ref(&cache_db).build();
 
     let inspector = TracingInspector::new(TracingInspectorConfig::default_parity());
-    setup_executor!(&env, &mut state, inspector => executor);
+    let mut executor = env.exec.start_executor_with_inspector(&mut state, inspector)?;
 
     let mut all_traces = Vec::new();
 
@@ -894,20 +807,21 @@ pub fn parity_trace_block(
 
         match executor.run_transaction(recovered_tx) {
             Ok(outcome) => {
-                let state_changes = outcome.inner.state;
-                let traces = executor
-                    .inspector()
-                    .clone()
-                    .into_parity_builder()
-                    .into_localized_transaction_traces(info);
+                let state_changes = outcome.inner.result_and_state.state;
+                // Taking the inspector (rather than cloning its recorded trace arena)
+                // doubles as the per-tx reset.
+                let traces = core::mem::replace(
+                    executor.inspector_mut(),
+                    TracingInspector::new(TracingInspectorConfig::default_parity()),
+                )
+                .into_parity_builder()
+                .into_localized_transaction_traces(info);
                 all_traces.extend(traces);
 
-                *executor.inspector_mut() =
-                    TracingInspector::new(TracingInspectorConfig::default_parity());
                 executor.evm.db_mut().commit(state_changes);
             }
             Err(e) => {
-                return Err(ValidationError::BlockReplayFailed(e));
+                return Err(ValidationError::BlockReplayFailed(e).into());
             }
         }
     }
@@ -924,22 +838,23 @@ pub fn parity_trace_transaction(
     chain_spec: &ChainSpec,
     block: &Block<OpTransaction>,
     tx_index: usize,
-    light_witness: LightWitness,
+    witness: &LightWitnessExecutor,
     contracts: &HashMap<B256, Bytecode>,
-) -> Result<Vec<LocalizedTransactionTrace>, ValidationError> {
-    let env = TracingEnv::new(chain_spec, block, light_witness)?;
+) -> Result<Vec<LocalizedTransactionTrace>, TraceError> {
+    let env = TracingEnv::new(chain_spec, block, witness, contracts)?;
 
     if tx_index >= env.transactions.len() {
-        return Err(ValidationError::BlockIncomplete);
+        return Err(ValidationError::BlockIncomplete.into());
     }
 
-    let witness_db = env.create_witness_db(contracts);
-    let cache_db = CacheDB::new(&witness_db);
+    let cache_db = CacheDB::new(&env.db);
     let mut state = State::builder().with_database_ref(&cache_db).build();
 
-    let inspector = TracingInspector::new(TracingInspectorConfig::default_parity());
-    setup_executor!(&env, &mut state, inspector => executor);
-    replay_preceding_txs!(executor, &env, tx_index);
+    // Preceding transactions only rebuild state; a none-config inspector skips
+    // recording their every step just to discard it.
+    let inspector = TracingInspector::new(TracingInspectorConfig::none());
+    let mut executor = env.exec.start_executor_with_inspector(&mut state, inspector)?;
+    replay_preceding_txs(&mut executor, &env, tx_index)?;
 
     *executor.inspector_mut() = TracingInspector::new(TracingInspectorConfig::default_parity());
 
@@ -949,14 +864,17 @@ pub fn parity_trace_transaction(
 
     match executor.run_transaction(recovered_tx) {
         Ok(_outcome) => {
-            let traces = executor
-                .inspector()
-                .clone()
-                .into_parity_builder()
-                .into_localized_transaction_traces(info);
+            // Take the inspector rather than cloning its recorded trace arena; this
+            // executor serves no further transactions.
+            let traces = core::mem::replace(
+                executor.inspector_mut(),
+                TracingInspector::new(TracingInspectorConfig::default_parity()),
+            )
+            .into_parity_builder()
+            .into_localized_transaction_traces(info);
             Ok(traces)
         }
-        Err(e) => Err(ValidationError::BlockReplayFailed(e)),
+        Err(e) => Err(ValidationError::BlockReplayFailed(e).into()),
     }
 }
 
@@ -1080,5 +998,187 @@ mod tests {
         let opts = GethDebugTracingOptions::default();
         assert!(opts.tracer.is_none());
         let _config = TracingInspectorConfig::from_geth_config(&opts.config);
+    }
+
+    /// The error discriminant the RPC layer keys cache hygiene off: a replay failure
+    /// (here: every bytecode missing from the contracts map) aborts the block trace with
+    /// [`TraceError::Data`] instead of returning `Ok` full of `TraceResult::Error`
+    /// entries, while an unparsable mux config over healthy data is
+    /// [`TraceError::Request`].
+    #[test]
+    fn trace_block_discriminates_data_and_request_errors() {
+        use stateless_test_utils::fixtures::TestFixtures;
+
+        use crate::data_provider::{BlockData, test_support::fixture_block_data};
+
+        let chain_spec = ChainSpec::from_genesis(
+            TestFixtures::synthetic_shared().load_genesis().expect("genesis"),
+        );
+        let BlockData { block, witness, contracts } = fixture_block_data();
+
+        let err = trace_block(
+            &chain_spec,
+            &block,
+            &witness,
+            &HashMap::default(),
+            GethDebugTracingOptions::default(),
+        )
+        .expect_err("missing bytecode must fail the replay");
+        assert!(matches!(err, TraceError::Data(_)), "got: {err:?}");
+
+        let opts = GethDebugTracingOptions {
+            tracer: Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::MuxTracer)),
+            tracer_config: GethDebugTracerConfig(serde_json::json!({"bogusTracer": {}})),
+            ..Default::default()
+        };
+        let err = trace_block(&chain_spec, &block, &witness, &contracts, opts)
+            .expect_err("an unparsable mux config must be rejected");
+        assert!(matches!(err, TraceError::Request(_)), "got: {err:?}");
+    }
+
+    /// `trace_transaction` replays the preceding transactions under a recording-free
+    /// inspector and only then installs the real tracer, while `trace_block` keeps the tracer
+    /// installed throughout. The frame for transaction `k` must come out byte-identical either
+    /// way, for every transaction of every fixture block and on every inspector-based path —
+    /// the preceding replay may not leave anything behind in the executor that the recording
+    /// inspector would have shaped differently.
+    #[test]
+    fn single_transaction_trace_is_byte_identical_to_its_block_trace_frame() {
+        use stateless_test_utils::fixtures::TestFixtures;
+
+        let fixtures = TestFixtures::synthetic_shared();
+        let chain_spec = ChainSpec::from_genesis(fixtures.load_genesis().expect("genesis"));
+        let contracts: HashMap<B256, Bytecode> =
+            fixtures.contracts.iter().map(|(hash, code)| (*hash, code.clone())).collect();
+
+        let builtin = |tracer| GethDebugTracingOptions {
+            tracer: Some(GethDebugTracerType::BuiltInTracer(tracer)),
+            ..Default::default()
+        };
+        let geth_options = [
+            // The bare default is the struct logger.
+            GethDebugTracingOptions::default(),
+            builtin(GethDebugBuiltInTracerType::CallTracer),
+            builtin(GethDebugBuiltInTracerType::PreStateTracer),
+            builtin(GethDebugBuiltInTracerType::FlatCallTracer),
+        ];
+
+        let mut compared = 0usize;
+        let mut multi_tx_blocks = 0usize;
+        for (number, hash) in fixtures.paired_blocks() {
+            let block = &fixtures.blocks[&hash];
+            let witness =
+                LightWitnessExecutor::from(LightWitness::from(&fixtures.salt_witnesses[&hash]));
+            multi_tx_blocks += (block.transactions.len() > 1) as usize;
+
+            for opts in &geth_options {
+                let traces = trace_block(&chain_spec, block, &witness, &contracts, opts.clone())
+                    .unwrap_or_else(|e| panic!("block {number}: trace_block: {e:?}"));
+                for (index, entry) in traces.iter().enumerate() {
+                    let TraceResult::Success { result, .. } = entry else {
+                        panic!("block {number} tx {index}: block trace failed: {entry:?}");
+                    };
+                    let single = trace_transaction(
+                        &chain_spec,
+                        block,
+                        index,
+                        &witness,
+                        &contracts,
+                        opts.clone(),
+                    )
+                    .unwrap_or_else(|e| panic!("block {number} tx {index}: {e:?}"));
+                    assert_eq!(
+                        serde_json::to_string(&single).unwrap(),
+                        serde_json::to_string(result).unwrap(),
+                        "block {number} tx {index}: tracer {:?}",
+                        opts.tracer
+                    );
+                    compared += 1;
+                }
+            }
+
+            // The Parity path replays its preceding transactions the same way.
+            let block_parity = parity_trace_block(&chain_spec, block, &witness, &contracts)
+                .unwrap_or_else(|e| panic!("block {number}: parity_trace_block: {e:?}"));
+            for index in 0..block.transactions.len() {
+                let single =
+                    parity_trace_transaction(&chain_spec, block, index, &witness, &contracts)
+                        .unwrap_or_else(|e| panic!("block {number} tx {index}: parity: {e:?}"));
+                let from_block: Vec<_> = block_parity
+                    .iter()
+                    .filter(|trace| trace.transaction_position == Some(index as u64))
+                    .collect();
+                assert_eq!(
+                    serde_json::to_string(&single.iter().collect::<Vec<_>>()).unwrap(),
+                    serde_json::to_string(&from_block).unwrap(),
+                    "block {number} tx {index}: parity"
+                );
+                compared += 1;
+            }
+        }
+
+        // Vacuity guard: the comparison must reach transactions that have predecessors.
+        assert!(multi_tx_blocks > 0, "no fixture block carries more than one transaction");
+        assert!(compared > 0, "nothing was compared");
+    }
+
+    /// Defense in depth behind the RPC boundary gate: a type-malformed `tracerConfig` on
+    /// a config-reading builtin is rejected with [`TraceError::Request`] by the executor
+    /// itself — on both the block and the single-transaction paths — never silently
+    /// traced with default settings, while a well-formed config still traces. (The RPC
+    /// layer's own `-32602` rejection is pinned by
+    /// `invalid_tracer_config_maps_to_invalid_params` in `rpc_service`.)
+    #[test]
+    fn malformed_tracer_config_is_rejected_not_defaulted() {
+        use stateless_test_utils::fixtures::TestFixtures;
+
+        use crate::data_provider::{BlockData, test_support::fixture_block_data};
+
+        let chain_spec = ChainSpec::from_genesis(
+            TestFixtures::synthetic_shared().load_genesis().expect("genesis"),
+        );
+        let BlockData { block, witness, contracts } = fixture_block_data();
+
+        let malformed = [
+            (GethDebugBuiltInTracerType::CallTracer, serde_json::json!({"onlyTopCall": "yes"})),
+            (GethDebugBuiltInTracerType::PreStateTracer, serde_json::json!({"diffMode": "yes"})),
+            (
+                GethDebugBuiltInTracerType::FlatCallTracer,
+                serde_json::json!({"convertParityErrors": "yes"}),
+            ),
+            (GethDebugBuiltInTracerType::MuxTracer, serde_json::json!({"notATracer": {}})),
+        ];
+        for (tracer, config) in malformed {
+            let opts = GethDebugTracingOptions {
+                tracer: Some(GethDebugTracerType::BuiltInTracer(tracer)),
+                tracer_config: GethDebugTracerConfig(config),
+                ..Default::default()
+            };
+
+            let err = trace_block(&chain_spec, &block, &witness, &contracts, opts.clone())
+                .expect_err("malformed config must fail the block trace");
+            assert!(
+                matches!(&err, TraceError::Request(msg) if msg.contains("tracerConfig")),
+                "got: {err:?}"
+            );
+
+            let err = trace_transaction(&chain_spec, &block, 0, &witness, &contracts, opts)
+                .expect_err("malformed config must fail the tx trace");
+            assert!(
+                matches!(&err, TraceError::Request(msg) if msg.contains("tracerConfig")),
+                "got: {err:?}"
+            );
+        }
+
+        // Control: a well-formed config on the same inputs still traces.
+        let opts = GethDebugTracingOptions {
+            tracer: Some(GethDebugTracerType::BuiltInTracer(
+                GethDebugBuiltInTracerType::CallTracer,
+            )),
+            tracer_config: GethDebugTracerConfig(serde_json::json!({"onlyTopCall": true})),
+            ..Default::default()
+        };
+        trace_block(&chain_spec, &block, &witness, &contracts, opts)
+            .expect("a well-formed config must trace");
     }
 }

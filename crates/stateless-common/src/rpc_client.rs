@@ -9,7 +9,7 @@
 //! - **Multi-endpoint witness support**: accepts an ordered list of witness endpoints.
 //! - **Concurrency limiting**: two independent [`tokio::sync::Semaphore`]s cap in-flight requests —
 //!   one for data-endpoint calls (blocks/headers/code/tx), one for witness fetches — so a burst on
-//!   one path cannot starve the other. `set_validated_blocks` is unthrottled.
+//!   one path cannot starve the other. `set_validated_chain` is unthrottled.
 //! - **Retry model**: within a single logical call, each provider is attempted once per round. If
 //!   all providers in a round fail, the client sleeps for round-level exponential backoff (capped
 //!   at [`BackoffPolicy::max`](crate::BackoffPolicy)) and starts a new round. Load distribution
@@ -23,7 +23,12 @@
 //!   the wall-clock deadline passes (and clamps each inter-round sleep so it doesn't overshoot).
 //!   With `None` the loop retries forever — this is the validator's background-sync contract. The
 //!   non-`_with_deadline` methods delegate to the deadline version with `None`.
-//!   `set_validated_blocks` is single-attempt, but still bounded by `per_attempt_timeout`.
+//!   `set_validated_chain` is single-attempt, but still bounded by `per_attempt_timeout`.
+//! - **Attempt bounds**: every provider attempt is capped by
+//!   [`RpcClientConfig::per_attempt_timeout`] (a provider that accepts TCP but never replies
+//!   rotates instead of wedging the loop), and the connect phase alone by
+//!   [`RpcClientConfig::connect_timeout`] — an unreachable host whose handshake gets no answer
+//!   fails fast instead of consuming the whole attempt budget.
 
 use std::{
     collections::HashMap,
@@ -35,8 +40,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_primitives::{B256, Bytes, U64};
-use alloy_provider::{Provider, ProviderBuilder, RootProvider};
+use alloy_primitives::{B256, Bytes, U64, keccak256};
+use alloy_provider::{Provider, RootProvider};
+use alloy_rpc_client::ClientBuilder;
 use alloy_rpc_types_eth::{Block, BlockId, BlockNumberOrTag, Header};
 use eyre::{Context, Result, ensure, eyre};
 use futures::future;
@@ -45,35 +51,16 @@ use op_alloy_rpc_types::Transaction;
 use revm::state::Bytecode;
 use salt::SaltWitness;
 use serde::{Deserialize, Serialize};
-use stateless_core::withdrawals::MptWitness;
+use stateless_core::{LightWitness, withdrawals::MptWitness};
 use tokio::sync::Semaphore;
-use tracing::{trace, warn};
+use tracing::{instrument, trace, warn};
 
 use crate::{
-    metrics::{RpcMethod, RpcMetrics},
-    witness_encoding::decode_witness_response,
+    BackoffPolicy,
+    metrics::{RpcAttemptOutcome, RpcMethod, RpcMetrics},
+    witness_encoding::{decode_witness_response, decode_witness_response_light},
     witness_size::WitnessSizeBreakdown,
 };
-
-/// Exponential-backoff policy used by [`RpcClient`]'s round-level retry loop.
-///
-/// `initial` is the first sleep duration; each round doubles it up to `max`.
-/// The loop itself lives in [`round_robin_with_backoff`]; this type only describes
-/// the sleep schedule.
-#[derive(Debug, Clone)]
-pub struct BackoffPolicy {
-    /// First retry sleep. Each subsequent retry doubles up to `max`.
-    pub initial: Duration,
-    /// Upper bound on any single retry sleep.
-    pub max: Duration,
-}
-
-impl BackoffPolicy {
-    /// Creates a new policy with the given `initial` and `max` sleep durations.
-    pub const fn new(initial: Duration, max: Duration) -> Self {
-        Self { initial, max }
-    }
-}
 
 /// Error returned by the `_with_deadline` RPC methods when a caller-supplied
 /// deadline elapses before any provider succeeds.
@@ -126,6 +113,38 @@ pub struct RpcClientConfig {
     /// timing out the attempt rotates `round_robin_with_backoff` to the next provider.
     /// With `deadline = Some(d)`, each attempt uses `min(per_attempt_timeout, d - now)`.
     pub per_attempt_timeout: Duration,
+    /// Witness-specific override of [`Self::per_attempt_timeout`], applied only when the
+    /// logical call carries a deadline. `None` inherits `per_attempt_timeout`.
+    ///
+    /// Exists because on the witness path the general cap is dead code: the witness stage
+    /// budget sits below `per_attempt_timeout`, so `min(per_attempt, remaining)` always
+    /// resolves to `remaining` and the first stalled endpoint can legally consume the
+    /// entire stage — leaving no budget for another rotation, which is what turns one slow
+    /// hop into a client-visible timeout. Deadline-bound witness attempts therefore run
+    /// under `AttemptCap::ReserveHalf`: while the round still has an untried provider to
+    /// rotate to, each attempt's window is `min(cap, per_attempt_timeout, remaining / 2)`,
+    /// with the halving recomputed as the attempt starts — after any concurrency-permit
+    /// wait — so neither a stalled hop nor a long permit queue can consume what a
+    /// rotation still needs. The round's last hop, and every hop of a single-provider
+    /// chain, takes the remainder whole under the ceiling instead: with no rotation left
+    /// to reserve for, a slow-but-honest transfer must be allowed to finish. The
+    /// configured value is a ceiling rather than the operative cap whenever the caller's
+    /// deadline stays within the budget it was derived from — the halving term is then
+    /// always at least as tight.
+    ///
+    /// Deadline-less witness fetches (the chain-sync prefetch) deliberately keep the
+    /// general cap: with unbounded rounds, cutting a deterministically-slow-but-honest
+    /// transfer at a value below its duration would re-cut it every round and wedge the
+    /// fetch permanently instead of merely making it slow.
+    pub witness_per_attempt_timeout: Option<Duration>,
+    /// Bound on the TCP connect phase of a single HTTP attempt, applied to every provider
+    /// through the shared HTTP client. Separate from `per_attempt_timeout` so an unreachable
+    /// endpoint — a dead host, or a firewall silently dropping the handshake — fails and
+    /// rotates within seconds, while an established connection keeps the full per-attempt
+    /// budget for a slow multi-megabyte transfer. (A refused connection fails in
+    /// milliseconds on its own; this bounds the no-reply case, which otherwise consumes the
+    /// entire `per_attempt_timeout` on every attempt.)
+    pub connect_timeout: Duration,
 }
 
 impl Default for RpcClientConfig {
@@ -143,6 +162,10 @@ impl Default for RpcClientConfig {
             // several seconds; everything else is sub-second), but bounded enough that a
             // stalled (TCP-accept-no-reply) provider is detected within reasonable time.
             per_attempt_timeout: Duration::from_secs(20),
+            witness_per_attempt_timeout: None,
+            // 3s accommodates a WAN handshake that loses its first SYN (the retransmit fires
+            // at ~1s) while keeping the cost of an unreachable provider to a quick rotation.
+            connect_timeout: Duration::from_secs(3),
         }
     }
 }
@@ -156,6 +179,8 @@ impl std::fmt::Debug for RpcClientConfig {
             .field("witness_max_concurrent_requests", &self.witness_max_concurrent_requests)
             .field("rpc_retry", &self.rpc_retry)
             .field("per_attempt_timeout", &self.per_attempt_timeout)
+            .field("witness_per_attempt_timeout", &self.witness_per_attempt_timeout)
+            .field("connect_timeout", &self.connect_timeout)
             .finish()
     }
 }
@@ -192,12 +217,59 @@ pub struct WitnessRequestKeys {
     pub block_hash: B256,
 }
 
-/// Response from mega_setValidatedBlocks RPC call
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A `(number, hash)` block pointer as `mega_setValidatedChain` takes and reports it:
+/// `{ "blockNumber": <hex quantity>, "blockHash": <hash> }`.
+///
+/// Mirrors the receiver's own `BlockRef` (mega-reth `megaeth_rpc::validator_chain`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SetValidatedBlocksResponse {
+pub struct BlockRef {
+    /// Block number.
+    pub block_number: U64,
+    /// Block hash.
+    pub block_hash: B256,
+}
+
+impl BlockRef {
+    /// The pointer to block `number` with hash `hash`.
+    pub fn new(number: u64, hash: B256) -> Self {
+        Self { block_number: U64::from(number), block_hash: hash }
+    }
+}
+
+/// Response from `mega_setValidatedChain`: whether the receiver recorded the reported chain,
+/// and the validated chain `(anchor, validated]` it holds after the call.
+///
+/// The receiver checks only that `anchor < validated` (an invalid-params error otherwise) and
+/// that both blocks are on its durable canonical chain. A chain it does not hold (yet) is
+/// refused with `accepted: false` and nothing written; an accepted one replaces whatever it
+/// recorded before, so a report after a reorg may end below the previous one. On a refusal
+/// either end reads as `None` when the receiver has nothing for it, or no longer holds its block
+/// on its canonical chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetValidatedChainResponse {
+    /// Whether the receiver recorded the reported chain.
     pub accepted: bool,
-    pub last_validated_block: (U64, B256),
+    /// The receiver's anchor after the call.
+    pub anchor: Option<BlockRef>,
+    /// The receiver's highest validated block after the call.
+    pub validated: Option<BlockRef>,
+}
+
+/// Error returned by the witness fetches that take a caller-computed provider range.
+///
+/// `NoProviderInRange` is a wiring failure, not a transport one: the caller's `skip` selected
+/// past the configured witness endpoints. The constructor rejects an empty endpoint list, so
+/// reaching this means a routing bug in the skip computation rather than a misconfiguration.
+/// It is a typed error rather than an `assert!` so such a bug fails one request instead of the
+/// process — which is the whole reason this type exists.
+#[derive(Debug, thiserror::Error)]
+pub enum WitnessFetchError {
+    #[error("witness fetch skip={skip} leaves none of {configured} configured providers")]
+    NoProviderInRange { skip: usize, configured: usize },
+    #[error(transparent)]
+    Deadline(#[from] RpcDeadlineExceeded),
 }
 
 /// Errors returned by [`RpcClient::get_codes`] / [`RpcClient::get_codes_with_deadline`].
@@ -227,14 +299,20 @@ pub struct RpcClient {
     /// Ordered list of data providers. Data methods use round-robin load balancing: each call
     /// picks a starting provider via an atomic counter and cycles forward on failure.
     data_providers: Vec<RootProvider<Optimism>>,
+    /// Metric/log labels for `data_providers`, parallel by index (see [`endpoint_label`]).
+    data_provider_labels: Vec<Arc<str>>,
     /// Round-robin counter for selecting the starting data provider on each call.
     /// Shared across clones so load balancing is global per logical client.
     data_rr_counter: Arc<AtomicUsize>,
     /// Ordered list of witness providers. `get_witness` always starts from index 0 (primary);
     /// later entries are failover-only.
     witness_providers: Vec<RootProvider>,
+    /// Metric/log labels for `witness_providers`, parallel by index (see [`endpoint_label`]).
+    witness_provider_labels: Vec<Arc<str>>,
     /// Optional dedicated provider for reporting validated blocks.
     report_provider: Option<RootProvider>,
+    /// Metric/log label for `report_provider` (see [`endpoint_label`]); `None` when unconfigured.
+    report_provider_label: Option<Arc<str>>,
     /// Configuration controlling verification, retry, and concurrency behavior.
     config: RpcClientConfig,
     /// Semaphore capping concurrent in-flight data-endpoint requests
@@ -276,28 +354,60 @@ impl RpcClient {
             return Err(eyre!("At least one witness API URL must be provided"));
         }
 
+        // One shared HTTP client for every provider (connection pools are keyed per host), so
+        // the connect-phase bound applies uniformly to data, witness, and report endpoints.
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(config.connect_timeout)
+            // Pinned to HTTP/1.1 on purpose. `stateless-r2` turns on reqwest's `http2` feature
+            // for the R2 custom-domain target and Cargo unifies features workspace-wide, so
+            // without this pin every JSON-RPC provider here would start offering h2 — and the
+            // endpoints accept it. That would put the multi-MB witness payloads on one shared
+            // connection per host under hyper's fixed 5MB connection / 2MB stream windows with
+            // adaptive sizing off, capping throughput at roughly window/RTT over the
+            // intercontinental links this client runs across. Moving the RPC path to h2 is a
+            // change worth measuring on its own, not a side effect of a feature added for a
+            // different client.
+            .http1_only()
+            .build()
+            .context("Failed to build HTTP client")?;
+
         let data_providers = data_apis
             .iter()
             .map(|url| -> Result<RootProvider<Optimism>> {
-                Ok(ProviderBuilder::<_, _, Optimism>::default()
-                    .connect_http(url.parse().context("Failed to parse data API URL")?))
+                Ok(RootProvider::new(ClientBuilder::default().http_with_client(
+                    http_client.clone(),
+                    url.parse().context("Failed to parse data API URL")?,
+                )))
             })
             .collect::<Result<Vec<_>>>()?;
 
         let witness_providers = witness_apis
             .iter()
             .map(|url| -> Result<RootProvider> {
-                Ok(ProviderBuilder::default()
-                    .connect_http(url.parse().context("Failed to parse witness API URL")?))
+                Ok(RootProvider::new(ClientBuilder::default().http_with_client(
+                    http_client.clone(),
+                    url.parse().context("Failed to parse witness API URL")?,
+                )))
             })
             .collect::<Result<Vec<_>>>()?;
 
+        // URLs above are already validated during provider construction, so labels only ever
+        // derive from well-formed endpoints; the parallel-by-index vectors feed the retry
+        // loop's per-endpoint metrics and logs.
+        let data_provider_labels =
+            data_apis.iter().enumerate().map(|(i, url)| endpoint_label(url, i)).collect();
+        let witness_provider_labels =
+            witness_apis.iter().enumerate().map(|(i, url)| endpoint_label(url, i)).collect();
+
         let report_provider = report_api
             .map(|url| -> Result<RootProvider> {
-                Ok(ProviderBuilder::default()
-                    .connect_http(url.parse().context("Failed to parse report API URL")?))
+                Ok(RootProvider::new(ClientBuilder::default().http_with_client(
+                    http_client.clone(),
+                    url.parse().context("Failed to parse report API URL")?,
+                )))
             })
             .transpose()?;
+        let report_provider_label = report_api.map(|url| endpoint_label(url, 0));
 
         // `.max(1)` guards against `--data-max-concurrent-requests 0` (or the witness
         // equivalent) silently wedging every RPC call — `Semaphore::new(0)` blocks
@@ -311,9 +421,12 @@ impl RpcClient {
 
         Ok(Self {
             data_providers,
+            data_provider_labels,
             data_rr_counter: Arc::new(AtomicUsize::new(0)),
             witness_providers,
+            witness_provider_labels,
             report_provider,
+            report_provider_label,
             config,
             data_concurrency,
             witness_concurrency,
@@ -335,6 +448,18 @@ impl RpcClient {
         self.witness_providers.len()
     }
 
+    /// Returns whether a validation report endpoint is configured.
+    pub fn reports_validation(&self) -> bool {
+        self.report_provider.is_some()
+    }
+
+    /// Returns the credential-stripped `{idx}:{host}` metric/log label of the witness
+    /// endpoint at `idx`, or `None` when out of range. Use this instead of the raw
+    /// configured URL wherever an endpoint identity is logged.
+    pub fn witness_provider_label(&self, idx: usize) -> Option<&str> {
+        self.witness_provider_labels.get(idx).map(|label| &**label)
+    }
+
     /// Wraps a data-method RPC call with round-robin load balancing and round-level backoff.
     ///
     /// Retries forever — transient failures never surface to callers. Use
@@ -350,36 +475,78 @@ impl RpcClient {
         })
     }
 
+    /// The data provider this call's first round starts at: rotated per call so healthy
+    /// endpoints share load evenly. Within a round the order is fixed (start → start+1 → …).
+    ///
+    /// Safety: the constructor guarantees at least one data provider. The atomic op is
+    /// skipped for a single provider — pointless contention otherwise.
+    fn next_data_rr_start(&self) -> usize {
+        let n = self.data_providers.len();
+        if n > 1 { self.data_rr_counter.fetch_add(1, Ordering::Relaxed) % n } else { 0 }
+    }
+
     /// Deadline-aware counterpart of [`Self::call`].
     ///
     /// With `deadline = Some(..)` the retry loop returns [`RpcDeadlineExceeded`] once the
     /// deadline passes, clamping each inter-round sleep so it doesn't overshoot. With
     /// `None` this is equivalent to [`Self::call`] and never returns `Err`.
     ///
-    /// Each call performs rounds of "try every data provider once in round-robin order".
-    /// The starting provider rotates per call via an atomic counter so healthy endpoints
-    /// share load evenly; within a round the order is fixed (start → start+1 → …).
+    /// Each call performs rounds of "try every data provider once in round-robin order",
+    /// starting at [`Self::next_data_rr_start`].
     async fn call_with_deadline<T: Send + 'static>(
         &self,
         method: RpcMethod,
         deadline: Option<Instant>,
         f: impl Fn(RootProvider<Optimism>) -> BoxFuture<Result<T>>,
     ) -> std::result::Result<T, RpcDeadlineExceeded> {
-        // Safety: constructor guarantees at least one data provider.
-        let n = self.data_providers.len();
-        // Skip the atomic op when there's a single provider — avoids pointless contention.
-        let rr_start =
-            if n > 1 { self.data_rr_counter.fetch_add(1, Ordering::Relaxed) % n } else { 0 };
+        self.call_with_deadline_at(method, deadline, false, f).await
+    }
+
+    /// [`Self::call_with_deadline`] with the caller's give-up disposition explicit:
+    /// `best_effort = true` demotes the deadline give-up WARN to debug (the caller has
+    /// declared deadline failure an expected outcome, not an incident) while metrics stay
+    /// untouched.
+    async fn call_with_deadline_at<T: Send + 'static>(
+        &self,
+        method: RpcMethod,
+        deadline: Option<Instant>,
+        best_effort: bool,
+        f: impl Fn(RootProvider<Optimism>) -> BoxFuture<Result<T>>,
+    ) -> std::result::Result<T, RpcDeadlineExceeded> {
+        self.call_with_finish(method, deadline, best_effort, f, |v| Box::pin(async move { Ok(v) }))
+            .await
+    }
+
+    /// [`Self::call_with_deadline_at`] with the retry loop's *finalize* step exposed: `f` runs
+    /// under the per-attempt window, `finish` after it, bounded by the deadline alone. Post-
+    /// transport CPU work belongs in `finish` so it neither burns the rotation reserve nor
+    /// reads as a provider stall, while a failure there still counts as that provider's error
+    /// and rotates.
+    ///
+    /// This is the data path's single funnel into [`round_robin_with_backoff`] — every data
+    /// method's provider rotation, concurrency and attempt-cap policy is assembled here and
+    /// nowhere else. The witness path has its own funnel in [`Self::witness_round_robin`].
+    async fn call_with_finish<W: Send + 'static, T: Send + 'static>(
+        &self,
+        method: RpcMethod,
+        deadline: Option<Instant>,
+        best_effort: bool,
+        f: impl Fn(RootProvider<Optimism>) -> BoxFuture<Result<W>>,
+        finish: impl Fn(W) -> BoxFuture<Result<T>>,
+    ) -> std::result::Result<T, RpcDeadlineExceeded> {
         round_robin_with_backoff(
             &self.data_providers,
+            &self.data_provider_labels,
             &self.data_concurrency,
             &self.config.rpc_retry,
-            self.config.per_attempt_timeout,
-            rr_start,
+            AttemptCap::Fixed(self.config.per_attempt_timeout),
+            self.next_data_rr_start(),
             method,
             self.config.metrics.as_ref(),
             deadline,
-            |provider| f(provider.clone()),
+            best_effort,
+            |provider, _provider_label| f(provider.clone()),
+            |v, _provider_label| finish(v),
         )
         .await
     }
@@ -435,6 +602,13 @@ impl RpcClient {
     }
 
     /// Deadline-aware counterpart of [`Self::get_block`].
+    ///
+    /// Verification is the retry loop's *finalize* step, not part of the attempt window: it
+    /// is per-transaction ECDSA recovery and re-encoding over a whole block — CPU-bound work
+    /// that would otherwise both burn the rotation reserve and read as a provider stall,
+    /// classifying a healthy endpoint serving a large block as stalled (see
+    /// [`round_robin_with_backoff`]). A verification failure still counts as that provider's
+    /// error, so a tampered block rotates exactly as a transport failure does.
     pub async fn get_block_with_deadline(
         &self,
         block_id: BlockId,
@@ -442,15 +616,19 @@ impl RpcClient {
         deadline: Option<Instant>,
     ) -> std::result::Result<Block<Transaction>, RpcDeadlineExceeded> {
         let verify = !self.config.skip_block_verification;
-        self.call_with_deadline(RpcMethod::EthGetBlock, deadline, move |provider| {
-            Box::pin(async move {
-                let block = do_get_block_unchecked(&provider, block_id, full_txs).await?;
-                if verify {
-                    verify_block_integrity(&block)?;
-                }
-                Ok(block)
-            })
-        })
+        self.call_with_finish(
+            RpcMethod::EthGetBlock,
+            deadline,
+            false,
+            move |provider| {
+                Box::pin(async move { do_get_block_unchecked(&provider, block_id, full_txs).await })
+            },
+            move |block| {
+                Box::pin(async move {
+                    if verify { verify_block_on_blocking_pool(block).await } else { Ok(block) }
+                })
+            },
+        )
         .await
     }
 
@@ -481,7 +659,26 @@ impl RpcClient {
         &self,
         deadline: Option<Instant>,
     ) -> std::result::Result<u64, RpcDeadlineExceeded> {
-        self.call_with_deadline(RpcMethod::EthBlockNumber, deadline, move |provider| {
+        self.latest_block_number_at(deadline, false).await
+    }
+
+    /// [`Self::get_latest_block_number_with_deadline`] for best-effort probes: a deadline
+    /// give-up logs at debug instead of WARN, because the caller degrades the failure
+    /// itself (e.g. the trace server's throttled tip seed skips one memoization round).
+    /// The deadline-exceeded metric still fires — only the operator-paging log is demoted.
+    pub async fn get_latest_block_number_best_effort(
+        &self,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<u64, RpcDeadlineExceeded> {
+        self.latest_block_number_at(deadline, true).await
+    }
+
+    async fn latest_block_number_at(
+        &self,
+        deadline: Option<Instant>,
+        best_effort: bool,
+    ) -> std::result::Result<u64, RpcDeadlineExceeded> {
+        self.call_with_deadline_at(RpcMethod::EthBlockNumber, deadline, best_effort, |provider| {
             Box::pin(async move {
                 provider.get_block_number().await.context("Failed to get block number").map_err(
                     |e| {
@@ -534,19 +731,22 @@ impl RpcClient {
         self.get_header(BlockId::Number(BlockNumberOrTag::Number(block_number)), false).await.hash
     }
 
-    /// Deadline-aware counterpart of [`Self::get_block_hash`].
-    pub async fn get_block_hash_with_deadline(
-        &self,
-        block_number: u64,
-        deadline: Option<Instant>,
-    ) -> std::result::Result<B256, RpcDeadlineExceeded> {
-        self.get_header_with_deadline(
-            BlockId::Number(BlockNumberOrTag::Number(block_number)),
-            false,
-            deadline,
-        )
+    /// Like [`Self::get_header`], except that a block the endpoint answers `null` for is `None`
+    /// instead of a failure to retry. Transport and verification failures still retry forever.
+    ///
+    /// For lookups where "no such block" is itself the answer — checking an operator-supplied
+    /// block against the canonical chain — rather than for a block that must exist.
+    pub async fn find_header(&self, block_id: BlockId, verify_hash: bool) -> Option<Header> {
+        self.call_with_deadline(RpcMethod::EthGetHeader, None, move |provider| {
+            Box::pin(async move {
+                do_find_header(&provider, block_id, verify_hash).await.map_err(|e| {
+                    trace!(?block_id, error = %e, "find_header failed");
+                    e
+                })
+            })
+        })
         .await
-        .map(|h| h.hash)
+        .expect("None deadline cannot time out")
     }
 
     /// Gets execution witness data for a specific block. Retries forever.
@@ -569,20 +769,16 @@ impl RpcClient {
         hash: B256,
         deadline: Option<Instant>,
     ) -> std::result::Result<(SaltWitness, MptWitness), RpcDeadlineExceeded> {
-        let witness = round_robin_with_backoff(
-            &self.witness_providers,
-            &self.witness_concurrency,
-            &self.config.rpc_retry,
-            self.config.per_attempt_timeout,
-            // Primary-failover: always start from provider 0 so the primary takes all traffic
-            // while healthy. Backup endpoints are touched only while the primary is failing.
-            0,
-            RpcMethod::MegaGetBlockWitness,
-            self.config.metrics.as_ref(),
-            deadline,
-            |provider| Box::pin(async move { fetch_witness_raw(&provider, number, hash).await }),
-        )
-        .await?;
+        let witness = self
+            .witness_round_robin(
+                0..self.witness_providers.len(),
+                number,
+                hash,
+                deadline,
+                decode_witness_response,
+                "Witness decoded",
+            )
+            .await?;
 
         if let Some(ref metrics) = self.config.metrics {
             metrics.on_witness_fetch(WitnessSizeBreakdown::new(&witness.0, &witness.1));
@@ -590,46 +786,217 @@ impl RpcClient {
         Ok(witness)
     }
 
-    /// Reports a range of validated blocks via the dedicated report endpoint.
-    pub async fn set_validated_blocks(
+    /// Zero-validation counterpart of [`Self::get_witness`] for execution-only
+    /// consumers: decodes just the light witness (kvs + levels, no
+    /// elliptic-curve work — see `stateless_core::light_witness` for the
+    /// safety model). Consumers that later need the full witness (e.g. to
+    /// assemble test fixtures) re-fetch it via [`Self::get_witness`].
+    ///
+    /// The `on_witness_fetch` size metric is not recorded here — the exact
+    /// breakdown needs the proof's commitment count. Callers that want a size
+    /// signal can record `WitnessSizeBreakdown::new_light` (a documented
+    /// lower bound) themselves.
+    pub async fn get_witness_light(&self, number: u64, hash: B256) -> (LightWitness, MptWitness) {
+        self.get_witness_light_with_deadline(number, hash, None)
+            .await
+            .expect("None deadline cannot time out")
+    }
+
+    /// Deadline-aware counterpart of [`Self::get_witness_light`].
+    pub async fn get_witness_light_with_deadline(
         &self,
-        first_block: (u64, B256),
-        last_block: (u64, B256),
-    ) -> Result<SetValidatedBlocksResponse> {
+        number: u64,
+        hash: B256,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<(LightWitness, MptWitness), RpcDeadlineExceeded> {
+        self.witness_round_robin(
+            0..self.witness_providers.len(),
+            number,
+            hash,
+            deadline,
+            decode_witness_response_light,
+            "Witness light-decoded",
+        )
+        .await
+    }
+
+    /// Like [`Self::get_witness_light_with_deadline`], but skips the first `skip` witness
+    /// providers, for callers that know those endpoints cannot serve the request (e.g. an
+    /// internal generator that has pruned the block). Logged endpoint labels keep their
+    /// position in the full configured witness endpoint list, and the shared witness
+    /// concurrency cap still applies.
+    ///
+    /// Returns [`WitnessFetchError::NoProviderInRange`] when `skip` selects past the
+    /// configured witness endpoints — a routing bug fails this one request rather than the
+    /// process.
+    pub async fn get_witness_light_with_deadline_from(
+        &self,
+        skip: usize,
+        number: u64,
+        hash: B256,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<(LightWitness, MptWitness), WitnessFetchError> {
+        // Checked here, where the caller-computed value enters, rather than deeper in the
+        // rotation: every other witness fetch builds its range from the provider count and
+        // cannot be out of range, so this is the only place the check has anything to do.
+        let configured = self.witness_providers.len();
+        if skip >= configured {
+            return Err(WitnessFetchError::NoProviderInRange { skip, configured });
+        }
+        Ok(self
+            .witness_round_robin(
+                skip..configured,
+                number,
+                hash,
+                deadline,
+                decode_witness_response_light,
+                "Witness light-decoded",
+            )
+            .await?)
+    }
+
+    /// Like [`Self::get_witness_light`], but consults only the FIRST witness provider —
+    /// the complement of [`Self::get_witness_light_with_deadline_from`]: that one skips
+    /// providers that cannot have the witness anymore (pruned), this one is for callers
+    /// that know the later providers cannot have it *yet* (e.g. it is still being
+    /// generated upstream). Retries the single provider with round backoff indefinitely;
+    /// callers bound the wait with their own timeout around the future. Deliberately no
+    /// `deadline` parameter: an expired caller budget is a routing decision, not a failed
+    /// logical call, and must not increment the `on_rpc_deadline_exceeded` metric the
+    /// client's deadline path records.
+    pub async fn get_witness_light_first_provider_only(
+        &self,
+        number: u64,
+        hash: B256,
+    ) -> (LightWitness, MptWitness) {
+        self.witness_round_robin(
+            0..1,
+            number,
+            hash,
+            None,
+            decode_witness_response_light,
+            "Witness light-decoded",
+        )
+        .await
+        .expect("None deadline cannot time out")
+    }
+
+    /// Shared `mega_getBlockWitness` retry loop: primary-failover rounds (always start from
+    /// the first selected provider so the primary takes all traffic while healthy; backups
+    /// are touched only while it is failing), each attempt one RPC round trip followed by the
+    /// caller-chosen `decode` (see [`fetch_witness_wire`] / [`decode_witness_wire`]).
+    ///
+    /// `providers` selects the contiguous index range of witness providers in the rotation;
+    /// the logged endpoint labels stay aligned with the full configured list because each
+    /// label bakes in its original index (see [`endpoint_label`]).
+    ///
+    /// Every caller builds `providers` from the configured provider count, so the range is
+    /// non-empty and in bounds by construction; the one caller-supplied value (`skip`) is
+    /// checked in [`Self::get_witness_light_with_deadline_from`] before it gets here.
+    // A `warn`-level span (not the usual `info`) so it stays enabled at the default `warn` log
+    // filter: the generic retry loop's per-attempt failure logs then inherit `block_number`,
+    // which they cannot see otherwise, so an endpoint stall/error is traceable to its block.
+    #[instrument(level = "warn", skip_all, fields(block_number = number, block_hash = %hash))]
+    async fn witness_round_robin<T: Send + 'static>(
+        &self,
+        providers: std::ops::Range<usize>,
+        number: u64,
+        hash: B256,
+        deadline: Option<Instant>,
+        decode: fn(&str) -> std::result::Result<T, crate::WitnessDecodingError>,
+        trace_msg: &'static str,
+    ) -> std::result::Result<T, RpcDeadlineExceeded> {
+        debug_assert!(
+            !providers.is_empty() && providers.end <= self.witness_providers.len(),
+            "witness provider range ({providers:?}) must select at least one of {} providers",
+            self.witness_providers.len()
+        );
+        // Deadline-bound witness attempts run under the reserve-half policy: the tightest of
+        // the configured ceiling, the general per-attempt timeout, and — recomputed at each
+        // attempt, after any permit wait — half of what the call still has, so neither a
+        // stalled hop nor a long permit queue can leave the rotation nothing
+        // (`witness_per_attempt_timeout` documents the full contract). A deadline-less fetch
+        // keeps the general cap, since it must be able to out-wait transfers slower than the
+        // witness cap.
+        let attempt_cap = match (deadline, self.config.witness_per_attempt_timeout) {
+            (Some(_), Some(cap)) => {
+                AttemptCap::ReserveHalf { ceiling: cap.min(self.config.per_attempt_timeout) }
+            }
+            _ => AttemptCap::Fixed(self.config.per_attempt_timeout),
+        };
+        round_robin_with_backoff(
+            &self.witness_providers[providers.clone()],
+            &self.witness_provider_labels[providers],
+            &self.witness_concurrency,
+            &self.config.rpc_retry,
+            attempt_cap,
+            0,
+            RpcMethod::MegaGetBlockWitness,
+            self.config.metrics.as_ref(),
+            deadline,
+            false,
+            |provider, _provider_label| {
+                Box::pin(async move { fetch_witness_wire(&provider, number, hash).await })
+            },
+            move |wire, provider_label| {
+                Box::pin(async move {
+                    decode_witness_wire(wire, &provider_label, number, hash, decode, trace_msg)
+                        .await
+                })
+            },
+        )
+        .await
+    }
+
+    /// Reports the validated chain `(anchor, validated]` via `mega_setValidatedChain` on the
+    /// dedicated report endpoint. `anchor` must be below `validated`; see
+    /// [`SetValidatedChainResponse`] for what the receiver checks and answers.
+    pub async fn set_validated_chain(
+        &self,
+        anchor: BlockRef,
+        validated: BlockRef,
+    ) -> Result<SetValidatedChainResponse> {
         let provider =
             self.report_provider.as_ref().ok_or_else(|| eyre!("Report provider not configured"))?;
         let attempt_start = Instant::now();
-        let result = match tokio::time::timeout(
+        // Single-attempt report call (no round-robin), so it classifies its own outcome the same
+        // way the retry loop does: returned error vs per-attempt stall.
+        let (result, outcome) = match tokio::time::timeout(
             self.config.per_attempt_timeout,
-            provider.client().request::<_, SetValidatedBlocksResponse>(
-                "mega_setValidatedBlocks",
-                (first_block, last_block),
+            provider.client().request::<_, SetValidatedChainResponse>(
+                "mega_setValidatedChain",
+                (anchor, validated),
             ),
         )
         .await
         {
-            Ok(Ok(response)) => Ok(response),
+            Ok(Ok(response)) => (Ok(response), RpcAttemptOutcome::Success),
             Ok(Err(e)) => {
-                trace!(error = %e, "mega_setValidatedBlocks failed");
-                Err(eyre!("Failed to set validated blocks: {e}"))
+                trace!(error = %e, "mega_setValidatedChain failed");
+                (Err(eyre!("Failed to set validated chain: {e}")), RpcAttemptOutcome::Error)
             }
             Err(_) => {
                 warn!(
-                    method = RpcMethod::MegaSetValidatedBlocks.as_str(),
+                    method = RpcMethod::MegaSetValidatedChain.as_str(),
                     attempt_timeout_ms = self.config.per_attempt_timeout.as_millis() as u64,
                     "Report RPC stalled past per-attempt timeout",
                 );
-                Err(eyre!(
-                    "mega_setValidatedBlocks timed out after {:?} (per_attempt_timeout)",
-                    self.config.per_attempt_timeout
-                ))
+                (
+                    Err(eyre!(
+                        "mega_setValidatedChain timed out after {:?} (per_attempt_timeout)",
+                        self.config.per_attempt_timeout
+                    )),
+                    RpcAttemptOutcome::Timeout,
+                )
             }
         };
         if let Some(ref metrics) = self.config.metrics {
-            metrics.on_rpc_complete(
-                RpcMethod::MegaSetValidatedBlocks,
-                result.is_ok(),
-                Some(attempt_start.elapsed().as_secs_f64()),
+            let provider_label = self.report_provider_label.as_deref().unwrap_or("report");
+            metrics.on_rpc_attempt(
+                RpcMethod::MegaSetValidatedChain,
+                provider_label,
+                outcome,
+                attempt_start.elapsed().as_secs_f64(),
             );
         }
         result
@@ -759,6 +1126,77 @@ macro_rules! log_at {
     };
 }
 
+/// Derives a bounded, credential-free, per-endpoint metric/log label from an endpoint URL and its
+/// index in the configured list.
+///
+/// Format is `{idx}:{host}`: the host (with port) stays human-readable, while the index keeps two
+/// endpoints that share an authority (same SaaS host, different path or credentials) distinct — so
+/// the per-endpoint metric split holds instead of aggregating them — and also encodes primary (0)
+/// vs failover (1+). Any `user:pass@` userinfo is stripped so endpoint credentials never leak into
+/// labels or logs; cardinality is bounded because the endpoint list is operator-configured. Falls
+/// back to `provider_{idx}` when no host can be extracted (unreachable for the validated URLs the
+/// constructor accepts, but kept total).
+fn endpoint_label(url: &str, idx: usize) -> Arc<str> {
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    if host.is_empty() {
+        Arc::from(format!("provider_{idx}"))
+    } else {
+        Arc::from(format!("{idx}:{host}"))
+    }
+}
+
+/// Where a deadline-bound logical call's budget ran out, for the give-up WARN in
+/// `round_robin_with_backoff`. Fields appear only on the phases that measured them, so
+/// "not applicable" stays distinguishable from a genuinely zero measurement in the log.
+enum GiveUpPhase<'a> {
+    /// The deadline had already passed before the next attempt could start.
+    BeforeAttempt,
+    /// The deadline elapsed while still queued for a concurrency permit, so no provider was
+    /// ever contacted — the loss is queue wait behind our own cap, not endpoint latency.
+    PermitWaitClamped { permit_wait: Duration },
+    /// The running attempt was cut because the deadline elapsed alongside it;
+    /// `permit_wait` / `attempt` split the lost hop into queue wait vs call time.
+    AttemptClamped { provider: &'a str, permit_wait: Duration, attempt: Duration },
+    /// Every provider failed the round and no budget remains for the backoff sleep.
+    BeforeBackoff,
+}
+
+impl GiveUpPhase<'_> {
+    /// Stable `phase` label for the give-up WARN.
+    fn as_str(&self) -> &'static str {
+        match self {
+            GiveUpPhase::BeforeAttempt => "before_attempt",
+            GiveUpPhase::PermitWaitClamped { .. } => "permit_wait_clamped",
+            GiveUpPhase::AttemptClamped { .. } => "attempt_clamped",
+            GiveUpPhase::BeforeBackoff => "before_backoff",
+        }
+    }
+}
+
+/// Per-attempt time-cap policy for [`round_robin_with_backoff`].
+enum AttemptCap {
+    /// Every attempt gets `min(cap, remaining budget)` — the general shape: the cap detects
+    /// a stalled provider, and near the deadline an attempt may use everything left.
+    Fixed(Duration),
+    /// Deadline-bound attempts get `min(ceiling, remaining / 2)`, recomputed when the
+    /// attempt starts — after any permit wait — but only while the round still has an
+    /// untried provider to rotate to: the reserve exists to buy exactly that rotation.
+    /// The round's last hop, and every hop of a single-provider chain, takes the
+    /// remainder whole under the ceiling instead — there is nothing left to reserve for,
+    /// and condemning a slow-but-honest transfer would buy nothing. The halving also
+    /// yields once half the remainder drops below [`MIN_RESERVE_HALF_ATTEMPT`] (a window
+    /// that small buys no useful follow-up hop). Without a deadline the ceiling alone
+    /// applies.
+    ReserveHalf { ceiling: Duration },
+}
+
+/// Smallest attempt window worth reserving budget past: below this a witness round trip
+/// cannot complete anyway, so [`AttemptCap::ReserveHalf`] hands the tail to one final
+/// attempt instead of splitting it into unwinnable micro-attempts.
+const MIN_RESERVE_HALF_ATTEMPT: Duration = Duration::from_millis(25);
+
 /// Runs a round-robin RPC call with round-level exponential backoff and an optional deadline.
 ///
 /// Each round attempts every provider once in round-robin starting at `rr_start`. If any
@@ -767,32 +1205,52 @@ macro_rules! log_at {
 /// a new round with the backoff doubled.
 ///
 /// When `deadline` is `Some`, the loop returns [`RpcDeadlineExceeded`] once the deadline
-/// elapses, and clamps each inter-round sleep so it does not overshoot. When `deadline` is
-/// `None`, retry is unbounded — the function never returns an error.
+/// elapses, and clamps each permit wait, attempt, and inter-round sleep so none of them
+/// overshoots it. When `deadline` is `None`, retry is unbounded — the function never
+/// returns an error.
 ///
 /// Used by both the data-method `call()` (rotates `rr_start` per call for load balancing) and
 /// `get_witness()` (pins `rr_start=0` for primary-failover).
-// 9-argument retry primitive. Each field plays a distinct role (providers, concurrency,
-// backoff policy, per-attempt timeout, starting provider, method label, metrics sink, deadline,
-// per-attempt closure) and bundling them into a struct would be ceremony without encapsulation —
-// there are exactly two call sites in this crate. Prefer clarity at the definition over fewer
-// commas at the call.
+///
+/// `providers`/`provider_labels` may be parallel slices of the caller's full configured list;
+/// attempts are identified in logs and errors by their label alone, which bakes in the
+/// endpoint's index in the full list at construction, so slicing never misattributes an
+/// attempt.
+// 12-argument retry primitive. Each field plays a distinct role (providers, their metric/log
+// labels, concurrency, backoff policy, per-attempt cap policy, starting provider, method label,
+// metrics sink, deadline, give-up disposition, windowed per-attempt closure, finalize closure)
+// and bundling them into a struct would be ceremony without encapsulation — there are exactly two
+// call sites in this crate. Prefer clarity at the definition over fewer commas at the call.
+// `provider_labels` is parallel to `providers` by index. `f` runs under the attempt window;
+// `finish` runs after it (bounded by the deadline alone): post-transport CPU work — the witness
+// light decode — must neither burn the rotation reserve nor read as a provider stall, while its
+// failure still counts as the provider's `Error` so corrupt-payload rotation is preserved.
 #[allow(clippy::too_many_arguments)]
-async fn round_robin_with_backoff<N, T>(
+async fn round_robin_with_backoff<N, W, T>(
     providers: &[RootProvider<N>],
+    provider_labels: &[Arc<str>],
     semaphore: &Semaphore,
     policy: &BackoffPolicy,
-    per_attempt_timeout: Duration,
+    attempt_cap: AttemptCap,
     rr_start: usize,
     method: RpcMethod,
     metrics: Option<&Arc<dyn RpcMetrics>>,
     deadline: Option<Instant>,
-    f: impl Fn(RootProvider<N>) -> BoxFuture<Result<T>>,
+    best_effort: bool,
+    f: impl Fn(RootProvider<N>, Arc<str>) -> BoxFuture<Result<W>>,
+    finish: impl Fn(W, Arc<str>) -> BoxFuture<Result<T>>,
 ) -> std::result::Result<T, RpcDeadlineExceeded>
 where
     N: alloy_provider::Network,
+    W: Send + 'static,
     T: Send + 'static,
 {
+    debug_assert_eq!(
+        providers.len(),
+        provider_labels.len(),
+        "provider_labels must be parallel to providers (indexed by the same slot)",
+    );
+
     /// Round index from which retry logs escalate DEBUG → WARN. Short blips typically resolve
     /// within the first few rounds (with `initial=500ms, max=30s` defaults that's rounds 0/1/2
     /// sleeping 500/1000/2000 ms + jitter, so cumulative 3.5–5.25 s before a round-3 WARN).
@@ -800,11 +1258,40 @@ where
     const WARN_AT_ROUND: u32 = 3;
 
     let n = providers.len();
-    let max_backoff_ms = policy.max.as_millis() as u64;
-    let initial_backoff_ms = policy.initial.as_millis() as u64;
-    let mut round_backoff_ms = initial_backoff_ms;
+    let mut backoff = policy.schedule();
     let mut round = 0u32;
     let call_start = Instant::now();
+    // Records the logical-call deadline give-up (once) and builds the typed error. Called
+    // from every site that abandons the call on a blown deadline, so the "request timed
+    // out" metric and the returned error stay in lockstep.
+    let record_deadline = |phase: GiveUpPhase<'_>, round: u32| -> RpcDeadlineExceeded {
+        let elapsed = call_start.elapsed();
+        if let Some(m) = metrics {
+            m.on_rpc_deadline_exceeded(method, elapsed.as_secs_f64());
+        }
+        let (provider, permit_wait, attempt) = match &phase {
+            GiveUpPhase::BeforeAttempt | GiveUpPhase::BeforeBackoff => (None, None, None),
+            GiveUpPhase::PermitWaitClamped { permit_wait } => (None, Some(*permit_wait), None),
+            GiveUpPhase::AttemptClamped { provider, permit_wait, attempt } => {
+                (Some(*provider), Some(*permit_wait), Some(*attempt))
+            }
+        };
+        // tracing skips `None`-valued fields, so each phase logs exactly its own field set.
+        // Best-effort callers degrade the failure themselves, so their give-up is not the
+        // operator-paging signal — it logs at debug while the metric above still fires.
+        log_at!(
+            !best_effort,
+            method = method.as_str(),
+            phase = phase.as_str(),
+            provider,
+            round,
+            elapsed_ms = elapsed.as_millis() as u64,
+            permit_wait_ms = permit_wait.map(|d| d.as_millis() as u64),
+            attempt_ms = attempt.map(|d| d.as_millis() as u64),
+            "RPC logical call gave up on its deadline",
+        );
+        RpcDeadlineExceeded { method, elapsed }
+    };
 
     loop {
         // Last error observed in this round. Used for the round-summary log at the bottom so
@@ -816,132 +1303,212 @@ where
         let warn_level = round >= WARN_AT_ROUND;
 
         for offset in 0..n {
+            let queued = Instant::now();
             // Bail before eating the next permit if the deadline already fired — avoids
             // queueing behind the semaphore just to immediately bail.
             if let Some(d) = deadline &&
-                Instant::now() >= d
+                queued >= d
             {
-                return Err(RpcDeadlineExceeded { method, elapsed: call_start.elapsed() });
+                return Err(record_deadline(GiveUpPhase::BeforeAttempt, round));
             }
-            let provider_idx = (rr_start + offset) % n;
-            let permit = semaphore.acquire().await.expect("semaphore closed unexpectedly");
+            let slot = (rr_start + offset) % n;
+            let provider_label: &str = &provider_labels[slot];
+            // The wait sits inside the caller's deadline (metering rationale:
+            // `RpcMetrics::on_rpc_permit_wait`), so the acquire is clamped to it — on a
+            // saturated semaphore the whole budget can die queued right here. A cut-short
+            // wait still records its sample; dropping it would censor the histogram exactly
+            // when the queue is at its worst.
+            let acquired = match deadline {
+                Some(d) => tokio::time::timeout_at(d.into(), semaphore.acquire()).await,
+                None => Ok(semaphore.acquire().await),
+            };
+            let permit_wait = queued.elapsed();
+            if let Some(m) = metrics {
+                m.on_rpc_permit_wait(method, permit_wait.as_secs_f64());
+            }
+            let permit = match acquired {
+                Ok(acquire_result) => acquire_result.expect("semaphore closed unexpectedly"),
+                Err(_) => {
+                    return Err(record_deadline(
+                        GiveUpPhase::PermitWaitClamped { permit_wait },
+                        round,
+                    ));
+                }
+            };
             // Per-attempt timing: record each provider call individually so histograms
             // and success/error counters reflect what actually happened in the retry loop
             // rather than always showing "success" with the cumulative logical-call time.
             let attempt_start = Instant::now();
-            // Bound every attempt by `per_attempt_timeout` — applied even with `deadline =
-            // None` so a provider that accepts the TCP connection but never replies cannot
-            // wedge the retry loop. With `deadline = Some(d)` the attempt is further capped
-            // by `d - now` so we never sleep past the caller's budget.
-            let attempt_timeout = match deadline {
-                Some(d) => d.saturating_duration_since(Instant::now()).min(per_attempt_timeout),
-                None => per_attempt_timeout,
-            };
-            let result = match tokio::time::timeout(
-                attempt_timeout,
-                f(providers[provider_idx].clone()),
-            )
-            .await
-            {
-                Ok(r) => r,
-                Err(_) => {
-                    // Attempt-level timeout fired. Distinguish two cases:
-                    //   - deadline set and now past it ⇒ overall call budget exhausted; bail with
-                    //     the typed error so the caller sees one consistent failure mode.
-                    //   - otherwise ⇒ the provider stalled but the call still has budget;
-                    //     synthesize a normal error and rotate to the next provider in this round,
-                    //     mirroring the path a returned `Err` from the closure takes.
-                    if let Some(d) = deadline &&
-                        Instant::now() >= d
-                    {
-                        drop(permit);
-                        if let Some(m) = metrics {
-                            // Only record `on_rpc_complete(false)` here — NOT `on_rpc_retry`.
-                            // The non-timeout failure arm fires `on_rpc_retry` because
-                            // it's about to loop and try another provider; this arm
-                            // gives up, so counting it as a retry would inflate the
-                            // retry metric above the actual number of attempts made.
-                            m.on_rpc_complete(
-                                method,
-                                false,
-                                Some(attempt_start.elapsed().as_secs_f64()),
-                            );
-                        }
-                        return Err(RpcDeadlineExceeded { method, elapsed: call_start.elapsed() });
+            // Bound every attempt by the cap policy — applied even with `deadline = None`
+            // so a provider that accepts the TCP connection but never replies cannot wedge
+            // the retry loop. With `deadline = Some(d)` the window is further clamped so we
+            // never sleep past the caller's budget; `ReserveHalf` recomputes its halving
+            // here, post-permit, so queue time already spent cannot inflate the window.
+            let attempt_timeout = match (deadline, &attempt_cap) {
+                (None, AttemptCap::Fixed(cap) | AttemptCap::ReserveHalf { ceiling: cap }) => *cap,
+                (Some(d), AttemptCap::Fixed(cap)) => {
+                    d.saturating_duration_since(Instant::now()).min(*cap)
+                }
+                (Some(d), AttemptCap::ReserveHalf { ceiling }) => {
+                    let remaining = d.saturating_duration_since(Instant::now());
+                    let half = remaining / 2;
+                    // Halve only while this round still has an untried provider — the
+                    // reserve exists to buy exactly that rotation, and only while the
+                    // reserved window stays useful (>= MIN_RESERVE_HALF_ATTEMPT). The
+                    // round's last hop — and every hop of a single-provider chain — takes
+                    // the remainder whole instead: there is no rotation left to reserve
+                    // for, and condemning a slow-but-honest transfer would buy nothing.
+                    // The ceiling still bounds every window, which is what cuts the
+                    // incident-shaped stall on a full stage and keeps a retry round
+                    // reachable there.
+                    let has_untried_provider = offset + 1 < n;
+                    if has_untried_provider && half >= MIN_RESERVE_HALF_ATTEMPT {
+                        half
+                    } else {
+                        remaining
                     }
-                    // Always WARN, regardless of round — a stalled provider (TCP-accept-
-                    // no-reply) is the failure mode this guard exists to catch, and ops
-                    // need to see it on round 0 instead of waiting for the round-3
-                    // escalation that the returned-Err path goes through.
-                    warn!(
-                        method = method.as_str(),
-                        provider_idx,
-                        round,
-                        attempt_timeout_ms = attempt_timeout.as_millis() as u64,
-                        "RPC provider stalled past per-attempt timeout, rotating",
-                    );
-                    Err(eyre!(
-                        "{} attempt against provider {} timed out after {:?} (per_attempt_timeout)",
-                        method.as_str(),
-                        provider_idx,
-                        attempt_timeout,
-                    ))
+                    .min(*ceiling)
                 }
             };
-            let attempt_duration = attempt_start.elapsed().as_secs_f64();
+            // Classify the attempt into a value or a (typed error, reason) pair, so the failure
+            // reason — a returned error vs a per-attempt stall — survives to the metrics and logs.
+            let attempt: std::result::Result<T, (eyre::Error, RpcAttemptOutcome)> =
+                match tokio::time::timeout(
+                    attempt_timeout,
+                    f(providers[slot].clone(), Arc::clone(&provider_labels[slot])),
+                )
+                .await
+                {
+                    // Transport succeeded inside the window; finalize outside it, bounded
+                    // by the caller's deadline alone. A finalize that outruns the deadline
+                    // classifies as `Timeout` and the deadline check below reclassifies it
+                    // to `DeadlineClamped` — the abandoned blocking decode finishes in the
+                    // background (it cannot be cancelled), the same accepted trade as the
+                    // R2 decode.
+                    Ok(Ok(wire)) => {
+                        let fin = finish(wire, Arc::clone(&provider_labels[slot]));
+                        let fin = match deadline {
+                            Some(d) => tokio::time::timeout_at(d.into(), fin).await,
+                            None => Ok(fin.await),
+                        };
+                        match fin {
+                            Ok(Ok(v)) => Ok(v),
+                            Ok(Err(e)) => Err((e, RpcAttemptOutcome::Error)),
+                            Err(_) => Err((
+                                eyre!(
+                                    "{} finalize for provider {} outran the caller's deadline",
+                                    method.as_str(),
+                                    provider_label,
+                                ),
+                                RpcAttemptOutcome::Timeout,
+                            )),
+                        }
+                    }
+                    Ok(Err(e)) => Err((e, RpcAttemptOutcome::Error)),
+                    Err(_) => Err((
+                        eyre!(
+                            "{} attempt against provider {} timed out after {:?} (per_attempt_timeout)",
+                            method.as_str(),
+                            provider_label,
+                            attempt_timeout,
+                        ),
+                        RpcAttemptOutcome::Timeout,
+                    )),
+                };
+            let attempt_elapsed = attempt_start.elapsed();
             drop(permit);
 
-            match result {
+            let (err, mut outcome) = match attempt {
                 Ok(v) => {
                     if let Some(m) = metrics {
-                        m.on_rpc_complete(method, true, Some(attempt_duration));
+                        m.on_rpc_attempt(
+                            method,
+                            provider_label,
+                            RpcAttemptOutcome::Success,
+                            attempt_elapsed.as_secs_f64(),
+                        );
                     }
                     return Ok(v);
                 }
-                Err(e) => {
-                    if let Some(m) = metrics {
-                        m.on_rpc_complete(method, false, Some(attempt_duration));
-                        m.on_rpc_retry(method);
-                    }
-                    // Log "trying next" only when there really is a next provider in this
-                    // round. Suppresses two kinds of noise:
-                    //   - Single-provider config (n=1): no per-provider log at all; the
-                    //     round-summary log below is the whole story.
-                    //   - Multi-provider, last provider in a round: no "trying next" lie; the error
-                    //     is carried into the round-summary log instead.
-                    let has_next = offset + 1 < n;
-                    if has_next {
-                        log_at!(
-                            warn_level,
-                            method = method.as_str(),
-                            provider_idx,
-                            round,
-                            error = %e,
-                            "RPC provider failed, trying next",
-                        );
-                    }
-                    last_err = Some(e);
-                }
+                Err(pair) => pair,
+            };
+
+            // A per-attempt timeout that also blew the overall deadline is deadline pressure,
+            // not a provider stall (see `RpcAttemptOutcome::DeadlineClamped`); reclassify
+            // before the single recording site below.
+            if outcome == RpcAttemptOutcome::Timeout &&
+                let Some(d) = deadline &&
+                Instant::now() >= d
+            {
+                outcome = RpcAttemptOutcome::DeadlineClamped;
             }
+
+            // Record the failed attempt against its endpoint with the reason (error vs a genuine
+            // stall vs an attempt the caller's deadline cut short).
+            if let Some(m) = metrics {
+                m.on_rpc_attempt(method, provider_label, outcome, attempt_elapsed.as_secs_f64());
+            }
+
+            if outcome == RpcAttemptOutcome::DeadlineClamped {
+                return Err(record_deadline(
+                    GiveUpPhase::AttemptClamped {
+                        provider: provider_label,
+                        permit_wait,
+                        attempt: attempt_elapsed,
+                    },
+                    round,
+                ));
+            }
+
+            if outcome == RpcAttemptOutcome::Timeout {
+                // Stalled but budget remains. Always WARN, regardless of round — a stalled
+                // provider (TCP-accept-no-reply) is the failure mode this guard exists to catch,
+                // and ops need to see it on round 0 instead of waiting for the round-3 escalation.
+                warn!(
+                    method = method.as_str(),
+                    provider = %provider_label,
+                    round,
+                    attempt_timeout_ms = attempt_timeout.as_millis() as u64,
+                    "RPC provider stalled past per-attempt timeout, rotating",
+                );
+            }
+
+            // Transient failure with budget left → count the retry and rotate to the next provider.
+            if let Some(m) = metrics {
+                m.on_rpc_retry(method);
+            }
+            // Log "trying next" only for a returned error with a next provider in this round: a
+            // stall already logged its own WARN above, and the last provider's error is carried
+            // into the round-summary log below.
+            let has_next = offset + 1 < n;
+            if has_next && outcome != RpcAttemptOutcome::Timeout {
+                log_at!(
+                    warn_level,
+                    method = method.as_str(),
+                    provider = %provider_label,
+                    round,
+                    error = %err,
+                    "RPC provider failed, trying next",
+                );
+            }
+            last_err = Some(err);
         }
 
         // Every provider in this round failed — summarize with the last error + sleep.
         // `last_err` is always `Some` here: `n >= 1` is enforced by the `RpcClient`
         // constructor and we only reach this point after `n` iterations that each set it.
         let last_err = last_err.expect("last_err set when every provider failed this round");
-        let jitter_ms = fastrand::u64(0..=round_backoff_ms / 2);
-        // `.max(1)` prevents a hot-spin loop if a caller constructs a zero-backoff policy
-        // (`BackoffPolicy::new(Duration::ZERO, Duration::ZERO)`): the computed sleep would
-        // otherwise be `0` and the retry loop would busy-wait on every round.
-        let mut sleep_ms = (round_backoff_ms + jitter_ms).min(max_backoff_ms).max(1);
+        let mut sleep_ms = backoff.next_sleep_ms();
         // Clamp the sleep so it doesn't overshoot the caller's deadline — if no time is
         // left we bail immediately rather than sleeping past the deadline and then bailing.
         if let Some(d) = deadline {
             let remaining_ms = d.saturating_duration_since(Instant::now()).as_millis() as u64;
             if remaining_ms == 0 {
-                return Err(RpcDeadlineExceeded { method, elapsed: call_start.elapsed() });
+                return Err(record_deadline(GiveUpPhase::BeforeBackoff, round));
             }
-            sleep_ms = sleep_ms.min(remaining_ms);
+            // Half of what is left, not all of it: a sleep that swallows the remainder
+            // wakes exactly at the deadline and forfeits the retry it was sleeping for.
+            sleep_ms = sleep_ms.min((remaining_ms / 2).max(1));
         }
         log_at!(
             warn_level,
@@ -953,7 +1520,6 @@ where
             "All providers failed this round, backing off",
         );
         tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
-        round_backoff_ms = (round_backoff_ms * 2).min(max_backoff_ms);
         round += 1;
     }
 }
@@ -1002,20 +1568,32 @@ async fn do_get_header(
     block_id: BlockId,
     verify_hash: bool,
 ) -> Result<Header> {
+    do_find_header(provider, block_id, verify_hash)
+        .await?
+        .ok_or_else(|| eyre!("Header {block_id:?} not found"))
+}
+
+/// [`do_get_header`], with a `null` answer — the endpoint has no such block — kept apart from
+/// failures as `Ok(None)`.
+async fn do_find_header(
+    provider: &RootProvider<Optimism>,
+    block_id: BlockId,
+    verify_hash: bool,
+) -> Result<Option<Header>> {
     let result = match block_id {
         BlockId::Hash(hash) => provider
             .client()
-            .request::<_, Header>("eth_getHeaderByHash", (hash.block_hash,))
+            .request::<_, Option<Header>>("eth_getHeaderByHash", (hash.block_hash,))
             .await
             .map_err(|e| eyre!("eth_getHeaderByHash for {} failed: {e}", hash.block_hash)),
         BlockId::Number(tag) => provider
             .client()
-            .request::<_, Header>("eth_getHeaderByNumber", (tag,))
+            .request::<_, Option<Header>>("eth_getHeaderByNumber", (tag,))
             .await
             .map_err(|e| eyre!("eth_getHeaderByNumber for {:?} failed: {e}", tag)),
     };
 
-    let header = result?;
+    let Some(header) = result? else { return Ok(None) };
 
     // Verify block_id matches the returned header
     match block_id {
@@ -1047,42 +1625,82 @@ async fn do_get_header(
         );
     }
 
-    Ok(header)
+    Ok(Some(header))
 }
 
-/// Fetches and decodes witness data from a single RPC provider (one attempt, no retry).
-///
-/// Decodes the versioned `mega_getBlockWitness` response with
-/// [`decode_witness_response`](crate::decode_witness_response).
-async fn fetch_witness_raw(
+/// Shared single-attempt `mega_getBlockWitness` transport: one RPC round trip, returning
+/// the still-encoded wire string plus the round-trip time for the success trace. Decoding
+/// lives in [`decode_witness_wire`], run by the retry loop's finalize step *outside* the
+/// attempt window — CPU-bound decode must neither burn the rotation reserve nor be blamed
+/// on the provider as a stall.
+async fn fetch_witness_wire(
     provider: &RootProvider,
     number: u64,
     hash: B256,
-) -> Result<(SaltWitness, MptWitness)> {
+) -> Result<(String, u128)> {
     let keys = WitnessRequestKeys { block_number: U64::from(number), block_hash: hash };
+    let request_start = Instant::now();
     let encoded: String = provider
         .client()
         .request("mega_getBlockWitness", (keys,))
         .await
         .map_err(|e| eyre!("mega_getBlockWitness failed for block {number}: {e}"))?;
+    Ok((encoded, request_start.elapsed().as_millis()))
+}
 
+/// [`fetch_witness_wire`]'s finalize half: the caller-chosen decoder on the blocking pool
+/// (zstd + bincode over a multi-MB payload is CPU-bound), then the per-endpoint success
+/// trace. A decode failure is a corrupt payload from this provider — the retry loop
+/// records it as the provider's `Error` and rotates, exactly like a transport error.
+async fn decode_witness_wire<T: Send + 'static>(
+    wire: (String, u128),
+    provider_label: &str,
+    number: u64,
+    hash: B256,
+    decode: fn(&str) -> std::result::Result<T, crate::WitnessDecodingError>,
+    trace_msg: &'static str,
+) -> Result<T> {
+    let (encoded, request_ms) = wire;
     let decode_start = Instant::now();
-    let (salt_witness, mpt_witness) =
-        tokio::task::spawn_blocking(move || -> Result<(SaltWitness, MptWitness)> {
-            decode_witness_response(&encoded)
-                .map_err(|e| eyre!("failed to decode witness response: {e}"))
-        })
-        .await
-        .context("decode task panicked")??;
+    let result = tokio::task::spawn_blocking(move || -> Result<T> {
+        decode(&encoded).map_err(|e| eyre!("failed to decode witness response: {e}"))
+    })
+    .await
+    .context("decode task panicked")??;
 
+    // Per-endpoint success trace: names the serving endpoint and splits the RPC round trip from the
+    // CPU-bound decode, so a slow witness fetch can be attributed to the right fallback endpoint.
     trace!(
         block_number = number,
         %hash,
-        decode_ms = decode_start.elapsed().as_millis(),
-        "Witness decoded",
+        provider = %provider_label,
+        request_ms = request_ms as u64,
+        decode_ms = decode_start.elapsed().as_millis() as u64,
+        "{trace_msg}",
     );
 
-    Ok((salt_witness, mpt_witness))
+    Ok(result)
+}
+
+/// [`RpcClient::get_block_with_deadline`]'s finalize half: [`verify_block_integrity`] on the
+/// blocking pool (per-transaction ECDSA recovery plus a re-encode of every envelope is
+/// CPU-bound over a full block), handing the block back untouched on success.
+///
+/// A failure here is an integrity failure from this provider — the retry loop records it as
+/// that provider's `Error` and rotates, exactly like a transport error. A panic inside
+/// [`verify_block_integrity`] is folded into that same path rather than unwinding the caller,
+/// matching [`decode_witness_wire`]: both turn provider-supplied bytes into typed values, so a
+/// panic there says this provider's data is bad and rotating is the useful answer (under a
+/// `None` deadline that retries forever). This is deliberately the opposite of the chain
+/// advancer, where a store panic stays fatal because it means the persistence layer is corrupt
+/// and every later block would build on it.
+async fn verify_block_on_blocking_pool(block: Block<Transaction>) -> Result<Block<Transaction>> {
+    tokio::task::spawn_blocking(move || -> Result<Block<Transaction>> {
+        verify_block_integrity(&block)?;
+        Ok(block)
+    })
+    .await
+    .context("block verification task panicked")?
 }
 
 /// Verifies structural integrity of a block fetched from RPC.
@@ -1096,7 +1714,7 @@ async fn fetch_witness_raw(
 /// 4. **Transactions Root**: Computes the Merkle root of all transactions and verifies it matches
 ///    the `transactions_root` in the block header
 fn verify_block_integrity(block: &Block<Transaction>) -> Result<()> {
-    use alloy_consensus::transaction::SignerRecoverable;
+    use alloy_consensus::transaction::{Recovered, SignerRecoverable};
     use alloy_rpc_types_eth::BlockTransactions;
     use alloy_trie::root::ordered_trie_root_with_encoder;
     use op_alloy_network::{TransactionResponse, eip2718::Encodable2718};
@@ -1111,29 +1729,39 @@ fn verify_block_integrity(block: &Block<Transaction>) -> Result<()> {
 
     // Verify transaction hashes and transactions root
     if let BlockTransactions::Full(ref transactions) = block.transactions {
+        // The RPC `hash` field seeds the envelope's cached hash, so it is only trusted once keccak
+        // of the envelope's own encoding reproduces it; the same bytes then feed the ordered trie
+        // for the transactions-root check.
+        let mut encoded_txs = Vec::with_capacity(transactions.len());
         for tx in transactions {
-            let tx_envelope = tx.inner.clone().into_inner();
+            // The op and eth RPC wrappers both expose `inner`; under them sits the consensus
+            // envelope paired with the signer the provider claims.
+            let recovered_tx: &Recovered<_> = &tx.inner.inner;
+            let tx_envelope = recovered_tx.inner();
+            let encoded = tx_envelope.encoded_2718();
+            let computed_hash = keccak256(&encoded);
             ensure!(
-                tx_envelope.trie_hash() == *tx_envelope.hash(),
+                computed_hash == *tx_envelope.hash(),
                 "Transaction hash mismatch: expected {:?}, computed {:?}",
                 tx_envelope.hash(),
-                tx_envelope.trie_hash()
+                computed_hash
             );
 
-            let recovered = tx_envelope
+            let recovered_signer = tx_envelope
                 .recover_signer()
                 .map_err(|err| eyre!("Failed to recover signer: {}", err))?;
 
             ensure!(
-                recovered == tx.from(),
+                recovered_signer == tx.from(),
                 "Transaction signer mismatch: expected {:?}, got {:?}",
                 tx.from(),
-                recovered
+                recovered_signer
             );
+            encoded_txs.push(encoded);
         }
 
-        let computed_tx_root = ordered_trie_root_with_encoder(transactions, |tx, buf| {
-            tx.inner.clone().into_inner().encode_2718(buf)
+        let computed_tx_root = ordered_trie_root_with_encoder(&encoded_txs, |tx_bytes, buf| {
+            buf.extend_from_slice(tx_bytes)
         });
         ensure!(
             computed_tx_root == block.header.transactions_root,
@@ -1158,16 +1786,16 @@ mod tests {
     };
 
     use alloy_primitives::BlockHash;
-    use jsonrpsee::{
-        RpcModule,
-        server::{ServerBuilder, ServerHandle},
-        types::ErrorObjectOwned,
-    };
+    use jsonrpsee::{server::ServerHandle, types::ErrorObjectOwned};
     use stateless_core::{
         PipelineConfig, block_fetcher,
         db::{BlockMeta, StoreResult},
         find_divergence_point,
         pipeline::{BlockFetcher, DivergenceLookups},
+    };
+    use stateless_test_utils::{
+        fixtures::TestFixtures,
+        mock_rpc::{consistent_header, header_stub, parse_hex_u64, serve},
     };
     use tokio_util::sync::CancellationToken;
 
@@ -1206,31 +1834,6 @@ mod tests {
 
     fn err_obj(msg: &'static str) -> ErrorObjectOwned {
         ErrorObjectOwned::owned::<()>(-32000, msg, None)
-    }
-
-    fn parse_hex_u64(s: &str) -> u64 {
-        u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).unwrap()
-    }
-
-    /// Minimal valid [`Header`] with `hash`/`number` populated; all other fields default.
-    fn header_stub(number: u64, hash: BlockHash) -> Header {
-        Header {
-            hash,
-            inner: alloy_consensus::Header { number, ..Default::default() },
-            ..Default::default()
-        }
-    }
-
-    /// Starts a jsonrpsee server bound to a random port and registers methods via `register`.
-    async fn serve<Ctx: Send + Sync + 'static>(
-        ctx: Ctx,
-        register: impl FnOnce(&mut RpcModule<Ctx>),
-    ) -> (ServerHandle, String) {
-        let mut module = RpcModule::new(ctx);
-        register(&mut module);
-        let server = ServerBuilder::default().build("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", server.local_addr().unwrap());
-        (server.start(module), url)
     }
 
     /// Serves `eth_getHeaderByNumber` with headers derived from `hashes`.
@@ -1343,6 +1946,12 @@ mod tests {
                 endpoints.len()
             );
         }
+
+        // The public label accessor exposes the credential-stripped `{idx}:{host}` form and
+        // is total over out-of-range indices.
+        let client = RpcClient::new(&[LOCALHOST_A], &[LOCALHOST_B]).unwrap();
+        assert_eq!(client.witness_provider_label(0), Some("0:localhost:8546"));
+        assert_eq!(client.witness_provider_label(1), None);
     }
 
     #[test]
@@ -1506,6 +2115,69 @@ mod tests {
         hb.stop().unwrap();
     }
 
+    /// A block with no transactions, so [`verify_block_integrity`] reduces to its header-hash
+    /// check and the fixture needs no signed transactions.
+    fn block_stub(header: alloy_rpc_types_eth::Header) -> Block<Transaction> {
+        Block { header, ..Default::default() }
+    }
+
+    /// A counting `eth_getBlockByNumber` endpoint that serves `header` on every call, in
+    /// [`start_counting_block_number_rpc`]'s `(handle, url, hits)` shape.
+    async fn start_counting_block_rpc(
+        header: alloy_rpc_types_eth::Header,
+    ) -> (ServerHandle, String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (handle, url) = serve((header, hits.clone()), |m| {
+            m.register_method("eth_getBlockByNumber", |_params, (header, hits), _| {
+                hits.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, ErrorObjectOwned>(block_stub(header.clone()))
+            })
+            .unwrap();
+        })
+        .await;
+        (handle, url, hits)
+    }
+
+    /// Block verification is the retry loop's finalize step rather than part of the attempt
+    /// window (so a large block cannot read as a provider stall), and this pins the property
+    /// that move must not cost: an integrity failure is still that provider's error, so the
+    /// call rotates to the next provider instead of surfacing the bad block.
+    #[tokio::test]
+    async fn block_verification_failure_rotates_to_the_next_provider() {
+        // A hash the header does not actually hash to — the first integrity check.
+        let (bad_handle, bad_url, bad_hits) =
+            start_counting_block_rpc(header_stub(7, BlockHash::from([9u8; 32]))).await;
+        let (good_handle, good_url, good_hits) =
+            start_counting_block_rpc(consistent_header(7)).await;
+
+        let config = RpcClientConfig {
+            rpc_retry: BackoffPolicy::new(Duration::from_millis(1), Duration::from_millis(2)),
+            ..Default::default()
+        };
+        let client = RpcClient::new_with_config(
+            &[bad_url.as_str(), good_url.as_str()],
+            &[good_url.as_str()],
+            config,
+            None,
+        )
+        .unwrap();
+
+        let block = client
+            .get_block_with_deadline(BlockId::number(7), false, None)
+            .await
+            .expect("None deadline cannot time out");
+        assert_eq!(
+            block.header.hash,
+            consistent_header(7).hash,
+            "the verified block must come from the second provider"
+        );
+        assert_eq!(bad_hits.load(Ordering::Relaxed), 1, "the tampering provider must be tried");
+        assert_eq!(good_hits.load(Ordering::Relaxed), 1, "rotation must reach the good provider");
+
+        bad_handle.stop().unwrap();
+        good_handle.stop().unwrap();
+    }
+
     /// After every provider in a round fails, the helper sleeps and starts a new round.
     /// Observable via two providers that each fail one request then recover: the call must
     /// succeed after at least one full round of failures.
@@ -1536,6 +2208,21 @@ mod tests {
 
         ha.stop().unwrap();
         hb.stop().unwrap();
+    }
+
+    /// A `skip` past the configured witness endpoints is a wiring failure, and must fail this
+    /// one request rather than take the process down.
+    #[tokio::test]
+    async fn witness_fetch_out_of_range_returns_a_typed_error() {
+        let client = RpcClient::new(&[LOCALHOST_A], &[LOCALHOST_B]).unwrap();
+        let err = client
+            .get_witness_light_with_deadline_from(1, 7, B256::ZERO, None)
+            .await
+            .expect_err("skip == provider count leaves no provider");
+        assert!(
+            matches!(err, WitnessFetchError::NoProviderInRange { skip: 1, configured: 1 }),
+            "unexpected error: {err:?}"
+        );
     }
 
     /// `get_witness` pins `rr_start = 0`, so every round visits the primary first and only
@@ -1573,6 +2260,122 @@ mod tests {
 
         ha.stop().unwrap();
         hb.stop().unwrap();
+    }
+
+    /// `get_witness_light_with_deadline_from(skip=1, ..)` must never touch the first witness
+    /// provider: the rotation runs entirely over the remaining endpoints.
+    #[tokio::test]
+    async fn test_witness_fetch_with_skip_never_hits_skipped_provider() {
+        let order = Arc::new(std::sync::Mutex::new(Vec::<char>::new()));
+        let (ha, url_a) = start_ordered_witness_rpc('A', order.clone()).await;
+        let (hb, url_b) = start_ordered_witness_rpc('B', order.clone()).await;
+
+        let config = RpcClientConfig {
+            rpc_retry: BackoffPolicy::new(Duration::from_millis(1), Duration::from_millis(2)),
+            ..Default::default()
+        };
+        let client = RpcClient::new_with_config(
+            &[url_a.as_str()],
+            &[url_a.as_str(), url_b.as_str()],
+            config,
+            None,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let result = client
+            .get_witness_light_with_deadline_from(1, 1, BlockHash::ZERO, Some(deadline))
+            .await;
+        assert!(result.is_err(), "stub payloads fail decode, so the deadline must fire");
+
+        let log = order.lock().unwrap();
+        assert!(!log.is_empty(), "the non-skipped provider must have been tried");
+        assert!(log.iter().all(|&l| l == 'B'), "skipped provider A must never be hit: {log:?}");
+
+        ha.stop().unwrap();
+        hb.stop().unwrap();
+    }
+
+    /// `get_witness_light_first_provider_only` must never rotate past the first witness
+    /// provider: rounds retry it alone until the caller-side timeout — the production
+    /// usage shape, since the method itself takes no deadline — cuts the probe off.
+    #[tokio::test]
+    async fn test_witness_fetch_first_only_never_hits_later_providers() {
+        let order = Arc::new(std::sync::Mutex::new(Vec::<char>::new()));
+        let (ha, url_a) = start_ordered_witness_rpc('A', order.clone()).await;
+        let (hb, url_b) = start_ordered_witness_rpc('B', order.clone()).await;
+
+        let config = RpcClientConfig {
+            rpc_retry: BackoffPolicy::new(Duration::from_millis(1), Duration::from_millis(2)),
+            ..Default::default()
+        };
+        let client = RpcClient::new_with_config(
+            &[url_a.as_str()],
+            &[url_a.as_str(), url_b.as_str()],
+            config,
+            None,
+        )
+        .unwrap();
+
+        let probe = client.get_witness_light_first_provider_only(1, BlockHash::ZERO);
+        let result = tokio::time::timeout(Duration::from_millis(100), probe).await;
+        assert!(result.is_err(), "stub payloads fail decode, so the caller timeout must fire");
+
+        let log = order.lock().unwrap();
+        assert!(log.len() >= 2, "the first provider must be retried across rounds: {log:?}");
+        assert!(log.iter().all(|&l| l == 'A'), "provider B must never be hit: {log:?}");
+
+        ha.stop().unwrap();
+        hb.stop().unwrap();
+    }
+
+    /// Label alignment under skip: with three witness endpoints and `skip = 1`, every
+    /// recorded attempt must carry its ORIGINAL-index label (`1:` / `2:`, never `0:`), and
+    /// the first non-skipped endpoint stays the rotation's primary. Pins the documented
+    /// parallel-slicing property the per-endpoint metrics rely on — a refactor that
+    /// re-derived labels from the sliced list would misattribute every backup attempt.
+    #[tokio::test]
+    async fn test_witness_skip_attempts_keep_original_index_labels() {
+        let order = Arc::new(std::sync::Mutex::new(Vec::<char>::new()));
+        let (ha, url_a) = start_ordered_witness_rpc('A', order.clone()).await;
+        let (hb, url_b) = start_ordered_witness_rpc('B', order.clone()).await;
+        let (hc, url_c) = start_ordered_witness_rpc('C', order.clone()).await;
+
+        let (client, metrics) = metered_client(
+            &[url_a.as_str()],
+            &[url_a.as_str(), url_b.as_str(), url_c.as_str()],
+            RpcClientConfig {
+                rpc_retry: BackoffPolicy::new(Duration::from_millis(1), Duration::from_millis(2)),
+                ..Default::default()
+            },
+        );
+
+        let deadline = Instant::now() + Duration::from_millis(120);
+        let result = client
+            .get_witness_light_with_deadline_from(1, 1, BlockHash::ZERO, Some(deadline))
+            .await;
+        assert!(result.is_err(), "stub payloads fail decode, so the deadline must fire");
+
+        let attempts = metrics.attempts.lock().unwrap();
+        let labels: Vec<&str> = attempts
+            .iter()
+            .filter(|(m, _, _)| *m == RpcMethod::MegaGetBlockWitness)
+            .map(|(_, label, _)| label.as_str())
+            .collect();
+        assert!(labels.len() >= 2, "at least one full round over both non-skipped endpoints");
+        assert!(
+            labels.iter().all(|l| l.starts_with("1:") || l.starts_with("2:")),
+            "skipped endpoint 0 must never be attributed: {labels:?}"
+        );
+        assert!(labels[0].starts_with("1:"), "first non-skipped endpoint is the primary");
+        assert!(
+            labels.iter().any(|l| l.starts_with("2:")),
+            "the failover endpoint keeps its original index label: {labels:?}"
+        );
+
+        ha.stop().unwrap();
+        hb.stop().unwrap();
+        hc.stop().unwrap();
     }
 
     /// Serves `mega_getBlockWitness` returning a stub that decodes-fails, while recording
@@ -1740,6 +2543,102 @@ mod tests {
         handle.stop().unwrap();
     }
 
+    /// The witness path's own semaphore feeds the same deadline-clamped acquire as the
+    /// data path: a witness call queued on a saturated `witness_concurrency` gives up at
+    /// its deadline — with the give-up and the cut-short permit-wait sample recorded —
+    /// instead of parking until an unrelated in-flight attempt frees a permit.
+    /// `test_deadline_bounds_permit_wait` pins the same clamp on the data semaphore.
+    #[tokio::test]
+    async fn test_witness_deadline_bounds_permit_wait() {
+        let (client, metrics) = metered_client(
+            &[LOCALHOST_A],
+            &[LOCALHOST_A],
+            RpcClientConfig { witness_max_concurrent_requests: Some(1), ..Default::default() },
+        );
+        // Hold the single witness permit for the whole test: the call stays queued and
+        // nothing is ever dialed.
+        let _held = client.witness_concurrency.acquire().await.unwrap();
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get_witness_light_with_deadline(
+                2,
+                B256::ZERO,
+                Some(Instant::now() + Duration::from_millis(20)),
+            ),
+        )
+        .await
+        .expect("call must give up at its deadline instead of hanging")
+        .expect_err("no permit ever frees, so the call must exceed its deadline");
+        assert_eq!(err.method, RpcMethod::MegaGetBlockWitness);
+
+        assert_eq!(
+            *metrics.deadlines.lock().unwrap(),
+            vec![RpcMethod::MegaGetBlockWitness],
+            "exactly one give-up per logical call",
+        );
+        assert_eq!(
+            *metrics.permit_waits.lock().unwrap(),
+            vec![RpcMethod::MegaGetBlockWitness],
+            "the cut-short wait still records a permit-wait sample",
+        );
+        assert!(
+            metrics.attempts.lock().unwrap().is_empty(),
+            "no attempt ran — the whole budget died in the permit queue",
+        );
+    }
+
+    /// A long permit wait must not defeat the rotation reserve: `ReserveHalf` recomputes
+    /// its halving after the permit is acquired, so a call that spent most of its budget
+    /// queued still splits what is left across providers. Goes red with the cap frozen at
+    /// chain entry — post-queue `min(entry_cap, remaining)` hands the stalled primary
+    /// everything that is left and the fallback is never tried.
+    #[tokio::test]
+    async fn test_reserve_half_recomputes_after_permit_wait() {
+        // Primary stalls (accepts, never answers); the fallback answers junk fast — any
+        // completed round trip against it proves the rotation reached it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url_a = format!("http://{}/", listener.local_addr().unwrap());
+        let _held_open = listener;
+        let order = Arc::new(std::sync::Mutex::new(Vec::<char>::new()));
+        let (hb, url_b) = start_ordered_witness_rpc('B', order).await;
+
+        let (client, metrics) = metered_client(
+            &[url_b.as_str()],
+            &[url_a.as_str(), url_b.as_str()],
+            RpcClientConfig {
+                witness_max_concurrent_requests: Some(1),
+                witness_per_attempt_timeout: Some(Duration::from_millis(300)),
+                rpc_retry: BackoffPolicy::new(Duration::from_millis(1), Duration::from_millis(2)),
+                ..Default::default()
+            },
+        );
+
+        // Hold the only witness permit for 500ms of the call's 800ms budget.
+        let permit = Arc::clone(&client.witness_concurrency).acquire_owned().await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            drop(permit);
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(800);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get_witness_light_with_deadline(1, B256::ZERO, Some(deadline)),
+        )
+        .await
+        .expect("call must give up by its deadline");
+
+        let attempts = metrics.attempts.lock().unwrap();
+        let providers: std::collections::HashSet<&str> =
+            attempts.iter().map(|(_, p, _)| p.as_str()).collect();
+        assert!(
+            providers.len() >= 2,
+            "post-queue halving must leave the fallback a window: {attempts:?}",
+        );
+        hb.stop().unwrap();
+    }
+
     /// A provider that accepts the TCP connection but never replies must be detected by the
     /// per-attempt timeout — even when the call has no deadline (the chain-sync contract).
     /// Without per-attempt timing, the retry loop wedges on the stalled provider forever.
@@ -1784,18 +2683,96 @@ mod tests {
         handle.stop().unwrap();
     }
 
+    /// An endpoint whose TCP handshake gets no answer (a dead host, or a firewall silently
+    /// dropping SYNs) must fail within `connect_timeout` and rotate, not burn the entire
+    /// `per_attempt_timeout` on every attempt. Simulated with a backlog-1 listener whose
+    /// accept queue is pre-filled: further handshakes are dropped at the connect phase.
+    /// (A closed port answers with RST and fails instantly — that case needs no bound.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_connect_timeout_rotates_past_unreachable_provider() {
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = sock.listen(1).unwrap();
+        let unreachable_addr = listener.local_addr().unwrap();
+        let unreachable_url = format!("http://{unreachable_addr}/");
+        // Keep the listener alive (in scope) without ever accepting, so parked handshakes
+        // stay queued for the whole test.
+        let _listener = listener;
+
+        // Saturate the accept queue: connect until handshakes stop completing. Established
+        // streams are parked in `queue_filler` to keep their slots occupied; the first
+        // connect that hangs proves further handshakes get no reply.
+        let mut queue_filler = Vec::new();
+        loop {
+            match tokio::time::timeout(
+                Duration::from_millis(250),
+                tokio::net::TcpStream::connect(unreachable_addr),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => queue_filler.push(stream),
+                _ => break,
+            }
+            if queue_filler.len() >= 64 {
+                // The kernel keeps completing handshakes far past the requested backlog, so
+                // the no-reply condition cannot be reproduced on this host. On Linux — the
+                // CI platform, where a backlog-1 listener saturates within a few connects —
+                // that is a hard failure: this is the only regression test of
+                // `connect_timeout`, and a silent skip would let a regression ship behind a
+                // green check. Other dev platforms keep the loud skip.
+                if cfg!(target_os = "linux") {
+                    panic!(
+                        "accept queue did not saturate after 64 connects — \
+                         the connect-timeout path was never exercised"
+                    );
+                }
+                eprintln!("skipping: accept queue did not saturate");
+                return;
+            }
+        }
+
+        // Healthy provider as the second endpoint. Round-robin starts at index 0 so the
+        // call hits the unreachable provider first, has to time out the connect, then
+        // rotates.
+        let healthy_latest = 7777u64;
+        let (handle, healthy_url) = start_block_number_rpc(healthy_latest).await;
+
+        let config = RpcClientConfig {
+            rpc_retry: BackoffPolicy::new(Duration::from_millis(5), Duration::from_millis(20)),
+            connect_timeout: Duration::from_millis(200),
+            // Deliberately enormous: if the connect phase were bounded only by the attempt
+            // budget, the outer timeout below would fire long before this elapses.
+            per_attempt_timeout: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let client = RpcClient::new_with_config(
+            &[&unreachable_url, &healthy_url],
+            &[&healthy_url],
+            config,
+            None,
+        )
+        .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), client.get_latest_block_number())
+            .await
+            .expect("connect timeout must rotate past the unreachable provider");
+        assert_eq!(result, healthy_latest);
+
+        handle.stop().unwrap();
+    }
+
     /// Reporting uses a dedicated provider and does not go through the retry helper, but it
     /// still must have per-attempt timeout protection so the validation reporter task cannot
     /// wedge forever on a TCP-accept-no-reply endpoint.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_set_validated_blocks_times_out_stalled_report_provider() {
+    async fn test_set_validated_chain_times_out_stalled_report_provider() {
         // Stalled report endpoint: keep a listener open so TCP connects succeed, but never
         // accept/read/write from it. The HTTP request then waits forever without the timeout.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let stalled_report_url = format!("http://{}/", listener.local_addr().unwrap());
         let _listener = listener;
 
-        // Data/witness endpoints are unused by `set_validated_blocks`, but the client
+        // Data/witness endpoints are unused by `set_validated_chain`, but the client
         // constructor requires them to be configured.
         let (handle, data_url) = start_block_number_rpc(1).await;
 
@@ -1813,16 +2790,557 @@ mod tests {
 
         let err = tokio::time::timeout(
             Duration::from_secs(3),
-            client.set_validated_blocks((1, B256::ZERO), (2, B256::ZERO)),
+            client.set_validated_chain(BlockRef::new(1, B256::ZERO), BlockRef::new(2, B256::ZERO)),
         )
         .await
         .expect("report call must return after per-attempt timeout")
         .expect_err("stalled report endpoint should time out");
         assert!(
-            err.to_string().contains("mega_setValidatedBlocks timed out"),
+            err.to_string().contains("mega_setValidatedChain timed out"),
             "unexpected error: {err}"
         );
 
         handle.stop().unwrap();
+    }
+
+    /// `mega_setValidatedChain` takes two positional `{ blockNumber, blockHash }` objects with the
+    /// number as a hex quantity — the receiver's `BlockRef` — and its reply carries either end as
+    /// such an object or `null`.
+    #[tokio::test]
+    async fn set_validated_chain_speaks_the_receivers_wire_shape() {
+        let (data, data_url) = start_block_number_rpc(1).await;
+        let received = Arc::new(std::sync::Mutex::new(None));
+        let (report, report_url) = serve(Arc::clone(&received), |m| {
+            m.register_method("mega_setValidatedChain", |params, received, _| {
+                let raw: serde_json::Value = params.parse().unwrap();
+                *received.lock().unwrap() = Some(raw);
+                Ok::<_, ErrorObjectOwned>(serde_json::json!({
+                    "accepted": false,
+                    "anchor": { "blockNumber": "0x5", "blockHash": B256::repeat_byte(5) },
+                    "validated": null,
+                }))
+            })
+            .unwrap();
+        })
+        .await;
+        let client = RpcClient::new_with_config(
+            &[&data_url],
+            &[&data_url],
+            RpcClientConfig::default(),
+            Some(&report_url),
+        )
+        .unwrap();
+
+        let response = client
+            .set_validated_chain(
+                BlockRef::new(10, B256::repeat_byte(0xa)),
+                BlockRef::new(26, B256::repeat_byte(0xb)),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            received.lock().unwrap().take().unwrap(),
+            serde_json::json!([
+                { "blockNumber": "0xa", "blockHash": B256::repeat_byte(0xa) },
+                { "blockNumber": "0x1a", "blockHash": B256::repeat_byte(0xb) },
+            ])
+        );
+        assert_eq!(
+            response,
+            SetValidatedChainResponse {
+                accepted: false,
+                anchor: Some(BlockRef::new(5, B256::repeat_byte(5))),
+                validated: None,
+            }
+        );
+
+        report.stop().unwrap();
+        data.stop().unwrap();
+    }
+
+    /// `find_header` reports a block the endpoint answers `null` for as `None` without retrying,
+    /// and a block it has as the header, by hash and by number alike.
+    #[tokio::test]
+    async fn find_header_reports_an_unknown_block_as_none() {
+        let known = consistent_header(7);
+        let (handle, url) = serve(known.clone(), |m| {
+            m.register_method("eth_getHeaderByHash", |params, known, _| {
+                let (hash,): (B256,) = params.parse().unwrap();
+                Ok::<_, ErrorObjectOwned>((hash == known.hash).then(|| known.clone()))
+            })
+            .unwrap();
+            m.register_method("eth_getHeaderByNumber", |params, known, _| {
+                let (hex,): (String,) = params.parse().unwrap();
+                Ok::<_, ErrorObjectOwned>((parse_hex_u64(&hex) == 7).then(|| known.clone()))
+            })
+            .unwrap();
+        })
+        .await;
+        let client = client_at(&url);
+
+        let by_hash = |hash: B256| client.find_header(BlockId::Hash(hash.into()), true);
+        let by_number = |n: u64| client.find_header(BlockId::Number(n.into()), false);
+        let found = tokio::time::timeout(Duration::from_secs(5), async {
+            (
+                by_hash(known.hash).await,
+                by_hash(B256::repeat_byte(0xee)).await,
+                by_number(7).await,
+                by_number(8).await,
+            )
+        })
+        .await
+        .expect("a null answer must not be retried");
+
+        assert_eq!(found.0.map(|h| h.hash), Some(known.hash));
+        assert!(found.1.is_none());
+        assert_eq!(found.2.map(|h| h.hash), Some(known.hash));
+        assert!(found.3.is_none());
+
+        handle.stop().unwrap();
+    }
+
+    #[test]
+    fn test_endpoint_label_extracts_host_without_credentials() {
+        assert_eq!(
+            &*endpoint_label("http://witness.example.com:8545/rpc", 0),
+            "0:witness.example.com:8545"
+        );
+        assert_eq!(&*endpoint_label("http://127.0.0.1:9000", 1), "1:127.0.0.1:9000");
+        // userinfo, path, and query are all stripped — no credential can reach a label/log.
+        assert_eq!(&*endpoint_label("https://user:secret@host.io/v1?token=abc", 2), "2:host.io");
+        // No host to extract → stable positional fallback.
+        assert_eq!(&*endpoint_label("", 3), "provider_3");
+        // Same authority, different index → distinct labels, so per-endpoint metrics don't merge.
+        assert_ne!(
+            endpoint_label("https://gw.saas.io/key-a", 0),
+            endpoint_label("https://gw.saas.io/key-b", 1)
+        );
+    }
+
+    /// Captures [`RpcMetrics`] callbacks so tests can assert per-endpoint attribution.
+    #[derive(Default)]
+    struct CapturingMetrics {
+        attempts: std::sync::Mutex<Vec<(RpcMethod, String, RpcAttemptOutcome)>>,
+        deadlines: std::sync::Mutex<Vec<RpcMethod>>,
+        permit_waits: std::sync::Mutex<Vec<RpcMethod>>,
+    }
+
+    impl RpcMetrics for CapturingMetrics {
+        fn on_rpc_attempt(
+            &self,
+            method: RpcMethod,
+            provider: &str,
+            outcome: RpcAttemptOutcome,
+            _duration_secs: f64,
+        ) {
+            self.attempts.lock().unwrap().push((method, provider.to_owned(), outcome));
+        }
+
+        fn on_rpc_permit_wait(&self, method: RpcMethod, _wait_secs: f64) {
+            self.permit_waits.lock().unwrap().push(method);
+        }
+
+        fn on_rpc_deadline_exceeded(&self, method: RpcMethod, _elapsed_secs: f64) {
+            self.deadlines.lock().unwrap().push(method);
+        }
+
+        fn on_witness_fetch(&self, _breakdown: WitnessSizeBreakdown) {}
+    }
+
+    /// Builds an [`RpcClient`] wired to a fresh [`CapturingMetrics`] — the shared scaffolding
+    /// of the metrics-attribution tests.
+    fn metered_client(
+        data: &[&str],
+        witness: &[&str],
+        config: RpcClientConfig,
+    ) -> (RpcClient, Arc<CapturingMetrics>) {
+        let metrics = Arc::new(CapturingMetrics::default());
+        let client =
+            RpcClient::new_with_config(data, witness, config.with_metrics(metrics.clone()), None)
+                .unwrap();
+        (client, metrics)
+    }
+
+    /// Calls `get_latest_block_number` with `budget` and asserts the typed give-up plus exactly
+    /// one recorded deadline; the outer timeout turns a hung give-up into a clean failure.
+    async fn expect_deadline_give_up(
+        client: &RpcClient,
+        metrics: &CapturingMetrics,
+        budget: Duration,
+    ) {
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get_latest_block_number_with_deadline(Some(Instant::now() + budget)),
+        )
+        .await
+        .expect("call must give up at its deadline instead of hanging")
+        .expect_err("call must exceed its deadline");
+        assert_eq!(err.method, RpcMethod::EthBlockNumber);
+        assert_eq!(
+            *metrics.deadlines.lock().unwrap(),
+            vec![RpcMethod::EthBlockNumber],
+            "exactly one give-up per logical call",
+        );
+    }
+
+    /// Each provider attempt reports its own endpoint label and outcome: a failing primary
+    /// records `Error` against its host, the healthy backup records `Success` against its host.
+    /// This is the per-endpoint attribution the collapsed method-only metric could not give.
+    #[tokio::test]
+    async fn test_metrics_record_per_provider_attempt_outcomes() {
+        let (ha, url_a, _) = start_counting_block_number_rpc(7, usize::MAX).await; // always errors
+        let (hb, url_b) = start_block_number_rpc(7).await;
+
+        // Data round-robin starts at index 0, so the failing A is tried before the healthy B.
+        let (client, metrics) = metered_client(
+            &[url_a.as_str(), url_b.as_str()],
+            &[url_a.as_str()],
+            RpcClientConfig {
+                rpc_retry: BackoffPolicy::new(Duration::from_millis(1), Duration::from_millis(2)),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(client.get_latest_block_number().await, 7);
+
+        let attempts = metrics.attempts.lock().unwrap();
+        assert_eq!(
+            *attempts,
+            vec![
+                (
+                    RpcMethod::EthBlockNumber,
+                    endpoint_label(&url_a, 0).to_string(),
+                    RpcAttemptOutcome::Error
+                ),
+                (
+                    RpcMethod::EthBlockNumber,
+                    endpoint_label(&url_b, 1).to_string(),
+                    RpcAttemptOutcome::Success
+                ),
+            ],
+            "expected A→Error then B→Success, each tagged with its own endpoint host",
+        );
+
+        ha.stop().unwrap();
+        hb.stop().unwrap();
+    }
+
+    /// A logical call that exhausts its deadline records exactly one `on_rpc_deadline_exceeded`
+    /// (the operator-facing "request timed out" signal), on top of the per-attempt failures.
+    #[tokio::test]
+    async fn test_metrics_record_deadline_exceeded_once() {
+        let (h, url, _) = start_counting_block_number_rpc(1, usize::MAX).await; // always errors
+
+        let (client, metrics) = metered_client(
+            &[url.as_str()],
+            &[url.as_str()],
+            RpcClientConfig {
+                rpc_retry: BackoffPolicy::new(Duration::from_millis(5), Duration::from_millis(10)),
+                ..Default::default()
+            },
+        );
+
+        expect_deadline_give_up(&client, &metrics, Duration::from_millis(150)).await;
+        // Not asserted as all-`Error`: near the deadline a laggy response can legitimately be
+        // clamped into `Timeout`/`DeadlineClamped` (exact attribution is pinned by
+        // `test_metrics_record_per_provider_attempt_outcomes`).
+        let attempts = metrics.attempts.lock().unwrap();
+        assert!(
+            !attempts.is_empty() &&
+                attempts.iter().all(|(_, _, o)| *o != RpcAttemptOutcome::Success),
+            "every recorded attempt failed before the give-up: {attempts:?}",
+        );
+
+        h.stop().unwrap();
+    }
+
+    /// A call whose whole budget dies queued for a concurrency permit gives up at its deadline
+    /// instead of blocking until an unrelated permit frees, and still records the give-up plus
+    /// the cut-short permit-wait sample.
+    #[tokio::test]
+    async fn test_deadline_bounds_permit_wait() {
+        let (client, metrics) = metered_client(
+            &[LOCALHOST_A],
+            &[LOCALHOST_A],
+            RpcClientConfig { data_max_concurrent_requests: Some(1), ..Default::default() },
+        );
+
+        // Hold the single data permit for the whole test: the call stays queued and nothing
+        // is ever dialed.
+        let _held = client.data_concurrency.acquire().await.unwrap();
+
+        expect_deadline_give_up(&client, &metrics, Duration::from_millis(20)).await;
+        assert_eq!(
+            *metrics.permit_waits.lock().unwrap(),
+            vec![RpcMethod::EthBlockNumber],
+            "the cut-short wait still records a permit-wait sample",
+        );
+        assert!(
+            metrics.attempts.lock().unwrap().is_empty(),
+            "no attempt ran — the whole budget died in the permit queue",
+        );
+    }
+
+    /// A finalize that outruns the caller's deadline is abandoned and books as
+    /// `deadline_clamped` — the attempt window must not be re-entered and the loop must
+    /// not hang on the finish future. Drives `round_robin_with_backoff` directly with an
+    /// instant transport and a never-finishing finalize, the seam the fixed witness
+    /// decoders leave uninjectable. Goes red if the finalize await loses its deadline
+    /// bound (the call hangs to the outer 5s guard) or lands on the wrong outcome.
+    #[tokio::test]
+    async fn test_finalize_outrun_books_as_deadline_clamped() {
+        let provider: RootProvider<Optimism> =
+            alloy_provider::ProviderBuilder::default().connect_http(LOCALHOST_A.parse().unwrap());
+        let labels = [endpoint_label(LOCALHOST_A, 0)];
+        let semaphore = Semaphore::new(1);
+        let policy = BackoffPolicy::new(Duration::from_millis(1), Duration::from_millis(2));
+        let metrics = Arc::new(CapturingMetrics::default());
+        let metrics_dyn: Arc<dyn RpcMetrics> = metrics.clone();
+
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            round_robin_with_backoff(
+                std::slice::from_ref(&provider),
+                &labels,
+                &semaphore,
+                &policy,
+                AttemptCap::ReserveHalf { ceiling: Duration::from_secs(10) },
+                0,
+                RpcMethod::EthBlockNumber,
+                Some(&metrics_dyn),
+                Some(Instant::now() + Duration::from_millis(50)),
+                false,
+                |_provider, _label| Box::pin(async { Ok(()) }),
+                |(), _label| {
+                    Box::pin(async {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        Ok(())
+                    })
+                },
+            ),
+        )
+        .await
+        .expect("the finalize must be cut at the deadline, not awaited to completion")
+        .expect_err("an outrun finalize must surface the deadline give-up");
+        assert_eq!(result.method, RpcMethod::EthBlockNumber);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "gave up late: {:?}",
+            started.elapsed()
+        );
+
+        assert_eq!(
+            *metrics.attempts.lock().unwrap(),
+            vec![(
+                RpcMethod::EthBlockNumber,
+                endpoint_label(LOCALHOST_A, 0).to_string(),
+                RpcAttemptOutcome::DeadlineClamped,
+            )],
+            "the transport succeeded and the finalize ate the budget — deadline pressure, \
+             not a provider stall",
+        );
+        assert_eq!(*metrics.deadlines.lock().unwrap(), vec![RpcMethod::EthBlockNumber]);
+    }
+
+    /// A best-effort caller's deadline give-up must not log the operator-paging WARN.
+    /// The normal path first proves the capture works (same `log_at!` expansion, so the
+    /// same `warn!` callsite the absence assertion depends on), then the best-effort path
+    /// must leave the WARN buffer empty — its give-up logs at debug. Uses the held-permit
+    /// give-up, so no endpoint is ever contacted and both give-ups are deterministic.
+    #[tokio::test]
+    async fn test_best_effort_give_up_logs_quietly() {
+        #[derive(Clone)]
+        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedBuf {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+            type Writer = SharedBuf;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(SharedBuf(buf.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let config =
+            RpcClientConfig { data_max_concurrent_requests: Some(1), ..Default::default() };
+        let client =
+            RpcClient::new_with_config(&[LOCALHOST_A], &[LOCALHOST_A], config, None).unwrap();
+        // Hold the single data permit so every call below gives up at its deadline.
+        let _held = client.data_concurrency.acquire().await.unwrap();
+        let deadline = || Some(Instant::now() + Duration::from_millis(20));
+
+        // Positive control, self-healing against the interest-cache race: concurrent
+        // subscriber-less tests can re-cache `never` for the WARN callsite, so rebuild
+        // and retry until the control WARN is captured instead of flaking.
+        let mut control_seen = false;
+        for attempt in 0..20 {
+            if attempt > 0 {
+                tracing::callsite::rebuild_interest_cache();
+            }
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.get_latest_block_number_with_deadline(deadline()),
+            )
+            .await
+            .expect("give-up must not hang")
+            .expect_err("held permit must exceed the deadline");
+            if String::from_utf8_lossy(&buf.lock().unwrap()).contains("gave up on its deadline") {
+                control_seen = true;
+                break;
+            }
+        }
+        assert!(control_seen, "positive control: the normal give-up WARN was never captured");
+
+        buf.lock().unwrap().clear();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get_latest_block_number_best_effort(deadline()),
+        )
+        .await
+        .expect("give-up must not hang")
+        .expect_err("held permit must exceed the deadline");
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(
+            !logs.contains("gave up on its deadline"),
+            "best-effort give-up must log at debug, not WARN: {logs}",
+        );
+    }
+
+    /// A stalled witness fetch's failure log must carry `block_number` even at the default `warn`
+    /// filter, proving the `warn`-level span propagates block context into the generic retry
+    /// loop's per-attempt logs (which have no block identifier of their own).
+    #[tokio::test]
+    async fn test_witness_failure_log_carries_block_number() {
+        #[derive(Clone)]
+        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedBuf {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+            type Writer = SharedBuf;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(SharedBuf(buf.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        // Stalled endpoint: accepts the TCP connection but never replies, so the per-attempt
+        // timeout fires and the retry loop emits its stall WARN — the log we assert on.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stalled_url = format!("http://{}/", listener.local_addr().unwrap());
+        let _listener = listener;
+        let config = RpcClientConfig {
+            per_attempt_timeout: Duration::from_millis(50),
+            rpc_retry: BackoffPolicy::new(Duration::from_millis(1), Duration::from_millis(2)),
+            ..Default::default()
+        };
+        let client =
+            RpcClient::new_with_config(&[&stalled_url], &[&stalled_url], config, None).unwrap();
+
+        // `deadline = None` so every per-attempt timeout emits the stall WARN (no deadline branch
+        // can steal it). The unbounded retry runs as a background task while the test polls the
+        // captured logs and finishes on the first stall WARN that carries the span context.
+        //
+        // Two hardenings, both observed failure modes rather than paranoia:
+        // - No fixed wall-clock window around the fetch: a loaded runner can delay the first 50 ms
+        //   attempt timeout past any fixed budget.
+        // - Concurrent tests drive these same span/event callsites with no subscriber installed,
+        //   which can race `set_default`'s interest-cache rebuild and re-cache a stale `never` for
+        //   the span callsite — every span created afterwards on this thread is `none` and the
+        //   WARNs lose their `block_number` field. Periodically rebuilding the interest cache and
+        //   respawning the fetch creates a fresh span under the repaired cache, so the test
+        //   self-heals instead of flaking.
+        // 60 spawns × 20 polls × 25 ms = a 30 s give-up ceiling with a ~500 ms respawn cadence;
+        // the happy path exits on the first poll after the first ~50 ms attempt timeout.
+        let spawn_fetch = || {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let _ = client.get_witness_light_with_deadline(4242, B256::ZERO, None).await;
+            })
+        };
+        let mut logs = String::new();
+        let mut found = false;
+        for attempt in 0..60 {
+            if attempt > 0 {
+                tracing::callsite::rebuild_interest_cache();
+                buf.lock().unwrap().clear();
+            }
+            let fetch = spawn_fetch();
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                logs = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+                if logs.contains("block_number") && logs.contains("4242") {
+                    found = true;
+                    break;
+                }
+            }
+            fetch.abort();
+            if found {
+                break;
+            }
+        }
+        assert!(found, "witness failure log must carry the block_number span field, got:\n{logs}");
+    }
+
+    /// The deserializer seeds each envelope's cached hash from the RPC `hash` field, so
+    /// `trie_hash()` reproduces the claim by construction; only keccak over the envelope's own
+    /// encoding can tell a hash that does not belong to the bytes. Forging one hash leaves the
+    /// transactions root intact, so the hash check is the only thing that rejects the block.
+    /// Index 0 is asserted to be the deposit (`Sealed`) and the last index a signed envelope, so
+    /// a fixture change cannot silently drop either `trie_hash` override from coverage.
+    #[test]
+    fn verify_block_integrity_rejects_a_forged_transaction_hash() {
+        use alloy_rpc_types_eth::BlockTransactions;
+
+        let fx = TestFixtures::mainnet_shared();
+        let block = fx
+            .paired_blocks()
+            .iter()
+            .map(|(_, hash)| &fx.blocks[hash])
+            .find(|block| !block.transactions.is_empty())
+            .expect("a paired mainnet fixture with transactions");
+        verify_block_integrity(block).expect("untampered fixture block verifies");
+
+        let BlockTransactions::Full(txs) = &block.transactions else {
+            panic!("fixture blocks carry full transactions");
+        };
+        let last = txs.len() - 1;
+        for (index, is_deposit) in [(0, true), (last, false)] {
+            assert_eq!(txs[index].inner.inner.inner().is_deposit(), is_deposit, "tx {index}");
+            let mut json = serde_json::to_value(block).unwrap();
+            json["transactions"][index]["hash"] = serde_json::to_value(B256::ZERO).unwrap();
+            let forged: Block<Transaction> = serde_json::from_value(json).unwrap();
+            let err = verify_block_integrity(&forged).unwrap_err();
+            assert!(err.to_string().contains("Transaction hash mismatch"), "tx {index}: {err:?}");
+        }
     }
 }

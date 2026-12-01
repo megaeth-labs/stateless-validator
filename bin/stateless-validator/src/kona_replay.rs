@@ -18,6 +18,11 @@
 //!   MPT internally; nothing is re-executed or re-derived locally.
 //! - **Version-decoupled SALT.** Only bincode-encoded bytes cross into kona's `salt` crate, so the
 //!   workspace `salt` version does not need to unify with mega-kona's.
+//! - **Alloy 1.x boundary.** mega-kona builds its L2 execution types on the alloy 1.x line while
+//!   mega-evm v1.7.4 (revm 40) moved to alloy 2.x, so the parent header and payload attributes are
+//!   converted at this boundary. The conversion is canonical-RLP based and refuses headers carrying
+//!   the alloy 2.x-only Amsterdam fields ([`Header::block_access_list_hash`] /
+//!   [`Header::slot_number`]), which kona's 1.x header cannot represent.
 //! - **Stats granularity.** Witness verification and SALT-update time happen inside kona and cannot
 //!   be measured separately: [`ValidationStats::block_replay_time`] carries the whole validation
 //!   wall time and the other timers stay `0.0`; `state_reads`/`state_writes` are not exposed by
@@ -26,14 +31,15 @@
 use std::time::Instant;
 
 use alloy_consensus::Header;
+use alloy_consensus_v1::Header as KonaHeader;
 use alloy_eips::eip2718::Encodable2718;
 use alloy_op_hardforks::{OpHardfork, OpHardforks};
 use alloy_primitives::{
     B64, B256, Bytes, Sealed, keccak256,
     map::{B256Map, HashMap},
 };
-use alloy_rlp::Decodable;
-use alloy_rpc_types_engine::PayloadAttributes;
+use alloy_rlp::{Decodable, Encodable};
+use alloy_rpc_types_engine_v1::PayloadAttributes;
 use bincode::serde::encode_to_vec;
 use kona_driver::Executor;
 use kona_executor::TrieDBProvider;
@@ -43,7 +49,7 @@ use kona_mpt::{NoopTrieHinter, TrieNode, TrieProvider};
 use kona_proof::executor::KonaExecutor;
 use mega_evm::{MegaHardfork, MegaHardforks};
 use op_alloy_consensus::decode_holocene_extra_data;
-use op_alloy_rpc_types_engine::OpPayloadAttributes;
+use op_alloy_rpc_types_engine_v1::OpPayloadAttributes;
 use revm::state::Bytecode;
 use salt::SaltWitness;
 use stateless_core::{
@@ -100,6 +106,16 @@ pub enum KonaReplayError {
 
     #[error("invalid EIP-1559 header extra data: {0}")]
     InvalidExtraData(String),
+
+    #[error(
+        "block header sets alloy 2.x-only Amsterdam fields that the kona 1.x header cannot \
+         represent: block_access_list_hash={block_access_list_hash:?}, \
+         slot_number={slot_number:?}"
+    )]
+    UnsupportedHeaderField { block_access_list_hash: Option<B256>, slot_number: Option<u64> },
+
+    #[error("failed to convert a header across alloy versions: {0}")]
+    HeaderConversion(#[from] alloy_rlp::Error),
 
     #[error("Kona provider error: {0}")]
     Provider(#[from] KonaReplayProviderError),
@@ -161,15 +177,25 @@ impl<B: BlockInput> BlockValidator<B> for KonaValidator {
 
         let start = Instant::now();
         let parent_hash = header.parent_hash;
+        // Convert (and reject unsupported Amsterdam fields) before the hash check so the
+        // diagnostic names the field rather than reporting a generic parent-hash mismatch.
+        let kona_parent = kona_header_from_stateless(parent_header)?;
+        let actual_parent_hash = parent_header.hash_slow();
+        if actual_parent_hash != parent_hash {
+            return Err(KonaReplayError::ParentHeaderHashMismatch {
+                expected: parent_hash,
+                actual: actual_parent_hash,
+            });
+        }
         let provider = KonaReplayProvider::new(
             &input.salt_witness,
             &input.mpt_witness,
             input.contracts,
-            parent_header,
+            kona_parent.clone(),
             parent_hash,
         )?;
-        // Hash authenticity was just verified by `KonaReplayProvider::new`.
-        let sealed_parent = Sealed::new_unchecked(parent_header.clone(), parent_hash);
+        // Hash authenticity was just verified above.
+        let sealed_parent = Sealed::new_unchecked(kona_parent, parent_hash);
         let mut executor = KonaExecutor::new(
             &self.rollup_config,
             provider,
@@ -190,12 +216,12 @@ impl<B: BlockInput> BlockValidator<B> for KonaValidator {
         // One equality check binds every consensus header field to the claimed header; kona
         // derived them all independently (state root from the verified witness, base fee from
         // the parent, receipts/bloom/gas from execution, withdrawals root from its MPT).
-        let rebuilt = outcome.header.inner();
-        if rebuilt != header {
+        let rebuilt = stateless_header_from_kona(outcome.header.inner())?;
+        if &rebuilt != header {
             return Err(KonaReplayError::BlockHashMismatch {
                 claimed: header.hash_slow(),
-                actual: outcome.header.hash(),
-                field_diffs: header_field_diffs(header, rebuilt),
+                actual: rebuilt.hash_slow(),
+                field_diffs: header_field_diffs(header, &rebuilt),
             });
         }
 
@@ -211,6 +237,35 @@ impl<B: BlockInput> BlockValidator<B> for KonaValidator {
     fn requires_parent_header(&self) -> bool {
         true
     }
+}
+
+/// Converts the validator's alloy 2.x header into the alloy 1.x header kona consumes.
+///
+/// Both types implement the same `alloy_rlp` traits, so the canonical encoding round-trips.
+/// Alloy 2.x added `block_access_list_hash` and `slot_number` after `requests_hash`; a header
+/// that sets either one cannot be represented by kona's header, so it is refused here rather
+/// than silently truncated (kona's decoder would also reject the longer list, but with a
+/// generic length error).
+fn kona_header_from_stateless(header: &Header) -> Result<KonaHeader, KonaReplayError> {
+    if header.block_access_list_hash.is_some() || header.slot_number.is_some() {
+        return Err(KonaReplayError::UnsupportedHeaderField {
+            block_access_list_hash: header.block_access_list_hash,
+            slot_number: header.slot_number,
+        });
+    }
+    let mut buf = Vec::new();
+    header.encode(&mut buf);
+    KonaHeader::decode(&mut buf.as_slice()).map_err(KonaReplayError::HeaderConversion)
+}
+
+/// Converts a kona-built alloy 1.x header back into the validator's alloy 2.x header.
+///
+/// The two extra alloy 2.x fields decode as `None`, which is exactly what a MegaETH block
+/// carries, and the canonical encoding is byte-identical to the 1.x encoding for them.
+fn stateless_header_from_kona(header: &KonaHeader) -> Result<Header, KonaReplayError> {
+    let mut buf = Vec::new();
+    header.encode(&mut buf);
+    Header::decode(&mut buf.as_slice()).map_err(KonaReplayError::HeaderConversion)
 }
 
 /// Fails on any activation-time disagreement for the hardforks both sides define.
@@ -230,7 +285,7 @@ fn check_hardfork_consistency(
         return Err(KonaReplayError::UnsupportedHardfork("jovian"));
     }
     let op = |fork| chain_spec.op_fork_activation(fork).as_timestamp();
-    let pairs: [(&'static str, Option<u64>, Option<u64>); 11] = [
+    let pairs: [(&'static str, Option<u64>, Option<u64>); 12] = [
         ("holocene", op(OpHardfork::Holocene), h.holocene_time),
         ("isthmus", op(OpHardfork::Isthmus), h.isthmus_time),
         ("mini_rex", mega(MegaHardfork::MiniRex), h.mini_rex_time),
@@ -242,6 +297,7 @@ fn check_hardfork_consistency(
         ("rex_3", mega(MegaHardfork::Rex3), h.rex_3_time),
         ("rex_4", mega(MegaHardfork::Rex4), h.rex_4_time),
         ("rex_5", mega(MegaHardfork::Rex5), h.rex_5_time),
+        ("rex_6", mega(MegaHardfork::Rex6), h.rex_6_time),
     ];
     for (fork, genesis, registry) in pairs {
         if genesis != registry {
@@ -290,6 +346,8 @@ fn header_field_diffs(claimed: &Header, rebuilt: &Header) -> String {
         excess_blob_gas,
         parent_beacon_block_root,
         requests_hash,
+        block_access_list_hash,
+        slot_number,
     );
     if claimed.logs_bloom != rebuilt.logs_bloom {
         out.push("logs_bloom differs".to_string());
@@ -301,6 +359,7 @@ fn header_field_diffs(claimed: &Header, rebuilt: &Header) -> String {
 ///
 /// Everything is sourced from the claimed header or the raw transactions; fields kona
 /// re-derives (base fee, state root, ...) are validated afterwards via header equality.
+/// The attribute struct itself is kona's alloy 1.x one, not the workspace's alloy 2.x one.
 fn payload_attrs_from_block<B: BlockInput>(
     block: &B,
 ) -> Result<OpPayloadAttributes, KonaReplayError> {
@@ -354,7 +413,7 @@ struct KonaReplayProvider {
     salt_witness: Bytes,
     bytecodes: HashMap<B256, Bytes>,
     trie_nodes: B256Map<Bytes>,
-    headers: HashMap<B256, Header>,
+    headers: HashMap<B256, KonaHeader>,
 }
 
 impl KonaReplayProvider {
@@ -362,17 +421,9 @@ impl KonaReplayProvider {
         salt_witness: &SaltWitness,
         mpt_witness: &MptWitness,
         contracts: &HashMap<B256, Bytecode>,
-        parent_header: &Header,
+        parent: KonaHeader,
         parent_hash: B256,
     ) -> Result<Self, KonaReplayError> {
-        let actual_parent_hash = parent_header.hash_slow();
-        if actual_parent_hash != parent_hash {
-            return Err(KonaReplayError::ParentHeaderHashMismatch {
-                expected: parent_hash,
-                actual: actual_parent_hash,
-            });
-        }
-
         let salt_witness = Bytes::from(encode_to_vec(salt_witness, bincode::config::legacy())?);
         // `original_bytes()` is the unpadded code (hash-consistent with the code hash) and a
         // refcounted clone — never the padded analyzed buffer `bytes_slice()` exposes.
@@ -380,7 +431,7 @@ impl KonaReplayProvider {
             contracts.iter().map(|(hash, bytecode)| (*hash, bytecode.original_bytes())).collect();
         let trie_nodes =
             mpt_witness.state.iter().map(|node| (keccak256(node), node.clone())).collect();
-        let headers = HashMap::from_iter([(parent_hash, parent_header.clone())]);
+        let headers = HashMap::from_iter([(parent_hash, parent)]);
 
         Ok(Self { salt_witness, bytecodes, trie_nodes, headers })
     }
@@ -400,7 +451,7 @@ impl TrieDBProvider for KonaReplayProvider {
         self.bytecodes.get(&code_hash).cloned().ok_or(KonaReplayProviderError::Bytecode(code_hash))
     }
 
-    fn header_by_hash(&self, hash: B256) -> Result<Header, Self::Error> {
+    fn header_by_hash(&self, hash: B256) -> Result<KonaHeader, Self::Error> {
         self.headers.get(&hash).cloned().ok_or(KonaReplayProviderError::Header(hash))
     }
 
@@ -440,14 +491,14 @@ mod tests {
     use super::*;
 
     /// First mainnet fixture block whose parent block is also a fixture.
-    fn paired_block_with_parent(fx: &TestFixtures) -> (u64, B256) {
+    fn paired_block_with_parent(fx: &'static TestFixtures) -> (u64, B256) {
         fx.paired_blocks()
             .into_iter()
             .find(|(_, hash)| fx.blocks.contains_key(&fx.blocks[hash].header.parent_hash))
             .expect("mainnet fixtures must contain a block whose parent is also a fixture")
     }
 
-    fn mainnet_validator(fx: &TestFixtures) -> KonaValidator {
+    fn validator_for(fx: &TestFixtures) -> KonaValidator {
         let chain_spec = ChainSpec::from_genesis(fx.load_genesis().unwrap());
         KonaValidator::new(&chain_spec).unwrap()
     }
@@ -466,7 +517,7 @@ mod tests {
             &fx.contracts,
         )
         .with_parent_header(parent);
-        mainnet_validator(fx).validate_block(input)
+        validator_for(fx).validate_block(input)
     }
 
     #[test]
@@ -474,7 +525,7 @@ mod tests {
         let fx = TestFixtures::mainnet_shared();
         let (_, hash) = paired_block_with_parent(fx);
 
-        let err = mainnet_validator(fx)
+        let err = validator_for(fx)
             .validate_block(ValidationInput::new(
                 &fx.blocks[&hash],
                 fx.salt_witnesses[&hash].clone(),
@@ -489,7 +540,7 @@ mod tests {
     fn kona_validator_validate_block_mainnet_fixtures() {
         let _logging = init_test_logging("stateless_validator");
         let fx = TestFixtures::mainnet_shared();
-        let validator = mainnet_validator(fx);
+        let validator = validator_for(fx);
         let paired = fx.paired_blocks();
         assert!(!paired.is_empty(), "no paired mainnet fixtures in test_data/mainnet");
 
@@ -520,6 +571,40 @@ mod tests {
                 .unwrap_or_else(|e| panic!("Kona validation failed for {number} ({hash}): {e:?}"));
             assert!(stats.block_replay_time > 0.0, "replay time should be measured");
         }
+    }
+
+    /// The same full sweep over the synthetic fixture set. The integration test drives these
+    /// blocks through the pipeline, but this pins the backend itself: every block with a local
+    /// parent is rebuilt by `kona_executor` and its derived header matches the claimed one.
+    #[test]
+    fn kona_validator_validate_synthetic_fixtures() {
+        let _logging = init_test_logging("stateless_validator");
+        let fx = TestFixtures::synthetic_shared();
+        let validator = validator_for(fx);
+
+        let mut checked = 0usize;
+        for (number, hash) in fx.paired_blocks() {
+            let block = &fx.blocks[&hash];
+            let Some(parent) = fx.blocks.get(&block.header.parent_hash) else {
+                // The fixture set's first block has no parent in the archive.
+                continue;
+            };
+
+            let input = ValidationInput::new(
+                block,
+                fx.salt_witnesses[&hash].clone(),
+                fx.mpt_witness(&hash),
+                &fx.contracts,
+            )
+            .with_parent_header(&parent.header.inner);
+
+            let stats = validator
+                .validate_block(input)
+                .unwrap_or_else(|e| panic!("Kona validation failed for {number} ({hash}): {e:?}"));
+            assert!(stats.block_replay_time > 0.0, "replay time should be measured");
+            checked += 1;
+        }
+        assert!(checked > 1, "synthetic fixtures must contain parent-linked blocks");
     }
 
     /// Every corrupted post-execution header field must be rejected, and the error must name
@@ -557,10 +642,50 @@ mod tests {
         }
     }
 
+    /// Alloy 2.x added two header fields kona's 1.x header cannot represent. The boundary must
+    /// refuse a parent header that sets either one — naming the field — rather than truncate it,
+    /// and a claimed block that sets one is caught by the header comparison.
+    #[test]
+    fn kona_validator_rejects_amsterdam_header_fields() {
+        let fx = TestFixtures::mainnet_shared();
+        let (_, hash) = paired_block_with_parent(fx);
+        let parent = fx.blocks[&fx.blocks[&hash].header.parent_hash].header.inner.clone();
+
+        let mut bad_parent = parent.clone();
+        bad_parent.slot_number = Some(1);
+        let err = validate(fx, hash, &fx.blocks[&hash], &bad_parent).unwrap_err();
+        assert!(
+            matches!(err, KonaReplayError::UnsupportedHeaderField { slot_number: Some(1), .. }),
+            "{err:?}"
+        );
+
+        let mut bad_parent = parent.clone();
+        bad_parent.block_access_list_hash = Some(B256::repeat_byte(0x11));
+        let err = validate(fx, hash, &fx.blocks[&hash], &bad_parent).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                KonaReplayError::UnsupportedHeaderField { block_access_list_hash: Some(_), .. }
+            ),
+            "{err:?}"
+        );
+
+        // A claimed block that sets one is rejected by the field comparison, which names it.
+        let mut block = fx.blocks[&hash].clone();
+        block.header.inner.slot_number = Some(1);
+        let err = validate(fx, hash, &block, &parent).unwrap_err();
+        match err {
+            KonaReplayError::BlockHashMismatch { field_diffs, .. } => {
+                assert!(field_diffs.contains("slot_number"), "{field_diffs}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
     #[test]
     fn kona_validator_requires_parent_header_flag_is_set() {
         let fx = TestFixtures::mainnet_shared();
-        let validator = mainnet_validator(fx);
+        let validator = validator_for(fx);
         // The generic parameter is irrelevant to the flag; pin it to the RPC block type.
         assert!(BlockValidator::<Block<Transaction>>::requires_parent_header(&validator));
     }

@@ -1,88 +1,107 @@
 [workspace]
 members = [
+    "bin/coverage-replayer",
     "bin/debug-trace-server",
     "bin/stateless-validator",
     "crates/stateless-common",
     "crates/stateless-core",
     "crates/stateless-db",
+    "crates/stateless-r2",
     "crates/stateless-test-utils",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "2.0.14"
+version = "2.2.0"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/megaeth-labs/stateless-validator"
 exclude = [".github/"]
 
 [workspace.dependencies]
 # alloy
-alloy-consensus = { version = "1.0.23", default-features = false }
-alloy-eips = { version = "1.0.23", default-features = false }
-alloy-evm = { version = "0.15.0", default-features = false }
-alloy-genesis = { version = "1.0.23", default-features = false }
-alloy-hardforks = { version = "0.2.7", default-features = false }
-alloy-network = "1.0.23"
-alloy-op-evm = { version = "0.15.0", default-features = false }
-alloy-op-hardforks = { version = "0.2.7", default-features = false }
-alloy-primitives = { version = "1.3.0", default-features = false }
-alloy-provider = { version = "1.0.23", features = [
+alloy-consensus = { version = "2.0.5", default-features = false }
+alloy-eips = { version = "2.0.5", default-features = false }
+alloy-evm = { version = "0.36.0", default-features = false }
+alloy-genesis = { version = "2.0.5", default-features = false }
+alloy-hardforks = { version = "0.4.7", default-features = false }
+alloy-network = "2.0.5"
+alloy-primitives = { version = "1.6.0", default-features = false }
+alloy-provider = { version = "2.0.5", features = [
     "reqwest",
     "reqwest-rustls-tls",
 ], default-features = false }
-alloy-rlp = { version = "0.3.10", default-features = false }
-# Open range so the resolver can unify with the alloy-rpc-types-engine version required by
-# op-alloy-rpc-types-engine / mega-kona (currently resolves to 1.3.0 in Cargo.lock).
-alloy-rpc-types-engine = { version = ">=1.1.3, <1.7", default-features = false }
-alloy-rpc-types-eth = { version = "1.0.23", default-features = false }
-alloy-rpc-types-trace = "1.0.23"
-alloy-serde = { version = "1.0.23", default-features = false }
-alloy-signer-local = "1.0.23"
-alloy-trie = { version = "0.9.0", default-features = false }
+alloy-rlp = { version = "0.3.13", default-features = false }
+alloy-rpc-client = { version = "2.0.5", default-features = false }
+alloy-rpc-types-eth = { version = "2.0.5", default-features = false }
+alloy-rpc-types-trace = "2.0.5"
+alloy-serde = { version = "2.0.5", default-features = false }
+alloy-signer-local = "2.0.5"
+alloy-trie = { version = "0.9.4", default-features = false }
 
 # mega
-mega-evm = { git = "https://github.com/megaeth-labs/mega-evm.git", tag = "v1.6.1", default-features = false }
-salt = { git = "https://github.com/megaeth-labs/salt.git", tag = "v1.0.5", default-features = false }
+mega-evm = { git = "https://github.com/megaeth-labs/mega-evm.git", tag = "v1.7.4", default-features = false }
+salt = { git = "https://github.com/megaeth-labs/salt.git", tag = "v1.1.0", default-features = false }
 
 # kona (private repo; consumed only by the opt-in `kona` feature of stateless-validator)
-kona-driver = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.1.2", package = "kona-driver", default-features = false }
-kona-executor = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.1.2", package = "kona-executor", default-features = false }
-kona-genesis = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.1.2", package = "kona-genesis", features = ["serde"], default-features = false }
-kona-megaevm = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.1.2", package = "kona-megaevm", default-features = false }
-kona-mpt = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.1.2", package = "kona-mpt", default-features = false }
-kona-proof = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.1.2", package = "kona-proof", default-features = false }
-kona-registry = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.1.2", package = "kona-registry", default-features = false }
+#
+# kona still builds its L2 execution types on the alloy 1.x line while mega-evm v1.7.4 (revm
+# 40) moved to alloy 2.x, so the `*-v1` aliases below pin the exact 1.x versions kona resolves
+# to. They exist only to convert at the kona boundary (`kona_replay`), and pinning them exact
+# keeps kona's alloy types unified with a single instance instead of a second copy.
+#
+# The 1.x family must move together (consensus, eips, serde, rpc-types-engine/-eth,
+# consensus-any, network-primitives): mixing 1.1.3 and 1.6.3 fails to compile in
+# alloy-rpc-types-eth. The committed Cargo.lock resolves the whole family to 1.6.3; if a
+# `cargo update` moves any of them, move all of them.
+alloy-consensus-v1 = { package = "alloy-consensus", version = "=1.6.3", default-features = false }
+alloy-rpc-types-engine-v1 = { package = "alloy-rpc-types-engine", version = "=1.6.3", default-features = false }
+kona-driver = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.0", package = "kona-driver", default-features = false }
+kona-executor = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.0", package = "kona-executor", default-features = false }
+kona-genesis = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.0", package = "kona-genesis", features = ["serde"], default-features = false }
+kona-megaevm = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.0", package = "kona-megaevm", default-features = false }
+kona-mpt = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.0", package = "kona-mpt", default-features = false }
+kona-proof = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.0", package = "kona-proof", default-features = false }
+kona-registry = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.0", package = "kona-registry", default-features = false }
+op-alloy-rpc-types-engine-v1 = { package = "op-alloy-rpc-types-engine", version = "=0.22.4", default-features = false }
 
 # op
-op-alloy-consensus = { version = "0.18.12", default-features = false }
-op-alloy-network = { version = "0.18.12", default-features = false }
-op-alloy-rpc-types = { version = "0.18.12", default-features = false }
-op-alloy-rpc-types-engine = { version = "0.22.4", default-features = false }
+# Every crate below is pinned to the same Optimism monorepo revision as the mega-evm
+# pinned above: crates.io has no op-revm / alloy-op-evm release built against revm 40, and
+# all OP crates must share one source identity for OpTxEnvelope, receipt, and hardfork
+# types. reth-optimism-chainspec moved from paradigmxyz/reth into
+# the monorepo, so it is pinned here with the rest of the OP family.
+alloy-op-evm = { git = "https://github.com/ethereum-optimism/optimism", rev = "f67d87cd5c9992b62d215c043917b94e3f019629", default-features = false }
+alloy-op-hardforks = { git = "https://github.com/ethereum-optimism/optimism", rev = "f67d87cd5c9992b62d215c043917b94e3f019629", default-features = false }
+op-alloy-consensus = { git = "https://github.com/ethereum-optimism/optimism", rev = "f67d87cd5c9992b62d215c043917b94e3f019629", default-features = false }
+op-alloy-network = { git = "https://github.com/ethereum-optimism/optimism", rev = "f67d87cd5c9992b62d215c043917b94e3f019629", default-features = false }
+op-alloy-rpc-types = { git = "https://github.com/ethereum-optimism/optimism", rev = "f67d87cd5c9992b62d215c043917b94e3f019629", default-features = false }
+reth-optimism-chainspec = { git = "https://github.com/ethereum-optimism/optimism", rev = "f67d87cd5c9992b62d215c043917b94e3f019629", default-features = false }
 
 # reth
-reth-ethereum-forks = { git = "https://github.com/paradigmxyz/reth", tag = "v1.6.0", default-features = false }
-reth-optimism-chainspec = { git = "https://github.com/paradigmxyz/reth", tag = "v1.6.0", default-features = false }
-reth-trie-common = { git = "https://github.com/paradigmxyz/reth", tag = "v1.6.0", default-features = false }
-reth-trie-sparse = { git = "https://github.com/paradigmxyz/reth", tag = "v1.6.0", default-features = false }
+reth-ethereum-forks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.3.0", default-features = false }
 
 # revm
-revm = { version = "27.1.0", default-features = false }
-revm-inspectors = { version = "0.27.3", features = ["std", "js-tracer"], default-features = false }
+revm = { version = "40.0.3", default-features = false }
+revm-inspectors = { version = "0.40.1", features = ["std", "js-tracer"], default-features = false }
 
 # misc
 base64 = { version = "0.22", default-features = false }
 bincode = { version = "2.0", features = ["serde", "alloc"], default-features = false }
 bytes = "1.11"
-clap = { version = "4.6", features = ["derive", "env", "std"], default-features = false }
+chrono = { version = "0.4", default-features = false }
+clap = { version = "4.6", features = ["derive", "env", "error-context", "help", "std", "usage"], default-features = false }
 dashmap = { version = "6.1", default-features = false }
 dotenvy = "0.15"
 dyn-clone = "1.0"
 eyre = { version = "0.6", features = ["auto-install"], default-features = false }
 fastrand = { version = "2.4", default-features = false }
+flate2 = { version = "1.1", features = ["rust_backend"], default-features = false }
 futures = { version = "0.3", default-features = false }
 hashbrown = { version = "0.16", default-features = false }
+hex = { version = "0.4", default-features = false }
+hmac = { version = "0.12", default-features = false }
 http = "1.4"
 http-body = "1.0"
 http-body-util = "0.1"
@@ -94,21 +113,28 @@ lz4_flex = { version = "0.13", default-features = false }
 metrics = "0.24"
 metrics-derive = "0.1"
 metrics-exporter-prometheus = { version = "0.18", features = ["http-listener"], default-features = false }
+metrics-util = { version = "0.20", features = ["debugging"], default-features = false }
 num_cpus = "1.17"
+percent-encoding = { version = "2.3", default-features = false }
 pin-project-lite = "0.2"
 quick_cache = { version = "0.6", default-features = false }
 rayon = "1.11"
 redb = "4.0"
-reqwest = { version = "0.13", features = ["json", "blocking"], default-features = false }
+reqwest = { version = "0.13", default-features = false }
 rolling-file = "0.2"
 rustc-hash = { version = "2.1", default-features = false }
 serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10", default-features = false }
+tar = { version = "0.4", default-features = false }
 tempfile = { version = "3.27", default-features = false }
 thiserror = { version = "2.0", default-features = false }
+tikv-jemalloc-ctl = { version = "0.7", features = ["stats"], default-features = false }
+tikv-jemallocator = { version = "0.7", features = ["override_allocator_on_supported_platforms"], default-features = false }
 tokio = { version = "1.51", features = ["rt-multi-thread", "signal"], default-features = false }
 tokio-util = { version = "0.7", default-features = false }
 tower = "0.5"
+tower-http = { version = "0.6", features = ["compression-gzip", "compression-zstd"], default-features = false }
 tracing = { version = "0.1", default-features = false }
 tracing-appender = "0.2"
 tracing-subscriber = { version = "=0.3.23", features = ["ansi", "env-filter", "fmt", "json"], default-features = false }
@@ -126,3 +152,19 @@ opt-level = 3
 debug-assertions = true
 incremental = true
 debug = true
+
+# Instrumented builds for coverage-replayer: coverage only cares about "was it
+# executed", so trade peak runtime speed for much faster builds (no LTO, many
+# codegen units). Do NOT add `-C link-dead-code` (it monomorphizes dead generic
+# code and fails const-eval asserts in revm). The instrumentation flags come
+# from a rustc wrapper rather than RUSTFLAGS, so that only the measured code is
+# instrumented (see the wrapper for why that matters); the explicit --target is
+# how it tells host artifacts apart. Build with:
+#   RUSTC_WRAPPER="$PWD/bin/coverage-replayer/cov-rustc-wrapper.sh" \
+#     cargo build --profile coverage -p coverage-replayer \
+#       --target "$(rustc -vV | sed -n 's/host: //p')"
+[profile.coverage]
+inherits = "release"
+opt-level = 2
+lto = "off"
+codegen-units = 16

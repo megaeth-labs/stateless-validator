@@ -42,7 +42,9 @@
     "rex4Time": 1775550000,
     "rex5Time": 1779759000,
     "rex5InitialSequencer": "0xE55e0458c9bbC5a188707810068ac94Fe62795Fd",
-    "rex5InitialAdmin": "0x1d9BD232C44B39341e670B735c7F423c40426b34"
+    "rex5InitialAdmin": "0x1d9BD232C44B39341e670B735c7F423c40426b34",
+    "rex6Time": 1785304800,
+    "rex6MinRotationDelay": 21600
   },
   "nonce": "0x0",
   "timestamp": "0x69065c70",

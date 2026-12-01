@@ -1,12 +1,14 @@
 //! Validator-specific pipeline components.
 //!
-//! Provides [`ValidatorProcessor`] (block validation through a pluggable [`BlockValidator`]
-//! backend) and [`ValidatorHooks`] (metrics integration) for the shared pipeline in
+//! Provides [`ValidatorProcessor`] (block validation via [`validate_block`]) and
+//! [`ValidatorHooks`] (metrics integration) for the shared pipeline in
 //! [`stateless_core::pipeline::run_pipeline`].
 
 use std::{
-    collections::HashSet,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -19,7 +21,7 @@ use revm::state::Bytecode;
 use salt::SaltWitness;
 use stateless_common::{CodeFetchError, RpcClient};
 use stateless_core::{
-    data_types::iter_code_hashes,
+    data_types::collect_code_hashes,
     db::BlockMeta,
     executor::{BlockValidator, ValidationInput},
     pipeline::{BlockFetcher, BlockProcessor, ErrorAction, PipelineHooks, ProcessedBlock},
@@ -29,7 +31,7 @@ use stateless_db::ContractCache;
 use tokio::task;
 use tracing::{debug, error};
 
-use crate::metrics;
+use crate::{metrics, r2_witness::R2WitnessClient};
 
 /// Upper bound on one parent-header fetch. Unlike the block/witness fetches, the parent is
 /// looked up by a hash that a reorg can permanently remove from the remote, so an unbounded
@@ -37,12 +39,54 @@ use crate::metrics;
 /// the block and re-resolve it by number.
 const PARENT_HEADER_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Fetcher for the validator: fetches blocks + witnesses from RPC,
-/// wraps in [`ValidationTask`], and records remote chain height for metrics.
+/// Fetcher for the validator: fetches blocks + witnesses, wraps in [`ValidationTask`], and records
+/// remote chain height for metrics.
+///
+/// Blocks, headers, and contract code always come from the data RPC. The witness comes from
+/// `mega_getBlockWitness`, or from R2 first with that RPC path behind it when the `--r2-*`
+/// flags configure a target ([`R2WitnessClient`]).
 pub struct ValidatorFetcher {
-    pub rpc_client: Arc<RpcClient>,
-    pub on_remote_height: fn(u64),
-    pub fetch_parent_header: bool,
+    rpc_client: Arc<RpcClient>,
+    /// `Some` ⇒ fetch witnesses from R2 first; `None` ⇒ RPC only.
+    r2_witness: Option<Arc<R2WitnessClient>>,
+    /// Whether the backend needs the parent header on every task.
+    fetch_parent_header: bool,
+    /// The chain head [`Self::latest_block_number`] last observed, which the R2 client reads
+    /// to tell a frontier miss from a bucket hole. `0` until the first poll bands every miss
+    /// as frontier.
+    remote_head: AtomicU64,
+}
+
+impl ValidatorFetcher {
+    /// A fetcher over `rpc_client`, trying `r2_witness` first when given and falling back to
+    /// the client's RPC witness chain, or going straight to that chain otherwise.
+    pub fn new(
+        rpc_client: Arc<RpcClient>,
+        r2_witness: Option<Arc<R2WitnessClient>>,
+        fetch_parent_header: bool,
+    ) -> Self {
+        Self { rpc_client, r2_witness, fetch_parent_header, remote_head: AtomicU64::new(0) }
+    }
+
+    /// The witness for `(block_number, block_hash)`: from R2 when a target is configured,
+    /// otherwise straight from the RPC witness chain.
+    ///
+    /// An R2 fetch is fallible and any failure hands the block to the RPC chain, which retries
+    /// until it succeeds. The R2 client already recorded and logged what went wrong, so the
+    /// pipeline sees the same infallible witness fetch it always did.
+    async fn fetch_witness(
+        &self,
+        block_number: u64,
+        block_hash: B256,
+    ) -> (SaltWitness, MptWitness) {
+        let remote_head = self.remote_head.load(Ordering::Relaxed);
+        if let Some(r2) = &self.r2_witness &&
+            let Ok(witness) = r2.get_witness(block_number, block_hash, remote_head).await
+        {
+            return witness;
+        }
+        self.rpc_client.get_witness(block_number, block_hash).await
+    }
 }
 
 impl BlockFetcher for ValidatorFetcher {
@@ -52,10 +96,9 @@ impl BlockFetcher for ValidatorFetcher {
         let block_hash = self.rpc_client.get_block_hash(block_number).await;
         // Fetch by hash (not number) so a reorg between the hash lookup and the block fetch
         // surfaces as a hash mismatch rather than silently swapping the block under us.
-        let ((salt_witness, mpt_witness), block) = tokio::join!(
-            self.rpc_client.get_witness(block_number, block_hash),
-            self.rpc_client.get_block(BlockId::Hash(block_hash.into()), true),
-        );
+        let block_fut = self.rpc_client.get_block(BlockId::Hash(block_hash.into()), true);
+        let ((salt_witness, mpt_witness), block) =
+            tokio::join!(self.fetch_witness(block_number, block_hash), block_fut);
         let parent_header = if self.fetch_parent_header {
             // verify_hash: a corrupt provider response is retried inside the client instead
             // of surfacing later as a fatal per-block validation failure.
@@ -76,7 +119,8 @@ impl BlockFetcher for ValidatorFetcher {
 
     async fn latest_block_number(&self) -> Result<u64> {
         let n = self.rpc_client.get_latest_block_number().await;
-        (self.on_remote_height)(n);
+        self.remote_head.store(n, Ordering::Relaxed);
+        metrics::set_remote_chain_height(n);
         Ok(n)
     }
 
@@ -86,12 +130,7 @@ impl BlockFetcher for ValidatorFetcher {
 
     async fn latest_block_meta(&self) -> Result<BlockMeta> {
         let header = self.rpc_client.get_header(BlockId::latest(), false).await;
-        Ok(BlockMeta {
-            block_number: header.number,
-            block_hash: header.hash,
-            post_state_root: header.state_root,
-            post_withdrawals_root: header.withdrawals_root.unwrap_or_default(),
-        })
+        Ok(BlockMeta::from_header(&header))
     }
 }
 
@@ -99,6 +138,7 @@ impl BlockFetcher for ValidatorFetcher {
 #[derive(Clone, Debug)]
 pub struct ValidationTask {
     pub block: Block<Transaction>,
+    /// Parent consensus header, fetched only when the backend declares it needs one.
     pub parent_header: Option<Header>,
     pub salt_witness: SaltWitness,
     pub mpt_witness: MptWitness,
@@ -194,8 +234,6 @@ where
         let block_hash = task.block.header.hash;
         let tx_count = task.block.transactions.len() as u64;
         let gas_used = task.block.header.gas_used;
-        let block_size = task.block.header.size.map(|s| s.to::<u64>());
-        let salt_kvs = task.salt_witness.kvs.len();
         let start = std::time::Instant::now();
 
         let fail = |error: String, transient: bool| ValidationFailure {
@@ -207,8 +245,7 @@ where
 
         // Resolve contract codes via the shared three-tier chain. Memory/disk hits
         // are trusted; the RPC tier verifies each bytecode's hash inside `get_codes`.
-        let codehashes: Vec<B256> =
-            iter_code_hashes(&task.salt_witness.kvs).collect::<HashSet<_>>().into_iter().collect();
+        let codehashes: Vec<B256> = collect_code_hashes(&task.salt_witness.kvs);
         let (mut contracts, missing_contracts) = self
             .contract_cache
             .get(&codehashes)
@@ -270,24 +307,9 @@ where
 
         match &validation_result {
             Ok(stats) => {
-                let validation_time = start.elapsed().as_secs_f64();
-                debug!(
-                    block_number,
-                    %block_hash,
-                    tx_count,
-                    gas_used,
-                    block_size,
-                    salt_kvs,
-                    validation_time,
-                    block_replay_time = stats.block_replay_time,
-                    witness_verification_time = stats.witness_verification_time,
-                    salt_update_time = stats.salt_update_time,
-                    state_reads = stats.state_reads,
-                    state_writes = stats.state_writes,
-                    "Successfully validated block"
-                );
+                debug!(block_number, "Successfully validated block");
                 metrics::on_validation_success(
-                    validation_time,
+                    start.elapsed().as_secs_f64(),
                     stats.witness_verification_time,
                     stats.block_replay_time,
                     stats.salt_update_time,
@@ -349,15 +371,7 @@ mod tests {
     use stateless_core::pipeline::ProcessedBlock;
 
     use super::*;
-
-    fn make_block_meta(num: u64) -> BlockMeta {
-        BlockMeta {
-            block_number: num,
-            block_hash: BlockHash::from([num as u8; 32]),
-            post_state_root: B256::from([(num.wrapping_add(100)) as u8; 32]),
-            post_withdrawals_root: B256::from([(num.wrapping_add(200)) as u8; 32]),
-        }
-    }
+    use crate::test_support::make_block_meta;
 
     #[test]
     fn test_verify_continuity_success() {

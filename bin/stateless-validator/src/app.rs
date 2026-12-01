@@ -4,19 +4,28 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use alloy_genesis::Genesis;
 use alloy_primitives::BlockHash;
-use alloy_rpc_types_eth::{Block, BlockId};
-use clap::Parser;
+use alloy_rpc_types_eth::Block;
+use clap::{CommandFactory, Parser, error::ErrorKind};
 use eyre::Result;
 use op_alloy_rpc_types::Transaction;
-use stateless_common::{BackoffPolicy, RpcClient, RpcClientConfig, logging::LogArgs};
+use stateless_common::{
+    BackoffPolicy, R2CountFlag, R2Flag, R2Flags, R2TuningFlag, R2WitnessTransport, RedactedSecret,
+    RpcClient, RpcClientConfig, logging::LogArgs, validate_r2_flags,
+};
 use stateless_core::{
-    ChainStore, ContractStore, MegaEvmValidator, chain_spec::ChainSpec, db::BlockMeta,
-    executor::BlockValidator,
+    ContractStore, MegaEvmValidator, chain_spec::ChainSpec, executor::BlockValidator,
 };
 use stateless_db::ContractCache;
-use tracing::info;
+use tracing::{info, warn};
 
-use crate::{metrics, validator_db::ValidatorDB};
+use crate::{
+    anchor,
+    chain_sync::{ValidatorFetcher, ValidatorProcessor},
+    metrics,
+    r2_witness::R2WitnessClient,
+    replay, runner,
+    validator_db::ValidatorDB,
+};
 
 /// Database filename for the validator.
 pub const VALIDATOR_DB_FILENAME: &str = "validator.redb";
@@ -72,31 +81,174 @@ pub struct CommandLineArgs {
     /// One or more MegaETH JSON-RPC API endpoints for fetching witness data (tried in order).
     /// Accepts repeated flags (`--witness-endpoint a --witness-endpoint b`) or a comma-separated
     /// list (`--witness-endpoint a,b`, also via the env var).
+    ///
+    /// Always required. With the `--r2-*` flags configured it is the fallback path behind R2;
+    /// without them it is the only witness path.
     #[clap(
         long,
         env = "STATELESS_VALIDATOR_WITNESS_ENDPOINT",
-        required = true,
         value_delimiter = ',',
         action = clap::ArgAction::Append,
     )]
     pub witness_endpoint: Vec<String>,
 
-    /// Optional trusted block hash to start validation from.
+    /// R2 S3 endpoint origin, e.g. `https://<account>.r2.cloudflarestorage.com` (no bucket path).
+    /// Configuring it (with its credential quad) turns on the R2 witness route: every witness
+    /// fetch tries the bucket before the `--witness-endpoint` chain. `--r2-custom-domain` is
+    /// the alternative target, mutually exclusive with it and rejected at startup by name.
+    #[clap(long, env = "STATELESS_VALIDATOR_R2_ENDPOINT")]
+    pub r2_endpoint: Option<String>,
+
+    /// Cloudflare custom domain fronting the witness bucket, e.g. `https://witness.example.com`
+    /// (bare origin — objects are fetched as `/{key}`). Alternative to the `--r2-endpoint`
+    /// credential quad: GETs go unsigned through the CDN edge, which multiplexes them over
+    /// HTTP/2 and can serve the immutable witness objects from edge cache.
+    /// ⚠ **Any edge cache rule making these objects cacheable must set 404s to bypass cache.**
+    /// A pre-upload frontier miss is the routine near-tip outcome, so an edge-cached 404 would
+    /// pin those blocks onto the RPC fallback for the negative-cache TTL and false-fire the
+    /// `kind="missing"` bucket-integrity alarm once they age past the frontier band.
+    #[clap(long, env = "STATELESS_VALIDATOR_R2_CUSTOM_DOMAIN")]
+    pub r2_custom_domain: Option<String>,
+
+    /// Cloudflare Access service-token client id, sent as `CF-Access-Client-Id` on every
+    /// custom-domain GET. Omit when the domain is locked by an IP allowlist instead.
+    /// Redacted like the secret: the id alone is enough to look up the token.
+    #[clap(long, env = "STATELESS_VALIDATOR_R2_ACCESS_CLIENT_ID", hide_env_values = true)]
+    pub r2_access_client_id: Option<RedactedSecret>,
+
+    /// Cloudflare Access service-token client secret, sent as `CF-Access-Client-Secret`. Prefer
+    /// the env var over the flag.
+    #[clap(long, env = "STATELESS_VALIDATOR_R2_ACCESS_CLIENT_SECRET", hide_env_values = true)]
+    pub r2_access_client_secret: Option<RedactedSecret>,
+
+    /// R2 bucket holding the witnesses (e.g. `witness-mainnet`). Required for the S3-endpoint
+    /// target (not used with `--r2-custom-domain`).
+    #[clap(long, env = "STATELESS_VALIDATOR_R2_BUCKET")]
+    pub r2_bucket: Option<String>,
+
+    /// R2 access key id (Object Read). Required for the S3-endpoint target (not used with
+    /// `--r2-custom-domain`).
+    #[clap(long, env = "STATELESS_VALIDATOR_R2_ACCESS_KEY_ID")]
+    pub r2_access_key_id: Option<String>,
+
+    /// R2 secret access key. Required for the S3-endpoint target (not used with
+    /// `--r2-custom-domain`). Prefer the env var over the flag.
+    #[clap(long, env = "STATELESS_VALIDATOR_R2_SECRET_ACCESS_KEY", hide_env_values = true)]
+    pub r2_secret_access_key: Option<RedactedSecret>,
+
+    /// R2 connection-establishment timeout (milliseconds). A healthy handshake to the local
+    /// anycast edge is tens of ms; hangs past this are the S3 endpoint's per-IP
+    /// connection-budget mitigation (one connection per in-flight GET) and surface as retryable
+    /// `connect` errors. The custom domain pools one h2 connection, so this bounds its
+    /// handshake and reconnects only.
+    ///
+    /// An `Option` so "explicitly set" stays distinguishable; [`DEFAULT_CONNECT_TIMEOUT`]
+    /// applies when absent, and setting it with no R2 target is rejected at startup by name.
+    ///
+    /// [`DEFAULT_CONNECT_TIMEOUT`]: stateless_r2::fetch::DEFAULT_CONNECT_TIMEOUT
+    #[clap(
+        long,
+        env = "STATELESS_VALIDATOR_R2_CONNECT_TIMEOUT_MS",
+        value_parser = clap::value_parser!(u64).range(100..),
+    )]
+    pub r2_connect_timeout_ms: Option<u64>,
+
+    /// HTTP/2 connections the custom-domain target spreads its GETs over (default: 1).
+    ///
+    /// One `reqwest::Client` holds exactly one h2 connection and hyper opens no second when it
+    /// saturates, so this is the only way past the edge's per-connection stream limit, and the
+    /// only way one dropped connection stops taking a whole window of blocks onto the RPC
+    /// fallback with it. `--r2-max-concurrent-requests` stays the cap across all of them, split
+    /// evenly, so raising this alone spreads the same concurrency thinner; a count above that
+    /// cap is rejected.
+    ///
+    /// Text rather than a number so a blank env line is diagnosed by the R2 rules, not by clap.
+    #[clap(long, env = "STATELESS_VALIDATOR_R2_CONNECTIONS")]
+    pub r2_connections: Option<String>,
+
+    /// Optional inclusive end block: validate up to this height, then stop cleanly. Used to slice
+    /// a fixed block range across multiple servers. Omit to follow the chain tip indefinitely.
+    /// Note: the run only completes once the chain reaches `end_block + tip_buffer`.
+    #[clap(long, env = "STATELESS_VALIDATOR_END_BLOCK")]
+    pub end_block: Option<u64>,
+
+    /// Trusted anchor block hash; validation starts at the block above it.
+    ///
+    /// Required when the data dir holds no validated chain yet. Omit it to resume the stored
+    /// chain: with one stored, it is accepted only together with `--force-anchor`, which replaces
+    /// that chain and clears its validated progress, even for the same anchor. The block must be
+    /// on the canonical chain of `--rpc-endpoint`; startup fails otherwise, naming the chain head
+    /// (the highest usable anchor).
     #[clap(long, env = "STATELESS_VALIDATOR_START_BLOCK")]
-    pub start_block: Option<String>,
+    pub start_block: Option<BlockHash>,
+
+    /// Replace the stored validated chain with one anchored at `--start-block`, clearing its
+    /// validated progress. Requires `--start-block`, so a `--block-list` run cannot take it.
+    ///
+    /// `STATELESS_VALIDATOR_FORCE_ANCHOR=false` is the same as leaving it out.
+    #[clap(long, env = "STATELESS_VALIDATOR_FORCE_ANCHOR")]
+    pub force_anchor: bool,
 
     /// Path to the genesis JSON file for chain configuration.
     /// Required on first run, optional on subsequent runs (loads from database).
     #[clap(long, env = "STATELESS_VALIDATOR_GENESIS_FILE")]
     pub genesis_file: Option<String>,
 
-    /// Endpoint for reporting validated blocks via mega_setValidatedBlocks RPC.
-    /// If not provided, validation reporting is disabled.
+    /// Replay exactly the block numbers in this file (one per line; blank lines and lines
+    /// starting with `#` are skipped, so a candidate-pool file works as is), then exit.
+    /// Each block is fetched and validated on its own: the canonical chain is never touched,
+    /// nothing is reported upstream, and the witness pre-state is not checked against the
+    /// parent block. A block that does not validate is recorded and the run goes on; the exit
+    /// status is non-zero if any did. Use a fresh `--data-dir`.
+    /// Needs `--genesis-file`, which then always overrides any genesis stored in the data dir,
+    /// so a stale one cannot silently validate blocks past a hardfork it does not know.
+    #[clap(
+        long,
+        env = "STATELESS_VALIDATOR_BLOCK_LIST",
+        conflicts_with_all = ["start_block", "end_block", "report_validation_endpoint"],
+        requires = "genesis_file",
+    )]
+    pub block_list: Option<PathBuf>,
+
+    /// With `--block-list`: seconds allowed for fetching one block and its witness, and
+    /// separately for validating it, before the block is recorded as timed out (default 300).
+    /// The RPC client retries transport errors forever, so this is what lets a run end when an
+    /// endpoint cannot serve a block; the one chain-head read before the first block is bounded
+    /// by it too. At least 1: zero would time every block out on its first poll.
+    #[clap(
+        long,
+        env = "STATELESS_VALIDATOR_BLOCK_LIST_TIMEOUT_SECS",
+        requires = "block_list",
+        default_value_t = 300,
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
+    pub block_list_timeout_secs: u64,
+
+    /// With `--block-list`: how many blocks to have in flight, fetching or validating (default:
+    /// twice the physical cores, the validator pipeline's own in-flight window). At most one per
+    /// physical core validates at a time, the pipeline's worker count. At least 1.
+    #[clap(
+        long,
+        env = "STATELESS_VALIDATOR_BLOCK_LIST_CONCURRENCY",
+        requires = "block_list",
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..),
+    )]
+    pub block_list_concurrency: Option<usize>,
+
+    /// With `--block-list`: directory for `results.jsonl` (one line per block, in completion
+    /// order) and `failed.txt` (the blocks that did not validate, in the input format, ready to
+    /// be passed back as `--block-list`). Both are overwritten. Default: `--data-dir`.
+    #[clap(long, env = "STATELESS_VALIDATOR_BLOCK_LIST_OUTPUT_DIR", requires = "block_list")]
+    pub block_list_output_dir: Option<PathBuf>,
+
+    /// Endpoint the validated chain `(anchor, validated]` is reported to, via
+    /// `mega_setValidatedChain` (typically a replay-full node). If not provided, validation
+    /// reporting is disabled.
     #[clap(long, env = "STATELESS_VALIDATOR_REPORT_VALIDATION_ENDPOINT")]
     pub report_validation_endpoint: Option<String>,
 
     /// Enable Prometheus metrics endpoint.
-    /// When enabled, metrics are exposed at http://0.0.0.0:<metrics-port>/metrics
+    /// When enabled, metrics are exposed at `http://0.0.0.0:<metrics-port>/metrics`.
     #[clap(long, env = "STATELESS_VALIDATOR_METRICS_ENABLED")]
     pub metrics_enabled: bool,
 
@@ -109,10 +261,24 @@ pub struct CommandLineArgs {
     #[clap(long, env = "STATELESS_VALIDATOR_DATA_MAX_CONCURRENT_REQUESTS")]
     pub data_max_concurrent_requests: Option<usize>,
 
-    /// Maximum concurrent in-flight witness fetches, independent of the data cap.
-    /// Omit for unlimited.
+    /// Maximum concurrent in-flight RPC witness fetches, independent of the data cap. Omit
+    /// for unlimited. Sizes the RPC witness path only; R2 GETs are capped separately by
+    /// `--r2-max-concurrent-requests`.
     #[clap(long, env = "STATELESS_VALIDATOR_WITNESS_MAX_CONCURRENT_REQUESTS")]
     pub witness_max_concurrent_requests: Option<usize>,
+
+    /// Maximum concurrent in-flight R2 witness GETs. Omit for unlimited. Deliberately
+    /// separate from `--witness-max-concurrent-requests`: that one sizes what we ask of the
+    /// RPC gateway, while R2 is a different service that tolerates far higher parallelism.
+    /// Both apply, each to its own path.
+    ///
+    /// Against `--r2-custom-domain` this is what bounds the GETs multiplexed onto each HTTP/2
+    /// connection, so keep the per-connection share (this value divided by
+    /// `--r2-connections`) at or below the edge's per-connection stream limit (Cloudflare's
+    /// is 100): above it the surplus queues inside the connection instead, where the wait is
+    /// unobservable and still counts against the per-attempt timeout.
+    #[clap(long, env = "STATELESS_VALIDATOR_R2_MAX_CONCURRENT_REQUESTS")]
+    pub r2_max_concurrent_requests: Option<usize>,
 
     /// Fetcher caught-up poll interval (milliseconds). Also rate-limits `eth_blockNumber`.
     /// Lower values reduce tip-following lag at the cost of more RPC traffic when caught up.
@@ -131,15 +297,19 @@ pub struct CommandLineArgs {
     pub tip_buffer: Option<u64>,
 
     /// Initial round-level RPC retry backoff (milliseconds). Applied after every provider in a
-    /// round has failed; doubles each round up to `--rpc-max-backoff-ms`.
+    /// round has failed; doubles each round up to `--rpc-max-backoff-ms`. With an R2 target
+    /// configured this also paces R2 witness GET retries.
     #[clap(long, env = "STATELESS_VALIDATOR_RPC_INITIAL_BACKOFF_MS")]
     pub rpc_initial_backoff_ms: Option<u64>,
 
-    /// Cap on round-level RPC retry backoff (milliseconds).
+    /// Cap on round-level RPC retry backoff (milliseconds). With an R2 target configured this
+    /// also caps R2 witness GET retry backoff.
     #[clap(long, env = "STATELESS_VALIDATOR_RPC_MAX_BACKOFF_MS")]
     pub rpc_max_backoff_ms: Option<u64>,
 
-    /// Per-attempt RPC timeout (milliseconds). Must be ≥ 100ms.
+    /// Per-attempt RPC timeout (milliseconds). Must be ≥ 100ms. With an R2 target configured
+    /// it also bounds each R2 witness GET and the whole R2 fast path per block — see
+    /// [`R2WitnessClient::new`](crate::r2_witness::R2WitnessClient::new).
     #[clap(
         long,
         env = "STATELESS_VALIDATOR_RPC_PER_ATTEMPT_TIMEOUT_MS",
@@ -166,11 +336,43 @@ pub struct CommandLineArgs {
     pub log: LogArgs,
 }
 
+impl CommandLineArgs {
+    /// [`Parser::try_parse_from`], then the flag rules clap's relations cannot express: what
+    /// startup checks before it touches anything.
+    pub fn try_parse_checked_from<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let args = Self::try_parse_from(args)?;
+        args.check_flag_values()?;
+        Ok(args)
+    }
+
+    /// The rules that depend on a flag's value rather than its presence.
+    ///
+    /// clap counts a flag whose env var is set as given, whatever the value, so declaring
+    /// `--force-anchor` as requiring `--start-block` (or conflicting with `--block-list`) would
+    /// refuse `STATELESS_VALIDATOR_FORCE_ANCHOR=false`, which an env template shared across roles
+    /// renders. Only a switch that is on needs `--start-block`; as that conflicts with
+    /// `--block-list`, this also keeps the switch out of block-list runs.
+    fn check_flag_values(&self) -> Result<(), clap::Error> {
+        if self.force_anchor && self.start_block.is_none() {
+            return Err(Self::command().error(
+                ErrorKind::MissingRequiredArgument,
+                "--force-anchor requires --start-block (and so cannot be used with --block-list)",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Entry point for the validator binary.
 ///
 /// Parses CLI args, initializes tracing and metrics, constructs the RPC client and
-/// validator DB, loads or initializes the chain spec + anchor, then hands off to
-/// [`workers::run_with_signals`].
+/// validator DB, loads or initializes the chain spec, applies the anchor flags to the stored
+/// validated chain ([`anchor::apply_startup_request`]), then hands off to
+/// [`runner::run_with_signals`].
 pub async fn run() -> Result<()> {
     run_with_validator(|chain_spec| Ok(MegaEvmValidator::new(chain_spec.clone()))).await
 }
@@ -185,7 +387,8 @@ async fn run_with_validator<V>(make_validator: impl FnOnce(&ChainSpec) -> Result
 where
     V: BlockValidator<Block<Transaction>> + Send + Sync + 'static,
 {
-    let args = CommandLineArgs::parse();
+    let args = CommandLineArgs::try_parse_checked_from(std::env::args_os())
+        .unwrap_or_else(|err| err.exit());
     let _log_guard = args.log.init_tracing()?;
     let start = std::time::Instant::now();
 
@@ -204,7 +407,7 @@ where
         info!("Metrics disabled");
     }
 
-    let work_dir = PathBuf::from(args.data_dir);
+    let work_dir = PathBuf::from(&args.data_dir);
     std::fs::create_dir_all(&work_dir)
         .map_err(|e| eyre::eyre!("Failed to create data dir {}: {e}", work_dir.display()))?;
 
@@ -224,7 +427,19 @@ where
     }
     .with_metrics(Arc::new(metrics::ValidatorMetrics));
     let data_apis: Vec<&str> = args.rpc_endpoint.iter().map(String::as_str).collect();
-    let witness_apis: Vec<&str> = args.witness_endpoint.iter().map(String::as_str).collect();
+    let witness_apis = witness_apis(&args)?;
+    let r2_timeouts = stateless_r2::fetch::FetchTimeouts {
+        per_attempt: per_attempt_timeout,
+        connect: override_ms(
+            args.r2_connect_timeout_ms,
+            stateless_r2::fetch::DEFAULT_CONNECT_TIMEOUT,
+        ),
+    };
+    // The whole R2 fast path per block gets one per-attempt timeout, permit wait included:
+    // a healthy fetch is sub-second, and a stalling endpoint must not cost the block more
+    // wall clock than a single upstream hop before the RPC chain takes over.
+    let r2_witness = build_r2_transport(&args, r2_timeouts, rpc_config.rpc_retry)?
+        .map(|transport| Arc::new(R2WitnessClient::new(transport, per_attempt_timeout)));
     let client = Arc::new(RpcClient::new_with_config(
         &data_apis,
         &witness_apis,
@@ -243,42 +458,34 @@ where
     let validator = Arc::new(make_validator(chain_spec.as_ref())?);
     info!("Chain spec loaded successfully");
 
-    if let Some(start_block_str) = &args.start_block {
-        info!(start_block = %start_block_str, "Initializing from start block");
-
-        let block_hash: BlockHash = start_block_str.parse()?;
-        // `get_header` retries transient failures forever at the RPC layer, so the binary
-        // stays stuck here until the endpoint is reachable — a permanent misconfiguration
-        // surfaces as "no forward progress" rather than an arbitrarily bounded retry error.
-        let header = client.get_header(BlockId::Hash(block_hash.into()), true).await;
-
-        let anchor = BlockMeta {
-            block_number: header.number,
-            block_hash: header.hash,
-            post_state_root: header.state_root,
-            post_withdrawals_root: header
-                .withdrawals_root
-                .ok_or_else(|| eyre::eyre!("Block {} is missing withdrawals_root", block_hash))?,
+    if let Some(list) = &args.block_list {
+        let pipeline_defaults = stateless_core::PipelineConfig::default();
+        let config = replay::ReplayConfig {
+            concurrency: args
+                .block_list_concurrency
+                .unwrap_or_else(|| pipeline_defaults.fetcher_max_in_flight()),
+            validate_concurrency: pipeline_defaults.concurrent_workers,
+            block_timeout: Duration::from_secs(args.block_list_timeout_secs),
         };
-        validator_db.reset_to_anchor(&anchor)?;
+        let output_dir = args.block_list_output_dir.as_deref().unwrap_or(&work_dir);
 
-        info!(
-            block_hash = %header.hash,
-            block_number = header.number,
-            "Successfully initialized from start block"
-        );
-    } else {
-        let tip = validator_db.get_canonical_tip()?.ok_or_else(|| {
-            eyre::eyre!(
-                "No trusted starting point found. Specify a trusted block with --start-block <blockhash>"
-            )
-        })?;
-        info!(
-            block_number = tip.block_number,
-            block_hash = %tip.block_hash,
-            "Continuing from existing canonical chain"
-        );
+        let fetcher = Arc::new(ValidatorFetcher::new(
+            client.clone(),
+            r2_witness,
+            validator.requires_parent_header(),
+        ));
+        let processor = Arc::new(ValidatorProcessor {
+            validator: Arc::clone(&validator),
+            contract_cache,
+            rpc_client: client.clone(),
+        });
+        let outcome = replay::run(list, output_dir, fetcher, processor, &config).await;
+        info!(elapsed = ?start.elapsed(), "Block list replay finished");
+        return outcome;
     }
+
+    anchor::apply_startup_request(&client, &validator_db, args.start_block, args.force_anchor)
+        .await?;
 
     // `#[non_exhaustive]` on `PipelineConfig` rules out the struct-update shorthand at the
     // crate boundary — mutate a default instance instead, which is the pattern the attribute
@@ -289,13 +496,17 @@ where
     pipeline_config.error_restart_delay =
         override_ms(args.error_restart_delay_ms, pipeline_config.error_restart_delay);
     pipeline_config.tip_buffer = args.tip_buffer.unwrap_or(DEFAULT_TIP_BUFFER);
+    pipeline_config.sync_target = args.end_block;
+    if let Some(end) = args.end_block {
+        info!(end_block = end, "Validating up to end block, then stopping");
+    }
 
-    let result = crate::workers::run_with_signals(
+    let result = runner::run_with_signals(
         client,
+        r2_witness,
         validator_db,
         contract_cache,
         validator,
-        args.report_validation_endpoint,
         pipeline_config,
     )
     .await;
@@ -310,4 +521,218 @@ where
 /// otherwise spread across the backoff + pipeline-config overrides.
 fn override_ms(ms: Option<u64>, default: Duration) -> Duration {
     ms.map(Duration::from_millis).unwrap_or(default)
+}
+
+/// The RPC witness endpoints, which are always required.
+///
+/// Checked here rather than by clap's `required`, so the error names the env variable these
+/// deployments are configured through and says why the flag is needed even when R2 is set up.
+fn witness_apis(args: &CommandLineArgs) -> Result<Vec<&str>> {
+    if args.witness_endpoint.is_empty() {
+        return Err(eyre::eyre!(
+            "--witness-endpoint is required (env STATELESS_VALIDATOR_WITNESS_ENDPOINT): it is \
+             the witness path, and the fallback behind R2 when the --r2-* flags configure one"
+        ));
+    }
+    Ok(args.witness_endpoint.iter().map(String::as_str).collect())
+}
+
+/// Builds the direct-from-R2 witness transport when the `--r2-*` flags configure a target, or
+/// `None` when they configure nothing and witnesses come from the RPC chain alone.
+///
+/// The presence of a target is the whole switch. A half-configured target, a blank env line,
+/// or a tuning flag with nothing to tune is rejected by name in [`validate_r2_flags`] rather
+/// than read as "no R2 configured" and silently downgraded to the RPC path.
+fn build_r2_transport(
+    args: &CommandLineArgs,
+    timeouts: stateless_r2::fetch::FetchTimeouts,
+    retry: BackoffPolicy,
+) -> Result<Option<R2WitnessTransport>> {
+    // The one R2 flag whose value the shared rules never see, listed so that setting it with
+    // no target is a named startup error rather than a silently dropped setting.
+    let tuning =
+        [R2TuningFlag::new("--r2-connect-timeout-ms", args.r2_connect_timeout_ms.is_some())];
+    let config = validate_r2_flags(&r2_flags(args, &tuning))?;
+    let transport = R2WitnessTransport::from_config(
+        config,
+        timeouts,
+        retry,
+        Arc::new(metrics::ValidatorMetrics),
+    )?;
+    let Some(transport) = transport else {
+        info!(
+            witness_endpoints = ?args.witness_endpoint,
+            "Witness source: RPC only (no --r2-* target configured)"
+        );
+        return Ok(None);
+    };
+    // `--witness-max-concurrent-requests` capped R2 GETs before the two were split; alone it
+    // now leaves R2 uncapped, which the fetcher cannot flag itself (no cap, no per-connection
+    // share to compare against the edge's stream limit).
+    if args.witness_max_concurrent_requests.is_some() && args.r2_max_concurrent_requests.is_none() {
+        warn!(
+            "--witness-max-concurrent-requests sizes only the RPC witness path; R2 GETs are \
+             uncapped. Set --r2-max-concurrent-requests (env \
+             STATELESS_VALIDATOR_R2_MAX_CONCURRENT_REQUESTS) to bound them."
+        );
+    }
+    info!(
+        target = transport.target_label(),
+        origin = %transport.origin(),
+        bucket = %args.r2_bucket.as_deref().unwrap_or("-"),
+        cf_access = args.r2_access_client_id.is_some(),
+        connections = transport.connections(),
+        max_concurrent_requests = ?transport.max_concurrent_requests(),
+        witness_endpoints = ?args.witness_endpoint,
+        "Witness source: R2 first, --witness-endpoint chain as fallback"
+    );
+    Ok(Some(transport))
+}
+
+/// This binary's `--r2-*` flags, in the spellings its operators use.
+fn r2_flags<'a>(args: &'a CommandLineArgs, tuning: &'a [R2TuningFlag<'a>]) -> R2Flags<'a> {
+    R2Flags {
+        endpoint: R2Flag::new("--r2-endpoint", args.r2_endpoint.as_deref()),
+        bucket: R2Flag::new("--r2-bucket", args.r2_bucket.as_deref()),
+        access_key_id: R2Flag::new("--r2-access-key-id", args.r2_access_key_id.as_deref()),
+        secret_access_key: R2Flag::new(
+            "--r2-secret-access-key",
+            args.r2_secret_access_key.as_ref().map(AsRef::as_ref),
+        ),
+        custom_domain: R2Flag::new("--r2-custom-domain", args.r2_custom_domain.as_deref()),
+        access_client_id: R2Flag::new(
+            "--r2-access-client-id",
+            args.r2_access_client_id.as_ref().map(AsRef::as_ref),
+        ),
+        access_client_secret: R2Flag::new(
+            "--r2-access-client-secret",
+            args.r2_access_client_secret.as_ref().map(AsRef::as_ref),
+        ),
+        connections: R2Flag::new("--r2-connections", args.r2_connections.as_deref()),
+        max_concurrent_requests: R2CountFlag::new(
+            "--r2-max-concurrent-requests",
+            args.r2_max_concurrent_requests,
+        ),
+        tuning,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A loopback custom-domain target, the default shape for rules that are target-agnostic.
+    const CUSTOM_DOMAIN_TARGET: &[&str] = &["--r2-custom-domain", "http://127.0.0.1:9000"];
+
+    /// The signed S3 target: the endpoint plus its credential quad.
+    const S3_TARGET: &[&str] = &[
+        "--r2-endpoint",
+        "https://acc.r2.cloudflarestorage.com",
+        "--r2-bucket",
+        "witness",
+        "--r2-access-key-id",
+        "key-id",
+        "--r2-secret-access-key",
+        "secret",
+    ];
+
+    /// Argv with both required endpoints, so a parse depends only on the flags under test.
+    fn parse(extra: &[&str]) -> CommandLineArgs {
+        let argv = [
+            "stateless-validator",
+            "--data-dir",
+            "/tmp/x",
+            "--rpc-endpoint",
+            "http://rpc",
+            "--witness-endpoint",
+            "http://w",
+        ];
+        CommandLineArgs::try_parse_from(argv.iter().chain(extra)).expect("parses")
+    }
+
+    /// Runs the R2 rules from the path production takes, with fast transport parameters (no
+    /// test here fetches anything).
+    fn build(args: &CommandLineArgs) -> Result<Option<R2WitnessTransport>> {
+        let timeouts = stateless_r2::fetch::FetchTimeouts {
+            per_attempt: Duration::from_secs(1),
+            connect: Duration::from_secs(1),
+        };
+        let retry =
+            BackoffPolicy { initial: Duration::from_millis(1), max: Duration::from_millis(1) };
+        build_r2_transport(args, timeouts, retry)
+    }
+
+    /// The presence of a target is the whole switch. No `--r2-*` flag at all is the ordinary
+    /// RPC-only deployment and must build nothing, without being an error; either target
+    /// builds a transport, and the transport reports which one it is.
+    #[test]
+    fn a_configured_target_is_the_only_switch() {
+        let _guard = stateless_test_utils::env::env_lock();
+
+        assert!(build(&parse(&[])).expect("no R2 flags is a valid configuration").is_none());
+
+        for (target, label) in [(CUSTOM_DOMAIN_TARGET, "custom_domain"), (S3_TARGET, "s3")] {
+            let transport = build(&parse(target))
+                .expect("a configured target builds")
+                .expect("a configured target is not None");
+            assert_eq!(transport.target_label(), label);
+        }
+    }
+
+    /// The two concurrency caps size different services, so the R2 one must be what reaches
+    /// the R2 transport even with both set. The cap travels on the verdict, so this pins the
+    /// one line that feeds it — the count flag in `r2_flags` — by value, on both target arms
+    /// plus the uncapped default.
+    #[test]
+    fn the_r2_cap_not_the_rpc_one_reaches_the_transport() {
+        let _guard = stateless_test_utils::env::env_lock();
+
+        for target in [CUSTOM_DOMAIN_TARGET, S3_TARGET] {
+            let both: Vec<&str> = target
+                .iter()
+                .copied()
+                .chain(["--witness-max-concurrent-requests", "16"])
+                .chain(["--r2-max-concurrent-requests", "48"])
+                .collect();
+            let capped = build(&parse(&both)).unwrap().expect("a configured target is not None");
+            assert_eq!(capped.max_concurrent_requests(), Some(48), "{target:?}");
+
+            // The pre-split spelling alone no longer caps R2 — it warns and builds uncapped,
+            // rather than being refused as it was when R2 had no fallback to warn towards.
+            let old_spelling: Vec<&str> =
+                target.iter().copied().chain(["--witness-max-concurrent-requests", "16"]).collect();
+            let stale = build(&parse(&old_spelling))
+                .expect("the old spelling alone still builds")
+                .expect("a configured target is not None");
+            assert_eq!(stale.max_concurrent_requests(), None, "{target:?}");
+        }
+    }
+
+    /// The R2 flags are validated on every startup, so a tuning flag with no target to tune is
+    /// named rather than read as "no R2 configured" and silently dropped. Blank values are the
+    /// other diagnostic this buys; the rules' own tests pin their wording.
+    #[test]
+    fn r2_flags_are_validated_even_with_no_target_configured() {
+        let _guard = stateless_test_utils::env::env_lock();
+
+        let orphan = build(&parse(&["--r2-max-concurrent-requests", "48"]))
+            .expect_err("a tuning flag with no target must be named");
+        assert!(orphan.to_string().contains("--r2-max-concurrent-requests"), "{orphan}");
+    }
+
+    /// The RPC witness chain is required whether or not R2 is configured: without R2 it is the
+    /// only witness path, and with R2 it is the fallback every failure lands on.
+    #[test]
+    fn witness_endpoints_are_always_required() {
+        let _guard = stateless_test_utils::env::env_lock();
+
+        let argv = ["stateless-validator", "--data-dir", "/tmp/x", "--rpc-endpoint", "http://rpc"];
+        let without = CommandLineArgs::try_parse_from(argv.iter().chain(CUSTOM_DOMAIN_TARGET))
+            .expect("parses; the requirement is enforced after parsing, by name");
+        let err = witness_apis(&without).expect_err("R2 does not replace the witness chain");
+        assert!(err.to_string().contains("--witness-endpoint"), "{err}");
+        assert!(err.to_string().contains("STATELESS_VALIDATOR_WITNESS_ENDPOINT"), "{err}");
+
+        assert_eq!(witness_apis(&parse(&[])).unwrap(), ["http://w"]);
+    }
 }
