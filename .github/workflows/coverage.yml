@@ -34,6 +34,20 @@ jobs:
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
 
+      # Cargo resolves the whole workspace, which includes the private
+      # `mega-kona` git dependency, even for `-p stateless-core`.
+      - name: Create read-only token for private dependencies
+        id: deps-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.MEGA_MAXWELL_CLIENT_ID }}
+          private-key: ${{ secrets.MEGA_MAXWELL_PK }}
+          owner: megaeth-labs
+          repositories: mega-kona
+          permission-contents: read
+      - name: Configure GitHub auth for private cargo dependencies
+        run: git config --global url."https://x-access-token:${{ steps.deps-token.outputs.token }}@github.com/".insteadOf "https://github.com/"
+
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
