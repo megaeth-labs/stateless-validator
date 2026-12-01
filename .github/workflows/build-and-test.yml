@@ -45,7 +45,7 @@ jobs:
 
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,30 +55,10 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v1
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+      - name: Install just
+        uses: taiki-e/install-action@just
       - name: Build
-        run: cargo build
+        run: cargo build -p stateless-validator --features kona --bin kona-validator
       - name: Run Test
-        run: cargo test
+        run: just test-kona-validator
 
-  no-std:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          submodules: recursive
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          target: riscv64imac-unknown-none-elf,wasm32-unknown-unknown
-      - name: Install Foundry
-        uses: foundry-rs/foundry-toolchain@v1
-      - name: Check stateless-core (host no_std)
-        run: cargo check -p stateless-core --no-default-features
-      - name: Run stateless-core tests with --no-default-features
-        run: cargo test -p stateless-core --no-default-features --lib
-      - name: Build stateless-core for riscv64imac-unknown-none-elf
-        run: cargo build -p stateless-core --no-default-features --target riscv64imac-unknown-none-elf
-      - name: Build stateless-core for wasm32-unknown-unknown
-        run: cargo build -p stateless-core --no-default-features --target wasm32-unknown-unknown

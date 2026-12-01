@@ -1,0 +1,191 @@
+name: Kona Release
+
+# Publish a `kona-validator` prerelease from `release-vX.Y.Z-kona-validator`.
+#
+# The candidate PR (release-candidate.yml) merges the version bump and the
+# changelog entry onto that branch; the push starts this workflow:
+#   build    compile `kona-validator` in release mode and check `--version`
+#   publish  create the annotated tag `vX.Y.Z-kona-validator` and publish a
+#            prerelease GitHub Release with the binary and `SHA256SUMS`
+# `on-release.yml` then uploads those same bytes to the Artifact Registry, as
+# it does for main's releases.
+#
+# The tag and branch namespace (`-kona-validator`) is separate from main's
+# `vX.Y.Z`: main's `release_tools.latest-tag` counts only exact `vX.Y.Z`, so it
+# ignores these tags and main's ordering is untouched.
+#
+# Nothing shared does the tagging: `release-publish` normalizes to a plain
+# `X.Y.Z` and hardcodes `v$version`, so the kona namespace is published here.
+# The workspace version stays plain `X.Y.Z`, which keeps the shared changelog
+# and notes tooling working.
+#
+# Re-run by dispatching on the release branch (the run's ref must be a
+# `release-v*` branch for the `release` environment to admit the job):
+#   gh workflow run kona-release.yml --ref release-vX.Y.Z-kona-validator
+
+on:
+  push:
+    branches: ["release-v*-kona-validator"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      commit: ${{ steps.resolve.outputs.commit }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve the version from the branch
+        id: resolve
+        run: |
+          set -euo pipefail
+          branch="$GITHUB_REF_NAME"
+          if [[ "$branch" != release-v*-kona-validator ]]; then
+            echo "::error::ref $branch is not a release-vX.Y.Z-kona-validator branch; dispatch with --ref release-vX.Y.Z-kona-validator"; exit 1
+          fi
+          version="${branch#release-v}"
+          version="${version%-kona-validator}"
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::$branch does not carry a plain X.Y.Z version (got '$version')"; exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "commit=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+          echo "releasing kona-validator $version from $branch"
+
+  build:
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.setup.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          cache: false
+
+      - uses: foundry-rs/foundry-toolchain@b00af27efadbc7b4ca8b82abbd903b17cc874d2a # v1
+        with:
+          cache: false
+
+      - name: Build
+        run: cargo build --release --locked --features kona --bin kona-validator
+
+      # The binary must report the version the candidate bumped the workspace
+      # to; `release-verify-version` only compares `<name> <version>` strings.
+      - uses: megaeth-labs/.github/.github/actions/release-verify-version@main
+        with:
+          command: target/release/kona-validator --version
+          version: ${{ needs.setup.outputs.version }}
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kona-binaries
+          path: target/release/kona-validator
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: [setup, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # A `release-v*` branch ref, so this environment's branch policy admits the
+    # job (a dispatch must use `--ref release-vX.Y.Z-kona-validator`).
+    environment: release
+    steps:
+      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        id: release-token
+        with:
+          client-id: ${{ vars.MEGA_GUTENBERG_CLIENT_ID }}
+          private-key: ${{ secrets.MEGA_GUTENBERG_PK }}
+          owner: megaeth-labs
+          repositories: stateless-validator
+          permission-contents: write
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.setup.outputs.commit }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      # release_tools.py extracts this release's changelog section for the
+      # Release notes, the same entry the candidate PR carried.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: megaeth-labs/.github
+          path: .shared
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: kona-binaries
+          path: assets
+
+      - name: Create the tag
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          TOKEN: ${{ steps.release-token.outputs.token }}
+          TAG: v${{ needs.setup.outputs.version }}-kona-validator
+          COMMIT: ${{ needs.setup.outputs.commit }}
+        run: |
+          set -euo pipefail
+          git config user.name "mega-gutenberg[bot]"
+          git config user.email "348780249+mega-gutenberg[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            git fetch --quiet --force origin "refs/tags/$TAG:refs/tags/$TAG"
+            actual="$(git rev-parse "$TAG^{commit}")"
+            if [[ "$actual" != "$COMMIT" ]]; then
+              echo "::error::tag $TAG already exists at $actual, not at $COMMIT"; exit 1
+            fi
+            echo "::notice::tag $TAG is already at $COMMIT"
+          else
+            git tag -a "$TAG" "$COMMIT" -m "Release $TAG"
+            git config --local "http.https://github.com/.extraheader" \
+              "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+            git push --quiet origin "refs/tags/$TAG"
+            git config --local --unset "http.https://github.com/.extraheader"
+            echo "tagged $COMMIT as $TAG"
+          fi
+
+      - name: Publish the prerelease
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          TAG: v${{ needs.setup.outputs.version }}-kona-validator
+          VERSION: ${{ needs.setup.outputs.version }}
+          TOOLS: .shared/.github/actions/release-tools/release_tools.py
+        run: |
+          set -euo pipefail
+          if draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [[ "$draft" != "true" ]]; then
+              echo "::notice::Release $TAG is already published; nothing to do"
+              exit 0
+            fi
+            gh release delete "$TAG" --yes >/dev/null
+            echo "deleted the stranded draft Release $TAG"
+          fi
+          (cd assets && sha256sum -- kona-validator > SHA256SUMS)
+          python3 "$TOOLS" changelog-extract CHANGELOG.md "$VERSION" > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --verify-tag --prerelease --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            assets/kona-validator assets/SHA256SUMS
+          echo "published $TAG"

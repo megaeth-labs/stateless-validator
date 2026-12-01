@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use alloy_genesis::Genesis;
 use alloy_primitives::BlockHash;
 use alloy_rpc_types_eth::Block;
-use clap::{CommandFactory, Parser, error::ErrorKind};
+use clap::{CommandFactory, FromArgMatches, Parser, error::ErrorKind};
 use eyre::Result;
 use op_alloy_rpc_types::Transaction;
 use stateless_common::{
@@ -34,6 +34,18 @@ pub const VALIDATOR_DB_FILENAME: &str = "validator.redb";
 /// 3 blocks behind by default. Core's `PipelineConfig::tip_buffer` defaults to `0` because
 /// the buffer is opt-in per binary; the validator opts in here.
 const DEFAULT_TIP_BUFFER: u64 = 3;
+
+/// Command name the `stateless-validator` binary reports from `--version`.
+///
+/// The release version gate compares it against the artifact's basename, so it must match the
+/// `[[bin]]` name; both binaries share [`CommandLineArgs`], whose command name is a
+/// compile-time property and so cannot differ per binary.
+const VALIDATOR_COMMAND_NAME: &str = "stateless-validator";
+
+/// Command name the `kona-validator` binary reports from `--version`; see
+/// [`VALIDATOR_COMMAND_NAME`].
+#[cfg(feature = "kona")]
+const KONA_COMMAND_NAME: &str = "kona-validator";
 
 /// Loads or creates a ChainSpec from the database or a genesis file.
 pub fn load_or_create_chain_spec(
@@ -349,6 +361,26 @@ impl CommandLineArgs {
         Ok(args)
     }
 
+    /// [`Self::try_parse_checked_from`] under an explicit command name.
+    ///
+    /// Both binaries share this parser but must each report their own name from `--version`,
+    /// which the release version gate compares against the artifact's basename. A `clap`
+    /// command's name is a compile-time property of one shared struct, so each entry point
+    /// supplies its own constant instead.
+    pub fn try_parse_checked_from_named<I, T>(
+        name: &'static str,
+        args: I,
+    ) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let matches = Self::command().name(name).try_get_matches_from(args)?;
+        let args = Self::from_arg_matches(&matches)?;
+        args.check_flag_values()?;
+        Ok(args)
+    }
+
     /// The rules that depend on a flag's value rather than its presence.
     ///
     /// clap counts a flag whose env var is set as given, whatever the value, so declaring
@@ -374,21 +406,28 @@ impl CommandLineArgs {
 /// validated chain ([`anchor::apply_startup_request`]), then hands off to
 /// [`runner::run_with_signals`].
 pub async fn run() -> Result<()> {
-    run_with_validator(|chain_spec| Ok(MegaEvmValidator::new(chain_spec.clone()))).await
+    let args =
+        CommandLineArgs::try_parse_checked_from_named(VALIDATOR_COMMAND_NAME, std::env::args_os())
+            .unwrap_or_else(|err| err.exit());
+    run_with_args(args, |chain_spec| Ok(MegaEvmValidator::new(chain_spec.clone()))).await
 }
 
 /// Entry point of the `kona-validator` binary: the same pipeline with the Kona backend.
 #[cfg(feature = "kona")]
 pub async fn run_kona() -> Result<()> {
-    run_with_validator(|chain_spec| Ok(crate::kona_replay::KonaValidator::new(chain_spec)?)).await
+    let args =
+        CommandLineArgs::try_parse_checked_from_named(KONA_COMMAND_NAME, std::env::args_os())
+            .unwrap_or_else(|err| err.exit());
+    run_with_args(args, |chain_spec| Ok(crate::kona_replay::KonaValidator::new(chain_spec)?)).await
 }
 
-async fn run_with_validator<V>(make_validator: impl FnOnce(&ChainSpec) -> Result<V>) -> Result<()>
+async fn run_with_args<V>(
+    args: CommandLineArgs,
+    make_validator: impl FnOnce(&ChainSpec) -> Result<V>,
+) -> Result<()>
 where
     V: BlockValidator<Block<Transaction>> + Send + Sync + 'static,
 {
-    let args = CommandLineArgs::try_parse_checked_from(std::env::args_os())
-        .unwrap_or_else(|err| err.exit());
     let _log_guard = args.log.init_tracing()?;
     let start = std::time::Instant::now();
 
@@ -648,6 +687,27 @@ mod tests {
             "http://w",
         ];
         CommandLineArgs::try_parse_from(argv.iter().chain(extra)).expect("parses")
+    }
+
+    /// `--version` must print the binary's own name: the release version gate compares it
+    /// against the artifact's basename, and both binaries share one parser.
+    #[test]
+    fn each_binary_reports_its_own_name_from_version() {
+        #[cfg(feature = "kona")]
+        let names = [VALIDATOR_COMMAND_NAME, KONA_COMMAND_NAME];
+        #[cfg(not(feature = "kona"))]
+        let names = [VALIDATOR_COMMAND_NAME];
+
+        for name in names {
+            let err = CommandLineArgs::try_parse_checked_from_named(name, [name, "--version"])
+                .expect_err("--version is not a runnable invocation");
+            assert_eq!(err.kind(), ErrorKind::DisplayVersion);
+            assert_eq!(
+                err.to_string().trim_end(),
+                format!("{name} {}", env!("CARGO_PKG_VERSION")),
+                "unexpected --version output for {name}"
+            );
+        }
     }
 
     /// Runs the R2 rules from the path production takes, with fast transport parameters (no
