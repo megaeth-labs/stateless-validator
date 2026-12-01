@@ -1,14 +1,15 @@
 # CI credentials
 
 Build, lint, and coverage jobs check out this repository with the job's `GITHUB_TOKEN` and `persist-credentials: false`.
-The Git dependencies in the current lockfile are public; Cargo does not need a PAT or an App token.
+The kona line's `mega-kona` git dependency is private: CI jobs mint a read-only `MEGA_MAXWELL` token, release jobs a read-only `MEGA_GUTENBERG` token, and both configure Git for Cargo and the `megaeth-labs/.github` `git-auth` action.
+Every other Git dependency in the current lockfile is public.
 
 | Configuration | Scope | Consumer |
 | --- | --- | --- |
-| `MEGA_GUTENBERG_CLIENT_ID` variable | Organization | Release candidate, settle, publish, and kona release App tokens |
+| `MEGA_GUTENBERG_CLIENT_ID` variable | Organization | Release candidate, settle, publish, and kona release App tokens; read-only dependency tokens |
 | `MEGA_GUTENBERG_PK` secret | Organization | Same App-token jobs |
-| `MEGA_MAXWELL_CLIENT_ID` variable | Organization | PR review App token |
-| `MEGA_MAXWELL_PK` secret | Organization | Same App-token job |
+| `MEGA_MAXWELL_CLIENT_ID` variable | Organization | PR review App token; read-only dependency tokens in CI |
+| `MEGA_MAXWELL_PK` secret | Organization | Same App-token jobs |
 | `CLAUDE_CODE_OAUTH_TOKEN` secret | Organization | Claude workflows |
 | `CODECOV_TOKEN` secret | Repository | Coverage report upload |
 | `GCP_AUTH_KEY` secret | `release` environment | Release binary upload to Artifact Registry |

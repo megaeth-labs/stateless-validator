@@ -22,7 +22,7 @@ name: Release Candidate
 #      branch (the suffix keeps the branch name out of main's candidate space).
 #
 # Merging that PR pushes the bump onto the release branch, which starts
-# `kona-release.yml`: it builds `kona-validator`, tags `vX.Y.Z-kona-validator`,
+# `on-release.yml`: it builds `kona-validator`, tags `vX.Y.Z-kona-validator`,
 # and publishes a prerelease GitHub Release; `on-release.yml` uploads those
 # assets to the Artifact Registry. `release-settle.yml` skips these branches.
 #
@@ -65,6 +65,17 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-workflows: write
+
+      # `cargo update --workspace` resolves the private `mega-kona` dependency.
+      # Read-only and separate from the branch/PR write token.
+      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        id: deps-token
+        with:
+          client-id: ${{ vars.MEGA_GUTENBERG_CLIENT_ID }}
+          private-key: ${{ secrets.MEGA_GUTENBERG_PK }}
+          owner: megaeth-labs
+          repositories: mega-kona
+          permission-contents: read
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -134,6 +145,12 @@ jobs:
         env:
           VERSION: ${{ steps.guard.outputs.version }}
           TOOLS: .shared/.github/actions/release-tools/release_tools.py
+          # One-shot auth for the private dependency; later steps push with the
+          # write token and must not inherit this rewrite.
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ steps.deps-token.outputs.token }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/
         run: |
           set -euo pipefail
           old="$(python3 "$TOOLS" bump-file Cargo.toml toml "$VERSION")"
@@ -211,7 +228,7 @@ jobs:
             echo "Release candidate **$TAG** (base version \`$VERSION\`, was $OLD)."
             echo
             echo "Based on \`$BRANCH\` at \`$BASE\` (cut from \`$TRUNK\`); merging this PR puts the"
-            echo "version bump and the changelog entry on \`$BRANCH\`, and starts \`kona-release\`:"
+            echo "version bump and the changelog entry on \`$BRANCH\`, and starts \`on-release\`:"
             echo "it builds \`kona-validator\`, tags \`$TAG\`, and publishes a prerelease GitHub"
             echo "Release; \`on-release\` uploads the binary to the Artifact Registry. This PR"
             echo "creates no tag."
