@@ -1,7 +1,7 @@
 # CI credentials
 
 Build, lint, and coverage jobs check out this repository with the job's `GITHUB_TOKEN` and `persist-credentials: false`.
-The kona line's `mega-kona` git dependency is private: CI jobs mint a read-only `MEGA_MAXWELL` token, release jobs a read-only `MEGA_GUTENBERG` token, and both configure Git for Cargo and the `megaeth-labs/.github` `git-auth` action.
+The kona line's `mega-kona` dependency pulls the private `mega-block-certifier`: CI jobs mint a read-only `MEGA_MAXWELL` token for both, release jobs a read-only `MEGA_GUTENBERG` token for both, and configure Git for Cargo.
 Every other Git dependency in the current lockfile is public.
 
 | Configuration | Scope | Consumer |
