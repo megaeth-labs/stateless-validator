@@ -33,7 +33,7 @@ jobs:
           client-id: ${{ vars.MEGA_MAXWELL_CLIENT_ID }}
           private-key: ${{ secrets.MEGA_MAXWELL_PK }}
           owner: megaeth-labs
-          repositories: mega-kona
+          repositories: mega-kona,mega-block-certifier
           permission-contents: read
       - name: Configure GitHub auth for private cargo dependencies
         run: git config --global url."https://x-access-token:${{ steps.deps-token.outputs.token }}@github.com/".insteadOf "https://github.com/"
@@ -75,7 +75,7 @@ jobs:
           client-id: ${{ vars.MEGA_MAXWELL_CLIENT_ID }}
           private-key: ${{ secrets.MEGA_MAXWELL_PK }}
           owner: megaeth-labs
-          repositories: mega-kona
+          repositories: mega-kona,mega-block-certifier
           permission-contents: read
       - name: Configure GitHub auth for private cargo dependencies
         run: git config --global url."https://x-access-token:${{ steps.deps-token.outputs.token }}@github.com/".insteadOf "https://github.com/"

@@ -74,7 +74,7 @@ jobs:
           client-id: ${{ vars.MEGA_GUTENBERG_CLIENT_ID }}
           private-key: ${{ secrets.MEGA_GUTENBERG_PK }}
           owner: megaeth-labs
-          repositories: mega-kona
+          repositories: mega-kona,mega-block-certifier
           permission-contents: read
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -115,17 +115,28 @@ jobs:
             echo "::error::tag $tag already exists"; exit 1
           fi
           branch="release-v$version-kona-validator"
+          trunk="$(git rev-parse HEAD)"
           existing="$(git ls-remote --heads origin "refs/heads/$branch" | cut -f1)"
           if [[ -n "$existing" ]]; then
             git fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch"
-            base="$existing"
-            actual="$(git show "$base:Cargo.toml" | python3 "$TOOLS" read-file /dev/stdin toml)"
+            actual="$(git show "$existing:Cargo.toml" | python3 "$TOOLS" read-file /dev/stdin toml)"
             if [[ "$actual" == "$version" ]]; then
               echo "::error::$branch already carries $version: the candidate merged, so it is already being released"; exit 1
             fi
-            echo "reusing $branch at $base"
+            # A branch cut before TRUNK moved (a failed propose, or a fix merged
+            # after the cut) has no bump yet. Build the candidate from the
+            # current TRUNK tip so merging it carries TRUNK's newer commits,
+            # including workflow fixes; a branch with commits TRUNK lacks keeps
+            # its own tip.
+            if git merge-base --is-ancestor "$existing" "$trunk"; then
+              base="$trunk"
+              echo "refreshing $branch from $trunk (cut at $existing)"
+            else
+              base="$existing"
+              echo "reusing $branch at $existing"
+            fi
           else
-            base="$(git rev-parse HEAD)"
+            base="$trunk"
             gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
               -f ref="refs/heads/$branch" -f sha="$base" >/dev/null
             echo "created $branch at $base"
