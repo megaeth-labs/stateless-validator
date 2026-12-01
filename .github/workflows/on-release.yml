@@ -1,14 +1,15 @@
 name: On Release
 
-# Publish target for a stateless-validator release: the two binaries, taken
-# from the GitHub Release, to the MegaETH Artifact Registry. Runs when the
+# Publish target for a stateless-validator release: the kona-validator binary,
+# taken from the GitHub Release, to the MegaETH Artifact Registry. Runs when the
 # release pipeline publishes the Release, and on demand for a rehearsal on a
 # tag ref:
 #   gh workflow run on-release.yml --ref vX.Y.Z -f dry_run=true
 # The tag being released is always the run's own ref; there is no tag input.
 #
-# Nothing is built here. release-settle builds the binaries and publishes the
-# Release with them and a SHA256SUMS file already attached (a published Release
+# Nothing is built here. `release-settle` (main's line) or `kona-release` (the
+# kona line) builds the binary and publishes the Release with it and a
+# SHA256SUMS file already attached (a published Release
 # is immutable, so nothing can be attached from this workflow), and the
 # registry gets those same bytes. The Release also outlives any wait for the
 # reviewer, unlike a workflow artifact with a short retention. A rehearsal
@@ -24,13 +25,13 @@ name: On Release
 # A rehearsal likewise only works on a tag whose tree has this file.
 #
 # Target:
-#   registry — both binaries to the MegaETH Artifact Registry (generic repo
-#              megaeth-generic-registry), replacing the former release.yaml /
-#              release-tracing.yaml. The layout is the one deployment reads:
-#              release-info pins <artifact>/<commit>/<profile>/<version> and
-#              the Ansible role downloads exactly that path, so the package
-#              version is the commit SHA and the file sits under
-#              release/vX.Y.Z/ — <binary>/<sha>/release/vX.Y.Z/<binary>.
+#   registry — the kona-validator binary to the MegaETH Artifact Registry
+#              (generic repo megaeth-generic-registry). The layout is the one
+#              deployment reads: release-info pins
+#              <artifact>/<commit>/<profile>/<version> and the Ansible role
+#              downloads exactly that path, so the package version is the
+#              commit SHA and the file sits under release/vX.Y.Z/ —
+#              <binary>/<sha>/release/vX.Y.Z/<binary>.
 #
 # GCP_AUTH_KEY lives in the `release` environment, which admits main,
 # release-v* branches and v* tags with required reviewer approval.
@@ -42,7 +43,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Download and checksum the Release binaries; upload nothing"
+        description: "Download and checksum the Release binary; upload nothing"
         required: false
         type: boolean
         default: true
@@ -72,12 +73,12 @@ jobs:
         run: |
           [[ "$GITHUB_REF_TYPE" == "tag" ]] || { echo "::error::this workflow publishes the run's own ref, which must be a tag (got $GITHUB_REF_TYPE $GITHUB_REF_NAME); dispatch it with --ref vX.Y.Z"; exit 1; }
 
-      - name: Download the Release binaries
+      - name: Download the Release binary
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir target/release \
-            --pattern stateless-validator --pattern debug-trace-server --pattern SHA256SUMS
+            --pattern kona-validator --pattern SHA256SUMS
           cd target/release
           sha256sum --check --strict SHA256SUMS
 
@@ -86,31 +87,17 @@ jobs:
           credentials_json: ${{ secrets.GCP_AUTH_KEY }}
 
       - uses: megaeth-labs/.github/.github/actions/release-upload-artifact@main
-        id: validator
+        id: kona
         with:
-          file: target/release/stateless-validator
+          file: target/release/kona-validator
           kind: artifact-registry
           project: devops-production-464602
           location: asia-northeast1
           repository: megaeth-generic-registry
-          package: stateless-validator
-          version: ${{ github.sha }}
-          path: release/${{ env.TAG }}
-          dry_run: ${{ env.DRY_RUN }}
-
-      - uses: megaeth-labs/.github/.github/actions/release-upload-artifact@main
-        id: dts
-        with:
-          file: target/release/debug-trace-server
-          kind: artifact-registry
-          project: devops-production-464602
-          location: asia-northeast1
-          repository: megaeth-generic-registry
-          package: debug-trace-server
+          package: kona-validator
           version: ${{ github.sha }}
           path: release/${{ env.TAG }}
           dry_run: ${{ env.DRY_RUN }}
 
       - run: |
-          echo "stateless-validator ${{ env.TAG }}: registry=${{ steps.validator.outputs.status }} ${{ steps.validator.outputs.uri }} sha256=${{ steps.validator.outputs.sha256 }}"
-          echo "debug-trace-server  ${{ env.TAG }}: registry=${{ steps.dts.outputs.status }} ${{ steps.dts.outputs.uri }} sha256=${{ steps.dts.outputs.sha256 }}"
+          echo "kona-validator ${{ env.TAG }}: registry=${{ steps.kona.outputs.status }} ${{ steps.kona.outputs.uri }} sha256=${{ steps.kona.outputs.sha256 }}"

@@ -6,14 +6,20 @@ name: Release Settle
 #            notes from the commits since the previous tag and open or update
 #            a reviewed `chore/release-settle-vX.Y.Z` PR onto the release
 #            branch with the changelog entry;
-#   publish  that settle PR was just merged: build both binaries, then create
-#            the annotated tag at the merge commit and the GitHub Release with
-#            the changelog section as notes, and the binaries plus a SHA256SUMS
-#            file as downloads.
+#   publish  that settle PR was just merged: build the kona-validator binary,
+#            then create the annotated tag at the merge commit and the GitHub
+#            Release with the changelog section as notes, and the binary plus a
+#            SHA256SUMS file as downloads.
 # Merging the settle PR is the release decision on a push. Dispatch with
 # `version` to publish a clean release branch (no settle PR needed), or to
 # refresh it when settlement is needed; a blank version refreshes every
 # eligible release branch.
+# A merged `chore/release-candidate-*` PR lands the bump and its changelog
+# entry on the release branch, so that push leaves the branch `clean`: `refresh`
+# writes no settle PR, and publication is the `version` dispatch shape below.
+# Dispatch it on the release branch after the candidate merges.
+# `release-vX.Y.Z-kona-validator` branches are excluded: they belong to
+# `kona-release.yml`, whose version is not plain X.Y.Z.
 #
 # Every write is made by the release GitHub App (mega-gutenberg), which reads
 # MEGA_GUTENBERG_CLIENT_ID and MEGA_GUTENBERG_PK from organization scope, so
@@ -40,7 +46,12 @@ name: Release Settle
 
 on:
   push:
-    branches: ["release-v*"]
+    branches:
+      # The kona line owns `release-vX.Y.Z-kona-validator`: its version is not
+      # plain X.Y.Z, so this workflow skips it and `kona-release.yml` handles
+      # the build, tag and prerelease.
+      - "release-v*"
+      - "!release-v*-kona-validator"
   workflow_dispatch:
     inputs:
       version:
@@ -121,8 +132,8 @@ jobs:
           version_pattern: toml
           changelog_file: CHANGELOG.md
 
-  # The binaries the Release carries, and the ones on-release.yml archives to
-  # the registry. No environment and no release credentials: this compiles the
+  # The binary the Release carries, and the one on-release.yml archives to the
+  # registry. No environment and no release credentials: this compiles the
   # commit being published, before the reviewer is asked to approve it.
   # A dispatch from main runs this job in main's cache scope, so it gets no
   # cache access: the routed commit's build scripts must not be able to write
@@ -133,7 +144,9 @@ jobs:
     cache-mode: none
     if: needs.route.outputs.action == 'publish'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # A full compile with no cache (`cache-mode: none`): the kona stack adds a large
+    # dependency set on top of the workspace, so leave room beyond the default two-binary build.
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
@@ -151,30 +164,22 @@ jobs:
           cache: false
 
       - name: Build
-        run: cargo build --release --locked --bin stateless-validator --bin debug-trace-server
+        run: cargo build --release --locked --features kona --bin kona-validator
 
-      # stateless-validator carries a clap version (`#[clap(version)]`), so
-      # it is a gate: the built binary must report the version being released,
-      # which also catches a release branch / Cargo.toml mismatch.
+      # `kona-validator` carries a clap version (`#[clap(version)]` on the shared
+      # `CommandLineArgs`), so it is a gate: the built binary must report the version being
+      # released, which also catches a release branch / Cargo.toml mismatch. The entry point
+      # hardcodes the command name, so the default `<name> <version>` expectation matches.
       - uses: megaeth-labs/.github/.github/actions/release-verify-version@main
         with:
-          command: target/release/stateless-validator --version
-          version: ${{ needs.route.outputs.version }}
-
-      # debug-trace-server carries a clap version too (added for this gate).
-      # The workspace builds clap without its `help` feature, so `--version`
-      # is the only flag either binary answers; `--help` is an error.
-      - uses: megaeth-labs/.github/.github/actions/release-verify-version@main
-        with:
-          command: target/release/debug-trace-server --version
+          command: target/release/kona-validator --version
           version: ${{ needs.route.outputs.version }}
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-binaries
           path: |
-            target/release/stateless-validator
-            target/release/debug-trace-server
+            target/release/kona-validator
           if-no-files-found: error
           # Must outlive the wait for the reviewer, which GitHub allows to run
           # for 30 days.
@@ -224,5 +229,4 @@ jobs:
           version_pattern: toml
           changelog_file: CHANGELOG.md
           asset_files: |
-            release-binaries/stateless-validator
-            release-binaries/debug-trace-server
+            release-binaries/kona-validator

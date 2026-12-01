@@ -1,28 +1,40 @@
 name: Release Candidate
 
-# Trunk-first release start. Dispatch with a version: the shared action bumps
-# the version file on the default branch, drafts the changelog entry, and
-# opens a candidate PR. When that PR merges, the push to the default branch
-# starts this workflow again: `route` recognises the merged candidate PR and
-# `cut` creates `release-vX.Y.Z` at the merge commit. No tag is created here;
-# see release-settle.
+# Branch-local release start for `feat/support_kona_validator`.
 #
-# To release a commit that is not the tip of the default branch, dispatch with
-# `base_commit` as well: `propose` creates `release-vX.Y.Z` at that commit and
-# aims the candidate PR at it, so that PR never touches the default branch and
-# `route` never selects `cut` for it.
+# The repository's default branch stays `main`, and the kona line uses its own
+# tag/branch namespace so it never enters main's `vX.Y.Z` release space:
+#   tag     vX.Y.Z-kona-validator
+#   branch  release-vX.Y.Z-kona-validator
+# Both match the repo's tag/branch rulesets and the `release` environment's
+# ref policy, while `release_tools.latest-tag` (main's ordering) counts only
+# exact `vX.Y.Z`, so it ignores them.
 #
-# Every write is made by the release GitHub App (mega-gutenberg), which reads
-# MEGA_GUTENBERG_CLIENT_ID and MEGA_GUTENBERG_PK from organization scope, so no
-# job here declares an environment. The decision to release is made by merging
-# the candidate PR, not by a click on the run. `route` is read-only and uses
-# the job token.
+# The shared `release-candidate` and `release-route` actions treat the
+# repository default branch as trunk — the `propose` guard refuses any other
+# ref, `cut` accepts only a candidate PR based on it, and
+# `release_tools.route` only cuts one — so `propose` is implemented here:
 #
-# The candidate PR carries no `compat:` label: the compatibility level is a
-# per-release judgement, so the reviewer adds it, and the required
-# Compatibility Label Check re-runs on `labeled`.
+#   1. cut `release-vX.Y.Z-kona-validator` at the tip of TRUNK (or reuse an
+#      existing branch that does not carry the bump yet);
+#   2. bump the workspace version to X.Y.Z and draft the changelog entry;
+#   3. open `chore/release-candidate-X.Y.Z-kona-validator` against the release
+#      branch (the suffix keeps the branch name out of main's candidate space).
 #
-# Guide: https://github.com/megaeth-labs/.github/blob/main/.github/actions/RELEASE.md
+# Merging that PR pushes the bump onto the release branch, which starts
+# `kona-release.yml`: it builds `kona-validator`, tags `vX.Y.Z-kona-validator`,
+# and publishes a prerelease GitHub Release; `on-release.yml` uploads those
+# assets to the Artifact Registry. `release-settle.yml` skips these branches.
+#
+# The workspace version stays the plain `X.Y.Z` (the changelog heading too), so
+# the shared `release_tools.py` keeps working; only the tag and the branch
+# carry the `-kona-validator` marker.
+#
+# Dispatch it once this file is on TRUNK:
+#   gh workflow run release-candidate.yml --ref feat/support_kona_validator -f version=X.Y.Z
+#
+# Credentials: MEGA_GUTENBERG_CLIENT_ID / MEGA_GUTENBERG_PK at organization
+# scope (see `.github/ci-credentials.md`).
 
 on:
   workflow_dispatch:
@@ -31,29 +43,17 @@ on:
         description: "Version to release (X.Y.Z)"
         required: true
         type: string
-      base_commit:
-        description: "Commit to release (blank: the tip of the default branch)"
-        required: false
-        type: string
-        default: ""
-  push:
-    branches: [main]
 
 permissions:
   contents: read
 
+env:
+  TRUNK: feat/support_kona_validator
+
 jobs:
   propose:
-    if: github.event_name == 'workflow_dispatch'
-    # One proposal at a time: two dispatches would race on the candidate
-    # branch. Job-level, not workflow-level: every push to the default branch
-    # also starts this workflow, and a workflow-wide group would let that
-    # noise evict a queued release run (one pending run per group).
-    # A skipped job holds no slot in a job-level group.
-    concurrency:
-      group: ${{ github.workflow }}-propose
-      cancel-in-progress: false
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
         id: release-token
@@ -68,163 +68,155 @@ jobs:
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ env.TRUNK }}
           fetch-depth: 0
           persist-credentials: false
 
-      # For `bump_command`; picks up rust-toolchain.toml.
+      # release_tools.py keeps the bump, the changelog entry and the generated
+      # notes byte-identical to what release-settle regenerates.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: megaeth-labs/.github
+          path: .shared
+          fetch-depth: 1
+          persist-credentials: false
+
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
         with:
           cache: false
 
-      - uses: megaeth-labs/.github/.github/actions/release-candidate@main
-        with:
-          stage: propose
-          token: ${{ steps.release-token.outputs.token }}
-          version: ${{ inputs.version }}
-          base_commit: ${{ inputs.base_commit }}
-          version_file: Cargo.toml
-          version_pattern: toml
-          changelog_file: CHANGELOG.md
+      - name: Resolve the version and cut the release branch
+        id: guard
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          TOOLS: .shared/.github/actions/release-tools/release_tools.py
+        run: |
+          set -euo pipefail
+          version="$(python3 "$TOOLS" normalize "$INPUT_VERSION")"
+          git fetch --quiet --tags origin
+          latest="$(git tag -l 'v*' | python3 "$TOOLS" latest-tag)"
+          if ! python3 "$TOOLS" is-greater "$version" "$latest"; then
+            echo "::error::$version is not newer than the latest tag ${latest:-<none>}"; exit 1
+          fi
+          tag="v$version-kona-validator"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "::error::tag $tag already exists"; exit 1
+          fi
+          branch="release-v$version-kona-validator"
+          existing="$(git ls-remote --heads origin "refs/heads/$branch" | cut -f1)"
+          if [[ -n "$existing" ]]; then
+            git fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+            base="$existing"
+            actual="$(git show "$base:Cargo.toml" | python3 "$TOOLS" read-file /dev/stdin toml)"
+            if [[ "$actual" == "$version" ]]; then
+              echo "::error::$branch already carries $version: the candidate merged, so it is already being released"; exit 1
+            fi
+            echo "reusing $branch at $base"
+          else
+            base="$(git rev-parse HEAD)"
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/heads/$branch" -f sha="$base" >/dev/null
+            echo "created $branch at $base"
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "branch=$branch"
+            echo "base=$base"
+          } >> "$GITHUB_OUTPUT"
+          # A reused release branch may sit behind TRUNK; the bump, the
+          # changelog and the candidate commit must all start from `base`.
+          git checkout --quiet --detach "$base"
+
+      - name: Bump the workspace version
+        id: bump
+        env:
+          VERSION: ${{ steps.guard.outputs.version }}
+          TOOLS: .shared/.github/actions/release-tools/release_tools.py
+        run: |
+          set -euo pipefail
+          old="$(python3 "$TOOLS" bump-file Cargo.toml toml "$VERSION")"
+          echo "Cargo.toml: $old -> $VERSION"
           # Cargo.lock carries the workspace crate versions too.
-          bump_command: cargo update --workspace
-          # Every megaeth-labs git dependency (algebra, salt, mega-evm) is public,
-          # so the read-only job token resolves them.
-          dependency_token: ${{ github.token }}
+          cargo update --workspace
+          echo "old=$old" >> "$GITHUB_OUTPUT"
 
-  # Only trunk candidates follow trunk pushes; base_commit candidates belong
-  # to their release branch and must never pick up changes from trunk.
-  refresh-candidates:
-    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
-    runs-on: ubuntu-latest
-    permissions:
-      pull-requests: read
-    outputs:
-      prs: ${{ steps.candidates.outputs.prs }}
-    steps:
-      - id: candidates
+      - name: Draft the changelog entry
         env:
-          GH_TOKEN: ${{ github.token }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          VERSION: ${{ steps.guard.outputs.version }}
+          TOOLS: .shared/.github/actions/release-tools/release_tools.py
         run: |
-          prs="$(gh api --method GET --paginate \
-            "repos/$GITHUB_REPOSITORY/pulls" \
-            -f state=open -f base="$DEFAULT_BRANCH" -f per_page=100 \
-            | jq -cs '[.[][] | select(.head.ref | startswith("chore/release-candidate-")) | select(.head.repo.full_name == .base.repo.full_name) | .number]')"
-          echo "prs=$(jq -c . <<< "$prs")" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          latest="$(git tag -l 'v*' | python3 "$TOOLS" latest-tag)"
+          if [[ -n "$latest" ]] && git show "$latest:CHANGELOG.md" > "$RUNNER_TEMP/changelog-$latest.md" 2>/dev/null; then
+            copied="$(python3 "$TOOLS" changelog-copy "$RUNNER_TEMP/changelog-$latest.md" CHANGELOG.md "$latest")"
+            echo "previous release entry ($latest): $copied"
+          fi
+          range="HEAD"
+          [[ -n "$latest" ]] && range="$latest..HEAD"
+          notes="$RUNNER_TEMP/release-notes-v$VERSION.md"
+          git log --no-merges --format='%H%x09%s' "$range" \
+            | python3 "$TOOLS" notes "$GITHUB_REPOSITORY" "$VERSION" "" > "$notes"
+          echo "changelog v$VERSION: $(python3 "$TOOLS" changelog-insert CHANGELOG.md "$VERSION" "$notes")"
 
-  refresh:
-    needs: refresh-candidates
-    if: needs.refresh-candidates.outputs.prs != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        pr: ${{ fromJSON(needs.refresh-candidates.outputs.prs) }}
-    concurrency:
-      group: ${{ github.workflow }}-refresh-${{ matrix.pr }}
-      cancel-in-progress: false
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-    steps:
-      # Recheck after queueing: a candidate may have closed or changed base
-      # while another refresh held its concurrency slot.
-      - id: candidate
+      - name: Push the candidate branch
         env:
-          GH_TOKEN: ${{ github.token }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          PR_NUMBER: ${{ matrix.pr }}
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          TOKEN: ${{ steps.release-token.outputs.token }}
+          VERSION: ${{ steps.guard.outputs.version }}
         run: |
-          version="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
-            --jq 'select(.state == "open") | select(.base.ref == env.DEFAULT_BRANCH) | select(.head.repo.full_name == .base.repo.full_name) | .head.ref | select(startswith("chore/release-candidate-")) | ltrimstr("chore/release-candidate-")')"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          head="chore/release-candidate-$VERSION-kona-validator"
+          git checkout --quiet -B "$head"
+          git config user.name "mega-gutenberg[bot]"
+          git config user.email "348780249+mega-gutenberg[bot]@users.noreply.github.com"
+          # Only the version bump and its lockfile/changelog follow it: `.shared`
+          # is a checkout nested in the workspace and must not be committed.
+          for file in Cargo.toml Cargo.lock CHANGELOG.md; do
+            if [[ -e "$file" ]]; then git add -- "$file"; fi
+          done
+          if git diff --cached --quiet; then
+            echo "::error::nothing to propose for v$VERSION (Cargo.toml and CHANGELOG.md are already current)"; exit 1
+          fi
+          git commit --quiet -m "chore(release): candidate v$VERSION"
+          # Supersede an earlier attempt: close its PR and replace the ref as a
+          # new ref. Never force-push, so a ruleset banning it cannot block this.
+          while read -r number; do
+            [[ -n "$number" ]] || continue
+            gh pr close "$number" --comment "Superseded by a fresh candidate for v$VERSION." >/dev/null
+          done < <(gh pr list --head "$head" --state open --json number --jq '.[].number')
+          if git ls-remote --exit-code --heads origin "refs/heads/$head" >/dev/null; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$head" >/dev/null
+          fi
+          git config --local "http.https://github.com/.extraheader" \
+            "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git push --quiet origin "HEAD:refs/heads/$head"
+          git config --local --unset "http.https://github.com/.extraheader"
+          echo "pushed $head"
 
-      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
-        if: steps.candidate.outputs.version != ''
-        id: release-token
-        with:
-          client-id: ${{ vars.MEGA_GUTENBERG_CLIENT_ID }}
-          private-key: ${{ secrets.MEGA_GUTENBERG_PK }}
-          owner: megaeth-labs
-          repositories: stateless-validator
-          permission-contents: write
-          permission-pull-requests: write
-          permission-workflows: write
-
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        if: steps.candidate.outputs.version != ''
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: megaeth-labs/.github/.github/actions/release-candidate@main
-        if: steps.candidate.outputs.version != ''
-        with:
-          stage: refresh
-          token: ${{ steps.release-token.outputs.token }}
-          version: ${{ steps.candidate.outputs.version }}
-          pr_number: ${{ matrix.pr }}
-          version_file: Cargo.toml
-          version_pattern: toml
-          changelog_file: CHANGELOG.md
-
-  # Read-only: decides from the pushed commit whether it is a merged candidate
-  # PR that targeted the default branch. One proposed with `base_commit` merges
-  # into the release branch propose already cut, and routes to nothing here.
-  route:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      action: ${{ steps.route.outputs.action }}
-      commit: ${{ steps.route.outputs.commit }}
-      pr_number: ${{ steps.route.outputs.pr_number }}
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - id: route
-        uses: megaeth-labs/.github/.github/actions/release-route@main
-        with:
-          kind: candidate
-          version_file: Cargo.toml
-          version_pattern: toml
-
-  cut:
-    needs: route
-    if: needs.route.outputs.action == 'cut'
-    # One cut at a time, never cancelled: a push does not refire.
-    # Job-level for the reason given on `propose`.
-    concurrency:
-      group: ${{ github.workflow }}-cut
-      cancel-in-progress: false
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
-        id: release-token
-        with:
-          client-id: ${{ vars.MEGA_GUTENBERG_CLIENT_ID }}
-          private-key: ${{ secrets.MEGA_GUTENBERG_PK }}
-          owner: megaeth-labs
-          repositories: stateless-validator
-          permission-contents: write
-          permission-pull-requests: read
-          permission-workflows: write
-
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: megaeth-labs/.github/.github/actions/release-candidate@main
-        with:
-          stage: cut
-          token: ${{ steps.release-token.outputs.token }}
-          commit: ${{ needs.route.outputs.commit }}
-          pr_number: ${{ needs.route.outputs.pr_number }}
-          version_file: Cargo.toml
-          version_pattern: toml
+      - name: Open the candidate PR
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          VERSION: ${{ steps.guard.outputs.version }}
+          TAG: ${{ steps.guard.outputs.tag }}
+          BRANCH: ${{ steps.guard.outputs.branch }}
+          BASE: ${{ steps.guard.outputs.base }}
+          OLD: ${{ steps.bump.outputs.old }}
+        run: |
+          set -euo pipefail
+          head="chore/release-candidate-$VERSION-kona-validator"
+          body="$RUNNER_TEMP/candidate-pr-body.md"
+          {
+            echo "Release candidate **$TAG** (base version \`$VERSION\`, was $OLD)."
+            echo
+            echo "Based on \`$BRANCH\` at \`$BASE\` (cut from \`$TRUNK\`); merging this PR puts the"
+            echo "version bump and the changelog entry on \`$BRANCH\`, and starts \`kona-release\`:"
+            echo "it builds \`kona-validator\`, tags \`$TAG\`, and publishes a prerelease GitHub"
+            echo "Release; \`on-release\` uploads the binary to the Artifact Registry. This PR"
+            echo "creates no tag."
+            echo
+            echo "<!-- release-candidate: v$VERSION -->"
+          } > "$body"
+          gh pr create --base "$BRANCH" --head "$head" \
+            --title "chore(release): candidate v$VERSION" --body-file "$body"

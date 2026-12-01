@@ -1,15 +1,17 @@
 # CI credentials
 
-Build, lint, no-std, and coverage jobs check out this repository with the job's `GITHUB_TOKEN` and `persist-credentials: false`.
+Build, lint, and coverage jobs check out this repository with the job's `GITHUB_TOKEN` and `persist-credentials: false`.
 The Git dependencies in the current lockfile are public; Cargo does not need a PAT or an App token.
 
 | Configuration | Scope | Consumer |
 | --- | --- | --- |
-| `MEGA_MAXWELL_CLIENT_ID` variable | Organization | Release candidate, settle, publish, and PR review App tokens |
-| `MEGA_MAXWELL_PK` secret | Organization | Same App-token jobs |
+| `MEGA_GUTENBERG_CLIENT_ID` variable | Organization | Release candidate, settle, publish, and kona release App tokens |
+| `MEGA_GUTENBERG_PK` secret | Organization | Same App-token jobs |
+| `MEGA_MAXWELL_CLIENT_ID` variable | Organization | PR review App token |
+| `MEGA_MAXWELL_PK` secret | Organization | Same App-token job |
 | `CLAUDE_CODE_OAUTH_TOKEN` secret | Organization | Claude workflows |
 | `CODECOV_TOKEN` secret | Repository | Coverage report upload |
-| `GCP_AUTH_KEY` secret | `publish` environment | Release binary upload to Artifact Registry |
+| `GCP_AUTH_KEY` secret | `release` environment | Release binary upload to Artifact Registry |
 
 Claude jobs rely on the [pinned action's credential replacement](https://github.com/anthropics/claude-code-action/blob/5ef2e550a465a721f4f45e4a7d3c340c873e1dcc/src/github/operations/git-config.ts), which removes checkout's authorization header and configures Git with the action's own token before Claude starts.
 In `interactive`, that write token remains in the origin URL in `.git/config` while `Bash(cargo:*)` is allowed, so a build script or proc-macro from a PR branch could read it; `persist-credentials: false` alone would not remove this risk.
