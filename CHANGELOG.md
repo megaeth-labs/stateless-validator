@@ -18,6 +18,7 @@ Fix wording in the release candidate PR while it is open, or, after it merges, b
 
 ### Refactoring
 
+- resolve deslop-please architecture lints across workspace ([#252](https://github.com/megaeth-labs/stateless-validator/pull/252))
 - harden kona validator — feature-gated in bin, single-execution design (`968bef2fe4`)
 - abstract the executor behind a pluggable BlockValidator trait (`aed4b7f8dc`)
 
@@ -26,6 +27,7 @@ Fix wording in the release candidate PR while it is open, or, after it merges, b
 - include mega-block-certifier in the private dependency tokens ([#256](https://github.com/megaeth-labs/stateless-validator/pull/256))
 - fix private mega-kona auth and fold the kona release into on-release ([#255](https://github.com/megaeth-labs/stateless-validator/pull/255))
 - release: kona-validator prereleases on a separate tag namespace ([#254](https://github.com/megaeth-labs/stateless-validator/pull/254))
+- enforce deslop-please architecture lints ([#253](https://github.com/megaeth-labs/stateless-validator/pull/253))
 
 ### Chores
 
