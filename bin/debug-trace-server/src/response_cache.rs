@@ -195,14 +195,14 @@ pub enum RequestShape {
     Cacheable(ResponseVariant),
     /// Valid but must bypass the cache (read and write); carries its metrics label.
     Bypass(&'static str),
-    /// A config-reading builtin (call/prestate/flatCall) with a type-malformed
-    /// `tracerConfig`: the request must be rejected before executing. The label is the
-    /// tracer's own shape label.
+    /// A config-reading builtin (`callTracer`/`prestateTracer`/`flatCallTracer`/`muxTracer`)
+    /// with an invalid `tracerConfig`: the request must be rejected before executing. The label
+    /// is the tracer's own shape label.
     InvalidTracerConfig {
-        /// Shape label of the tracer whose config failed to parse.
+        /// Shape label of the tracer whose config failed to parse or validate.
         label: &'static str,
-        /// The deserialization failure.
-        error: serde_json::Error,
+        /// The parsing or validation failure.
+        error: String,
     },
     /// A builtin tracer this server does not implement: the request must be rejected
     /// before any block data is fetched or executed.
@@ -262,7 +262,26 @@ impl RequestShape {
                 }
                 // Exhaustive on purpose: a future alloy builtin variant must make an
                 // explicit cache-whitelist decision here instead of silently bypassing.
-                GethDebugBuiltInTracerType::MuxTracer => Self::Bypass("mux_tracer"),
+                // Validate `muxTracer` sub-tracers upfront so non-builtin/JS sub-tracers,
+                // nested `muxTracer`, `erc7562Tracer`, and malformed sub-configs fail with
+                // `-32602` before any block fetch or worker execution.
+                GethDebugBuiltInTracerType::MuxTracer => {
+                    match opts.tracer_config.clone().into_mux_config() {
+                        Ok(config) => {
+                            match revm_inspectors::tracing::MuxInspector::try_from_config(config) {
+                                Ok(_) => Self::Bypass("mux_tracer"),
+                                Err(error) => Self::InvalidTracerConfig {
+                                    label: "mux_tracer",
+                                    error: error.to_string(),
+                                },
+                            }
+                        }
+                        Err(error) => Self::InvalidTracerConfig {
+                            label: "mux_tracer",
+                            error: error.to_string(),
+                        },
+                    }
+                }
                 GethDebugBuiltInTracerType::Erc7562Tracer => {
                     Self::Unsupported { label: "erc7562_tracer" }
                 }
@@ -282,7 +301,7 @@ impl RequestShape {
     ) -> Self {
         match parse(opts.tracer_config.clone()) {
             Ok(config) => Self::Cacheable(wrap(config)),
-            Err(error) => Self::InvalidTracerConfig { label, error },
+            Err(error) => Self::InvalidTracerConfig { label, error: error.to_string() },
         }
     }
 
@@ -673,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_rejects_js_and_bypasses_mux() {
+    fn classify_rejects_js_and_validates_mux() {
         let js = GethDebugTracingOptions {
             tracer: Some(GethDebugTracerType::JsTracer("{fault: () => {}}".to_string())),
             ..Default::default()
@@ -683,8 +702,35 @@ mod tests {
             RequestShape::Unsupported { label: "js_tracer" }
         ));
 
-        let mux = builtin_opts(GethDebugBuiltInTracerType::MuxTracer);
-        assert!(matches!(RequestShape::classify(&mux), RequestShape::Bypass("mux_tracer")));
+        let valid_mux =
+            with_config(GethDebugBuiltInTracerType::MuxTracer, json!({"callTracer": {}}));
+        assert!(matches!(RequestShape::classify(&valid_mux), RequestShape::Bypass("mux_tracer")));
+
+        // Custom JS sub-tracer key inside `muxTracer` must be rejected upfront.
+        let mux_with_js =
+            with_config(GethDebugBuiltInTracerType::MuxTracer, json!({"{fault: () => {}}": {}}));
+        assert!(matches!(
+            RequestShape::classify(&mux_with_js),
+            RequestShape::InvalidTracerConfig { label: "mux_tracer", .. }
+        ));
+
+        // Nested `muxTracer` inside `muxTracer` must be rejected upfront.
+        let nested_mux = with_config(
+            GethDebugBuiltInTracerType::MuxTracer,
+            json!({"muxTracer": {"callTracer": {}}}),
+        );
+        assert!(matches!(
+            RequestShape::classify(&nested_mux),
+            RequestShape::InvalidTracerConfig { label: "mux_tracer", .. }
+        ));
+
+        // Unsupported `erc7562Tracer` inside `muxTracer` must be rejected upfront.
+        let mux_with_erc7562 =
+            with_config(GethDebugBuiltInTracerType::MuxTracer, json!({"erc7562Tracer": {}}));
+        assert!(matches!(
+            RequestShape::classify(&mux_with_erc7562),
+            RequestShape::InvalidTracerConfig { label: "mux_tracer", .. }
+        ));
     }
 
     /// The reviewer's blocking case: `tracerConfig` must not be able to mint unlimited
@@ -796,7 +842,7 @@ mod tests {
             builtin_opts(GethDebugBuiltInTracerType::FourByteTracer),
             builtin_opts(GethDebugBuiltInTracerType::NoopTracer),
             builtin_opts(GethDebugBuiltInTracerType::FlatCallTracer),
-            builtin_opts(GethDebugBuiltInTracerType::MuxTracer),
+            with_config(GethDebugBuiltInTracerType::MuxTracer, json!({"callTracer": {}})),
             GethDebugTracingOptions {
                 tracer: Some(GethDebugTracerType::JsTracer("{}".to_string())),
                 ..Default::default()

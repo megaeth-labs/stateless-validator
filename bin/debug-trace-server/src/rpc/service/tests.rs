@@ -221,17 +221,17 @@ fn test_context(
     RpcContext::new(provider, Arc::new(chain_spec), response_cache, None, trace_pool, usize::MAX)
 }
 
-/// An over-limit body is discarded and counted, not returned.
+/// An over-limit body is aborted incrementally during serialization and not returned.
 #[test]
 fn oversized_response_is_discarded() {
     let body = serde_json::json!({ "trace": "x".repeat(4096) });
     let serialized = RawJson::try_new(&body).expect("serialize").byte_len();
 
-    let ok = serialize_trace_output(&body, METHOD_DEBUG_TRACE_TRANSACTION, serialized)
+    let ok = serialize_bounded(&body, METHOD_DEBUG_TRACE_TRANSACTION, serialized)
         .expect("exactly at the limit is allowed");
     assert_eq!(ok.byte_len(), serialized);
 
-    let err = serialize_trace_output(&body, METHOD_DEBUG_TRACE_TRANSACTION, serialized - 1)
+    let err = serialize_bounded(&body, METHOD_DEBUG_TRACE_TRANSACTION, serialized - 1)
         .expect_err("one byte over is refused");
     assert!(matches!(err, TraceError::Request(_)), "oversized must be request-attributable");
     let msg = err.to_string();
@@ -248,7 +248,11 @@ fn oversized_response_is_discarded() {
 fn oversized_block_trace_is_request_attributable() {
     let data = crate::data_provider::test_support::fixture_block_data();
     let body = serde_json::json!({ "trace": "x".repeat(4096) });
-    let err = compute_block_trace(&data, METHOD_TRACE_BLOCK, 16, || Ok(body))
+    let ctx = TraceExecutionContext::new(
+        crate::tracing_executor::TraceLimits::default(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let err = compute_block_trace(&data, METHOD_TRACE_BLOCK, 16, ctx, |_ctx| Ok(body))
         .expect_err("over the limit");
     assert!(
         matches!(err, TraceError::Request(_)),
@@ -335,7 +339,7 @@ async fn permit_wait_past_the_budget_is_refused_not_timed_out() {
 
 /// Only the memory-hungry shapes pay the heavy sub-cap.
 #[test]
-fn heavy_shapes_are_the_ones_that_can_exhaust_memory() {
+fn heavy_shapes_pay_the_heavy_sub_cap() {
     use alloy_rpc_types_trace::geth::{
         GethDebugBuiltInTracerType, GethDebugTracerType, GethDefaultTracingOptions,
     };
@@ -359,7 +363,7 @@ fn heavy_shapes_are_the_ones_that_can_exhaust_memory() {
     assert_eq!(
         weight_of(&builtin(GethDebugBuiltInTracerType::PreStateTracer)),
         TraceWeight::Heavy,
-        "a prestate trace over a large block is the shape that has OOM-killed this server"
+        "prestate traces can produce large outputs on big blocks"
     );
     // A struct-logger request with non-default flags bypasses the cache, so its size is
     // bounded by nothing we can see up front.
@@ -391,27 +395,24 @@ async fn entries_left_after_failed_trace(
     chain_spec: ChainSpec,
     data: BlockData,
     opts: Option<GethDebugTracingOptions>,
+    max_response_size: usize,
 ) -> u64 {
     use crate::block_data_cache::BlockDataCache;
 
     let cache = Arc::new(BlockDataCache::new(64 * 1024 * 1024));
     let hash = data.block.header.hash;
     cache.insert(hash, Arc::new(data));
-    let ctx = test_context(Some(Arc::clone(&cache)), None, chain_spec);
+    let mut ctx = test_context(Some(Arc::clone(&cache)), None, chain_spec);
+    ctx.max_response_size = max_response_size;
     ctx.trace_block_by_hash(hash, opts).await.unwrap_err();
     cache.stats().entry_count
 }
 
 /// The eviction rule at `trace_failure_to_rpc_err`: a data-attributable failure (a
 /// witness that cannot replay the block) drops the cached block data, while a
-/// request-attributable one (a mux tracer config that fails to parse) must not —
-/// mux/JS shapes bypass the response cache, so evicting on them would let any client
-/// drop hot entries at will.
+/// request-attributable one (an oversized response) must not.
 #[tokio::test]
 async fn trace_failure_evicts_block_data_only_for_data_errors() {
-    use alloy_rpc_types_trace::geth::{
-        GethDebugBuiltInTracerType, GethDebugTracerConfig, GethDebugTracerType,
-    };
     use stateless_test_utils::fixtures::TestFixtures;
 
     use crate::{
@@ -423,20 +424,15 @@ async fn trace_failure_evicts_block_data_only_for_data_errors() {
         TestFixtures::synthetic_shared().load_genesis().expect("fixture genesis"),
     );
 
-    // Request-attributable: healthy cached data plus an unparsable mux config.
-    let opts = GethDebugTracingOptions {
-        tracer: Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::MuxTracer)),
-        tracer_config: GethDebugTracerConfig(serde_json::json!({"bogusTracer": {}})),
-        ..Default::default()
-    };
+    // Request-attributable: healthy cached data whose serialized trace exceeds max_response_size.
     let left =
-        entries_left_after_failed_trace(chain_spec.clone(), fixture_block_data(), Some(opts)).await;
+        entries_left_after_failed_trace(chain_spec.clone(), fixture_block_data(), None, 16).await;
     assert_eq!(left, 1, "a request error must not evict");
 
     // Data-attributable: the same block cached with a witness that cannot replay it.
     let mut data = fixture_block_data();
     data.witness = empty_light_witness().into();
-    let left = entries_left_after_failed_trace(chain_spec, data, None).await;
+    let left = entries_left_after_failed_trace(chain_spec, data, None, usize::MAX).await;
     assert_eq!(left, 0, "a data error must evict the poisoned entry");
 }
 
@@ -889,5 +885,117 @@ async fn client_trace_timeout_is_validated_and_clamped_to_server_max() {
         started.elapsed() < Duration::from_secs(2),
         "shorter client timeout must abort promptly, elapsed {:?}",
         started.elapsed()
+    );
+}
+
+/// Invalid `muxTracer` sub-tracers (JS sub-tracer keys, nested `muxTracer`, or unsupported
+/// sub-tracers) are rejected early at the RPC boundary with `-32602` before any upstream fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mux_tracer_with_invalid_sub_tracers_is_rejected_before_fetch() {
+    let ctx = test_context(None, None, ChainSpec::default());
+    let cases = [
+        serde_json::json!({"tracer": "muxTracer", "tracerConfig": {"{fault: () => {}}": {}}}),
+        serde_json::json!({"tracer": "muxTracer", "tracerConfig": {"muxTracer": {"callTracer": {}}}}),
+        serde_json::json!({"tracer": "muxTracer", "tracerConfig": {"erc7562Tracer": {}}}),
+    ];
+
+    for raw in cases {
+        let opts: GethDebugTracingOptions = serde_json::from_value(raw).unwrap();
+        let started = Instant::now();
+        let err = ctx
+            .trace_block_by_hash(B256::from([0x55; 32]), Some(opts.clone()))
+            .await
+            .expect_err("invalid muxTracer config must be rejected before fetch");
+        assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let err = ctx
+            .trace_transaction(B256::from([0x66; 32]), Some(opts))
+            .await
+            .expect_err("invalid muxTracer config must be rejected on traceTransaction");
+        assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
+    }
+}
+
+/// A failing single-flight `debug_traceTransaction` (e.g., aborting on a call-frame cap) still
+/// attributes the blocking worker's CPU nanoseconds back to the request task's off-thread CPU
+/// sink.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_flight_trace_failure_preserves_off_thread_cpu_attribution() {
+    use alloy_rpc_types_eth::BlockTransactions;
+    use alloy_rpc_types_trace::geth::{GethDebugBuiltInTracerType, GethDebugTracerType};
+    use op_alloy_network::TransactionResponse;
+    use stateless_common::{RpcClient, RpcClientConfig};
+    use stateless_test_utils::mock_rpc::serve;
+
+    use crate::{
+        block_data_cache::BlockDataCache,
+        data_provider::{
+            DEFAULT_WITNESS_TIMEOUT_SECS, WitnessFetchConfig, test_support::noop_contract_cache,
+        },
+        tracing_executor::{
+            TraceLimits,
+            tests::{synthetic_block_with_bytecode, wide_calls_bytecode},
+        },
+    };
+
+    let (chain_spec, data) = synthetic_block_with_bytecode(wide_calls_bytecode(200), 5_000_000);
+    let block_hash = data.block.header.hash;
+    let BlockTransactions::Full(ref txs) = data.block.transactions else {
+        panic!("expected full transactions");
+    };
+    let target_idx = txs.len() - 1;
+    let mut target_tx = txs[target_idx].clone();
+    target_tx.transaction_index = Some(target_idx as u64);
+    let tx_hash = target_tx.inner.tx_hash();
+
+    let (_rpc_handle, rpc_url) = serve(target_tx, |module| {
+        module
+            .register_method("eth_getTransactionByHash", |_params, tx, _| {
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(tx.clone())
+            })
+            .unwrap();
+    })
+    .await;
+
+    let rpc_client = Arc::new(
+        RpcClient::new_with_config(
+            &[rpc_url.as_str()],
+            &[rpc_url.as_str()],
+            RpcClientConfig::trace_server(),
+            None,
+        )
+        .unwrap(),
+    );
+    let block_cache = Arc::new(BlockDataCache::new(64 * 1024 * 1024));
+    block_cache.insert(block_hash, Arc::new(data));
+    let provider = Arc::new(DataProvider::new(
+        rpc_client,
+        None,
+        Some(block_cache),
+        noop_contract_cache(),
+        WitnessFetchConfig::with_defaults(DEFAULT_WITNESS_TIMEOUT_SECS),
+        Duration::from_secs(5),
+        1024,
+    ));
+    let trace_pool =
+        TracePool::new(1, TraceLimits { max_call_frames: 20, ..TraceLimits::default() }).unwrap();
+    let ctx = RpcContext::new(provider, Arc::new(chain_spec), None, None, trace_pool, usize::MAX);
+
+    let call_opts = Some(GethDebugTracingOptions {
+        tracer: Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer)),
+        ..Default::default()
+    });
+    let cpu_sink = Arc::new(AtomicU64::new(0));
+    let err = crate::middleware::timing::scope_off_thread_cpu(
+        Arc::clone(&cpu_sink),
+        ctx.trace_transaction(tx_hash, call_opts),
+    )
+    .await
+    .expect_err("tight call-frame cap must abort the single-flight tx trace");
+    assert!(err.message().contains("call frame limit"), "got: {}", err.message());
+    assert!(
+        cpu_sink.load(Ordering::Relaxed) > 0,
+        "failing single-flight trace must still attribute worker CPU nanoseconds"
     );
 }

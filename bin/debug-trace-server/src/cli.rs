@@ -16,7 +16,8 @@ use crate::{
     rpc::{admission, middleware as rpc_middleware},
     tracing_executor::{
         DEFAULT_TRACE_MAX_CALL_FRAMES, DEFAULT_TRACE_MAX_LOGS, DEFAULT_TRACE_MAX_STRUCT_LOG_BYTES,
-        DEFAULT_TRACE_TIMEOUT_SECS, TraceLimits, default_trace_max_concurrent,
+        DEFAULT_TRACE_TIMEOUT_SECS, MAX_TRACE_CONCURRENT, MAX_TRACE_TIMEOUT_SECS, TraceLimits,
+        default_trace_max_concurrent,
     },
 };
 
@@ -227,25 +228,25 @@ pub(crate) struct Args {
     pub(crate) max_batch_response_size: u64,
 
     /// Maximum concurrent blocking EVM trace executions on the dedicated trace worker pool.
-    /// Defaults to the host's available CPU parallelism.
+    /// Defaults to the host's available CPU parallelism (capped at 4096).
     #[clap(
         long,
         env = "DEBUG_TRACE_SERVER_TRACE_MAX_CONCURRENT",
-        value_parser = clap::value_parser!(u64).range(1..),
+        value_parser = clap::value_parser!(u64).range(1..=MAX_TRACE_CONCURRENT),
     )]
     pub(crate) trace_max_concurrent: Option<u64>,
 
-    /// Per-request wall-clock timeout for EVM trace execution in seconds (including worker
-    /// queue wait).
+    /// Per-request wall-clock timeout for EVM trace execution in seconds (measured from request
+    /// start, including block fetch and trace worker queue wait; capped at 86400).
     #[clap(
         long,
         env = "DEBUG_TRACE_SERVER_TRACE_TIMEOUT_SECS",
         default_value_t = DEFAULT_TRACE_TIMEOUT_SECS,
-        value_parser = clap::value_parser!(u64).range(1..),
+        value_parser = clap::value_parser!(u64).range(1..=MAX_TRACE_TIMEOUT_SECS),
     )]
     pub(crate) trace_timeout_secs: u64,
 
-    /// Maximum call/create frames recorded per trace request.
+    /// Maximum call/create frames recorded per transaction.
     #[clap(
         long,
         env = "DEBUG_TRACE_SERVER_TRACE_MAX_CALL_FRAMES",
@@ -254,7 +255,7 @@ pub(crate) struct Args {
     )]
     pub(crate) trace_max_call_frames: u64,
 
-    /// Maximum EVM log entries recorded per trace request.
+    /// Maximum EVM log entries recorded per transaction.
     #[clap(
         long,
         env = "DEBUG_TRACE_SERVER_TRACE_MAX_LOGS",
@@ -1628,6 +1629,19 @@ mod tests {
         assert!(
             validate_args(&parse_args(&["--trace-max-struct-log-bytes", "0"])).is_err(),
             "zero struct-log byte budget must be rejected"
+        );
+        // Upper bounds are enforced for thread-pool size and timeout duration.
+        let over_concurrent = (MAX_TRACE_CONCURRENT + 1).to_string();
+        assert!(
+            Args::try_parse_from(base.iter().chain(&["--trace-max-concurrent", &over_concurrent]))
+                .is_err(),
+            "--trace-max-concurrent above ceiling must be rejected"
+        );
+        let over_timeout = (MAX_TRACE_TIMEOUT_SECS + 1).to_string();
+        assert!(
+            Args::try_parse_from(base.iter().chain(&["--trace-timeout-secs", &over_timeout]))
+                .is_err(),
+            "--trace-timeout-secs above ceiling must be rejected"
         );
 
         let via_env = stateless_test_utils::env::with_env_var(

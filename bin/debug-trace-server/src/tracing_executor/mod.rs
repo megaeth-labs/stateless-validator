@@ -6,9 +6,9 @@
 //! # Architecture
 //! The tracing executor uses a witness-backed database to replay transactions
 //! without requiring access to the full state database. Every tracer runs inside a
-//! [`GuardInspector`] enforcing per-request call-frame, log, struct-log byte, deadline,
-//! and cancellation bounds, and RPC handlers dispatch tracing onto [`TracePool`] so
-//! synchronous EVM execution stays off the async runtime.
+//! [`GuardInspector`] enforcing per-transaction call-frame and log bounds plus per-request
+//! struct-log byte, deadline, and cancellation bounds, and RPC handlers dispatch tracing onto
+//! [`TracePool`] so synchronous EVM execution stays off the async runtime.
 //!
 //! # Supported Tracer Types
 //! ## Geth-style (debug_* methods)
@@ -64,10 +64,10 @@ use self::guard::GuardInspector;
 pub use self::{
     guard::{
         DEFAULT_TRACE_MAX_CALL_FRAMES, DEFAULT_TRACE_MAX_LOGS, DEFAULT_TRACE_MAX_STRUCT_LOG_BYTES,
-        DEFAULT_TRACE_TIMEOUT_SECS, TraceAbort, TraceExecutionContext, TraceLimits,
-        parse_trace_timeout,
+        DEFAULT_TRACE_TIMEOUT_SECS, MAX_TRACE_TIMEOUT_SECS, TraceAbort, TraceExecutionContext,
+        TraceLimits, parse_trace_timeout, safe_deadline,
     },
-    pool::{TracePool, default_trace_max_concurrent},
+    pool::{MAX_TRACE_CONCURRENT, TracePool, default_trace_max_concurrent},
 };
 
 /// Returns distinct contract code hashes referenced by the witness, sorted for stable ordering.
@@ -154,9 +154,10 @@ fn tx_info_at(block: &Block<OpTransaction>, tx: &OpTransaction, index: usize) ->
 
 /// Why a trace failed — the discriminant the RPC layer keys cache hygiene off.
 ///
-/// Only [`Self::Data`] may evict the block's entry from the block-data cache: the block's
-/// witness/env failed to replay, so the cached data itself is bad and must be refetched.
-/// [`Self::Request`] and [`Self::Aborted`] say nothing about the block's data and never evict.
+/// [`Self::Data`] and [`Self::Panic`] may evict the block's entry from the block-data cache:
+/// the block's witness/env failed to replay or tripped an unexpected panic, so the cached data
+/// cannot be assumed healthy. [`Self::Request`] and [`Self::Aborted`] say nothing about the
+/// block's data and never evict.
 #[derive(Debug, thiserror::Error)]
 pub enum TraceError {
     /// The request is at fault; the block data is fine.
@@ -168,6 +169,9 @@ pub enum TraceError {
     /// The block's data failed to replay (bad or incomplete witness, env mismatch).
     #[error(transparent)]
     Data(#[from] ValidationError),
+    /// The blocking trace worker panicked or exited unexpectedly.
+    #[error("trace worker panicked: {0}")]
+    Panic(String),
 }
 
 /// Request-attributable error: tracer config parsing, inspector construction, or tracer
@@ -283,6 +287,7 @@ macro_rules! run_guarded_tx {
 /// Extracts the traced transaction's frame from the executor's guarded `TracingInspector`.
 macro_rules! extract_trace_frame {
     ($executor:ident, $tracer:expr, $result_and_state:expr, $tx_gas_limit:expr, $info:expr) => {{
+        $executor.inspector_mut().check_before_tx()?;
         let result_and_state = &$result_and_state;
         match $tracer {
             TracerKind::Call(call_config) => {
@@ -318,8 +323,9 @@ macro_rules! extract_trace_frame {
                 }
             }
             TracerKind::FlatCall(_) => {
-                // Take the inner inspector via `replace_inner` so cumulative guard counters
-                // carry across block transactions while the per-tx storage map resets.
+                // Take the inner inspector via `replace_inner` so per-tx counters and storage
+                // tracking reset while request-level deadline, cancellation, and struct-log
+                // byte budgets carry across block transactions.
                 let frame: alloy_rpc_types_trace::geth::call::FlatCallFrame = $executor
                     .inspector_mut()
                     .replace_inner($tracer.create_inspector())
@@ -473,6 +479,7 @@ pub fn trace_block(
                         trace!(tx_index = index, tx_hash = %tx_hash, "Tracing transaction");
 
                         let outcome = run_guarded_tx!(executor, recovered_tx, index, tx_hash);
+                        executor.inspector_mut().check_before_tx()?;
                         let frame = FourByteFrame::from(executor.inspector().inner());
                         let _ =
                             executor.inspector_mut().replace_inner(FourByteInspector::default());
@@ -500,6 +507,7 @@ pub fn trace_block(
                         trace!(tx_index = index, tx_hash = %tx_hash, "Tracing transaction");
 
                         let outcome = run_guarded_tx!(executor, recovered_tx, index, tx_hash);
+                        executor.inspector_mut().check_before_tx()?;
                         let result_and_state = outcome.inner.result_and_state;
 
                         let mux_result = {
@@ -605,6 +613,7 @@ pub fn trace_transaction(
 
                     executor.inspector_mut().activate();
                     let _ = run_guarded_tx!(executor, recovered_target, tx_index, tx_hash);
+                    executor.inspector_mut().check_before_tx()?;
                     let frame = FourByteFrame::from(executor.inspector().inner());
                     Ok(frame.into())
                 }
@@ -618,6 +627,7 @@ pub fn trace_transaction(
 
                     executor.inspector_mut().activate();
                     let outcome = run_guarded_tx!(executor, recovered_target, tx_index, tx_hash);
+                    executor.inspector_mut().check_before_tx()?;
                     let result_and_state = outcome.inner.result_and_state;
 
                     let db = executor.evm.db();
@@ -680,6 +690,7 @@ pub fn parity_trace_block(
         let info = tx_info_at(block, tx, index);
 
         let outcome = run_guarded_tx!(executor, recovered_tx, index, tx_hash);
+        executor.inspector_mut().check_before_tx()?;
         let state_changes = outcome.inner.result_and_state.state;
         let traces = executor
             .inspector_mut()
@@ -733,6 +744,7 @@ pub fn parity_trace_transaction(
     let info = tx_info_at(block, target_tx, tx_index);
 
     let _outcome = run_guarded_tx!(executor, recovered_tx, tx_index, tx_hash);
+    executor.inspector_mut().check_before_tx()?;
     let traces = executor
         .inspector_mut()
         .replace_inner(TracingInspector::new(TracingInspectorConfig::default_parity()))

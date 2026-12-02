@@ -19,16 +19,17 @@ use stateless_core::{
     light_witness::{LightWitness, LightWitnessExecutor},
 };
 use stateless_test_utils::fixtures::TestFixtures;
+use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::data_provider::{BlockData, test_support::fixture_block_data};
 
 fn default_ctx() -> TraceExecutionContext {
-    TraceExecutionContext::new(TraceLimits::default(), Arc::new(AtomicBool::new(false)))
+    TraceExecutionContext::new(TraceLimits::default(), CancellationToken::new())
 }
 
 fn ctx_with_limits(limits: TraceLimits) -> TraceExecutionContext {
-    TraceExecutionContext::new(limits, Arc::new(AtomicBool::new(false)))
+    TraceExecutionContext::new(limits, CancellationToken::new())
 }
 
 /// Emits bytecode that loops `n_calls` times issuing `STATICCALL` to itself, where each child
@@ -814,7 +815,7 @@ async fn dropping_future_cancels_active_trace_and_releases_permit_on_exit() {
     let pool_clone = pool.clone();
     let handle = tokio::spawn(async move {
         pool_clone
-            .run((), None, move |ctx| {
+            .run((), Instant::now(), None, move |ctx| {
                 entered_worker.store(true, Ordering::Release);
                 let res = trace_transaction(
                     &spec_worker,
@@ -869,7 +870,7 @@ async fn blocking_task_owns_semaphore_permit_until_exit() {
     let pool_clone = pool.clone();
     let handle = tokio::spawn(async move {
         pool_clone
-            .run((), None, move |_ctx| {
+            .run((), Instant::now(), None, move |_ctx| {
                 started_w.store(true, Ordering::Release);
                 while !gate_w.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(5));
@@ -896,5 +897,150 @@ async fn blocking_task_owns_semaphore_permit_until_exit() {
         assert!(wait.elapsed() < Duration::from_secs(5), "permit was not released after exit");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert_eq!(pool.available_permits(), 1);
+}
+
+/// Helper that replicates the final deposit transaction in a synthetic block `copies` times
+/// (with distinct deposit hashes) so a multi-transaction block can exceed a per-tx cap in
+/// aggregate while every individual transaction stays within the cap.
+fn replicate_last_deposit_tx(data: &mut BlockData, copies: usize) {
+    let BlockTransactions::Full(ref mut txs) = data.block.transactions else {
+        panic!("expected full transactions");
+    };
+    let template = txs.last().expect("at least one tx").clone();
+    let sender = template.inner.inner.signer();
+    let OpTxEnvelope::Deposit(ref sealed_dep) = *template.inner.inner.inner() else {
+        panic!("expected deposit tx template");
+    };
+    let base_deposit = sealed_dep.inner().clone();
+    for i in 1..copies {
+        let mut dep = base_deposit.clone();
+        dep.source_hash = B256::from([(0x20 + i) as u8; 32]);
+        let tx_hash = B256::from([(0x80 + i) as u8; 32]);
+        let mut cloned = template.clone();
+        cloned.inner.inner = alloy_consensus::transaction::Recovered::new_unchecked(
+            OpTxEnvelope::Deposit(Sealed::new_unchecked(dep, tx_hash)),
+            sender,
+        );
+        cloned.transaction_index = Some(txs.len() as u64);
+        txs.push(cloned);
+    }
+    data.block.header.inner.gas_limit =
+        data.block.header.inner.gas_limit.saturating_mul(copies as u64 + 1);
+}
+
+/// Call-frame and log limits are enforced per transaction, so a block containing many normal
+/// transactions whose aggregate frames/logs exceed the per-tx cap still traces cleanly, while a
+/// single transaction exceeding the cap aborts.
+#[test]
+fn per_tx_call_frame_and_log_limits_do_not_reject_large_multi_tx_blocks() {
+    // 10 transactions each making 3 call frames (1 top + 2 staticcalls) = 30 total frames.
+    let (chain_spec, mut call_data) =
+        synthetic_block_with_bytecode(wide_calls_bytecode(2), 5_000_000);
+    replicate_last_deposit_tx(&mut call_data, 10);
+
+    let call_opts = GethDebugTracingOptions {
+        tracer: Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer)),
+        ..Default::default()
+    };
+
+    // Per-tx cap of 5 is below the block total (30+) yet above each tx (3): block trace succeeds.
+    let per_tx_ok = TraceLimits { max_call_frames: 5, ..TraceLimits::default() };
+    trace_block(
+        &chain_spec,
+        &call_data.block,
+        &call_data.witness,
+        &call_data.contracts,
+        call_opts.clone(),
+        ctx_with_limits(per_tx_ok),
+    )
+    .expect("callTracer block trace must succeed when each tx is under max_call_frames");
+    trace_block(
+        &chain_spec,
+        &call_data.block,
+        &call_data.witness,
+        &call_data.contracts,
+        GethDebugTracingOptions::default(),
+        ctx_with_limits(per_tx_ok),
+    )
+    .expect("default struct logger block trace must succeed when each tx is under max_call_frames");
+    parity_trace_block(
+        &chain_spec,
+        &call_data.block,
+        &call_data.witness,
+        &call_data.contracts,
+        ctx_with_limits(per_tx_ok),
+    )
+    .expect("parity block trace must succeed when each tx is under max_call_frames");
+
+    // Per-tx cap of 2 is below a single tx's 3 frames: aborts with CallFrameLimit.
+    let per_tx_tight = TraceLimits { max_call_frames: 2, ..TraceLimits::default() };
+    let err = trace_block(
+        &chain_spec,
+        &call_data.block,
+        &call_data.witness,
+        &call_data.contracts,
+        call_opts,
+        ctx_with_limits(per_tx_tight),
+    )
+    .expect_err("single tx exceeding max_call_frames must abort");
+    assert!(matches!(err, TraceError::Aborted(TraceAbort::CallFrameLimit { limit: 2 })), "{err:?}");
+
+    // 10 transactions each emitting 3 logs = 30 total logs.
+    let (log_spec, mut log_data) = synthetic_block_with_bytecode(many_logs_bytecode(3), 5_000_000);
+    replicate_last_deposit_tx(&mut log_data, 10);
+    let call_with_logs = GethDebugTracingOptions {
+        tracer: Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer)),
+        tracer_config: GethDebugTracerConfig(serde_json::json!({"withLog": true})),
+        ..Default::default()
+    };
+
+    let logs_ok = TraceLimits { max_logs: 5, ..TraceLimits::default() };
+    trace_block(
+        &log_spec,
+        &log_data.block,
+        &log_data.witness,
+        &log_data.contracts,
+        call_with_logs.clone(),
+        ctx_with_limits(logs_ok),
+    )
+    .expect("callTracer block trace must succeed when each tx is under max_logs");
+    parity_trace_block(
+        &log_spec,
+        &log_data.block,
+        &log_data.witness,
+        &log_data.contracts,
+        ctx_with_limits(logs_ok),
+    )
+    .expect("parity block trace must succeed when each tx is under max_logs");
+
+    let logs_tight = TraceLimits { max_logs: 2, ..TraceLimits::default() };
+    let err = trace_block(
+        &log_spec,
+        &log_data.block,
+        &log_data.witness,
+        &log_data.contracts,
+        call_with_logs,
+        ctx_with_limits(logs_tight),
+    )
+    .expect_err("single tx exceeding max_logs must abort");
+    assert!(matches!(err, TraceError::Aborted(TraceAbort::LogLimit { limit: 2 })), "{err:?}");
+}
+
+/// A panic inside a blocking trace worker is caught, surfaces as `TraceError::Panic` with the
+/// panic payload message, and releases the worker permit cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_panic_returns_trace_error_panic() {
+    let pool = TracePool::new(1, TraceLimits::default()).expect("trace pool");
+    let err = pool
+        .run((), Instant::now(), None, |_ctx| -> Result<(), TraceError> {
+            panic!("synthetic worker panic")
+        })
+        .await
+        .expect_err("panic must surface as Err");
+    assert!(
+        matches!(&err, TraceError::Panic(msg) if msg.contains("synthetic worker panic")),
+        "got: {err:?}"
+    );
     assert_eq!(pool.available_permits(), 1);
 }

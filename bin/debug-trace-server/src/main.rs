@@ -431,6 +431,18 @@ async fn main() -> Result<()> {
         trace_max_struct_log_bytes = limits.max_struct_log_bytes,
         "Trace execution pool initialized"
     );
+    if let Some(limiter) = &admission &&
+        limiter.max_concurrent() > trace_pool.max_concurrent() as u64
+    {
+        warn!(
+            admission_max_concurrent = limiter.max_concurrent(),
+            trace_max_concurrent = trace_pool.max_concurrent(),
+            trace_timeout_secs = limits.timeout.as_secs(),
+            "Admission concurrency exceeds trace worker concurrency; admitted requests beyond \
+             --trace-max-concurrent wait on the trace pool while holding fetched block data and \
+             admission permits up to --trace-timeout-secs from request start"
+        );
+    }
 
     // Create RPC context and module
     let ctx = RpcContext::new(

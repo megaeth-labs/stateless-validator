@@ -14,10 +14,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     time::{Duration, Instant},
 };
 
@@ -36,17 +32,21 @@ use revm::{
     },
     primitives::Log,
 };
+use tokio_util::sync::CancellationToken;
 
 /// Default per-request trace execution timeout in seconds.
 pub const DEFAULT_TRACE_TIMEOUT_SECS: u64 = 60;
 
-/// Default maximum call/create frames recorded per trace request.
+/// Maximum accepted value for `--trace-timeout-secs` (24 hours).
+pub const MAX_TRACE_TIMEOUT_SECS: u64 = 86_400;
+
+/// Default maximum call/create frames recorded per transaction.
 pub const DEFAULT_TRACE_MAX_CALL_FRAMES: u64 = 20_000;
 
-/// Default maximum EVM log entries recorded per trace request.
+/// Default maximum EVM log entries recorded per transaction.
 pub const DEFAULT_TRACE_MAX_LOGS: u64 = 20_000;
 
-/// Default maximum lower-bound serialized struct-log bytes per request (64 MiB).
+/// Default maximum lower-bound compact-JSON struct-log bytes per request (64 MiB).
 pub const DEFAULT_TRACE_MAX_STRUCT_LOG_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Bitmask controlling how often `step` checks the wall-clock deadline and cancel flag.
@@ -78,16 +78,17 @@ const RETURN_DATA_FIELD_BYTES: u64 = 18;
 /// Two hex characters per return-data byte.
 const RETURN_DATA_BYTE_BYTES: u64 = 2;
 
-/// Per-request resource and time bounds enforced during trace execution.
+/// Per-request and per-transaction resource and time bounds enforced during trace execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TraceLimits {
-    /// Maximum wall-clock duration for a trace request (including worker queue wait).
+    /// Maximum wall-clock duration for a trace request (from request start, including fetch and
+    /// worker queue wait).
     pub timeout: Duration,
-    /// Maximum call/create frames recorded across the traced request.
+    /// Maximum call/create frames recorded per transaction.
     pub max_call_frames: u64,
-    /// Maximum EVM logs recorded across the traced request.
+    /// Maximum EVM logs recorded per transaction.
     pub max_logs: u64,
-    /// Maximum lower-bound compact-JSON bytes recorded by the default struct logger.
+    /// Maximum lower-bound compact-JSON bytes recorded by the default struct logger per request.
     pub max_struct_log_bytes: u64,
 }
 
@@ -228,34 +229,46 @@ fn parse_scaled_nanos(num: &str, unit_nanos: u128) -> Option<u128> {
     Some(nanos)
 }
 
-/// Runtime context threaded through a single trace execution: limits, deadline, and cancel flag.
+/// Adds `timeout` to `base` without overflowing into an immediate past deadline.
+pub fn safe_deadline(base: Instant, timeout: Duration) -> Instant {
+    const FALLBACK_SECS: u64 = 365 * 86_400;
+    base.checked_add(timeout)
+        .or_else(|| base.checked_add(Duration::from_secs(FALLBACK_SECS)))
+        .expect("monotonic clock has at least one year of headroom")
+}
+
+/// Runtime context threaded through a single trace execution: limits, deadline, and cancel token.
 #[derive(Debug, Clone)]
 pub struct TraceExecutionContext {
     /// Configured resource caps.
     pub limits: TraceLimits,
     /// Absolute wall-clock deadline for this trace execution.
     pub deadline: Instant,
-    /// Cooperative cancellation flag set when the caller drops its future.
-    pub cancel: Arc<AtomicBool>,
+    /// Cooperative cancellation token triggered when the caller drops its future.
+    pub cancel: CancellationToken,
 }
 
 impl TraceExecutionContext {
     /// Builds an execution context with a deadline computed from `limits.timeout`.
     #[cfg(test)]
-    pub fn new(limits: TraceLimits, cancel: Arc<AtomicBool>) -> Self {
-        let deadline = Instant::now().checked_add(limits.timeout).unwrap_or_else(Instant::now);
+    pub fn new(limits: TraceLimits, cancel: CancellationToken) -> Self {
+        let deadline = safe_deadline(Instant::now(), limits.timeout);
         Self { limits, deadline, cancel }
     }
 
     /// Builds an execution context with an explicit `deadline`.
-    pub fn with_deadline(limits: TraceLimits, deadline: Instant, cancel: Arc<AtomicBool>) -> Self {
+    pub fn with_deadline(
+        limits: TraceLimits,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Self {
         Self { limits, deadline, cancel }
     }
 
     /// Checks whether the trace has been cancelled or reached its wall-clock deadline.
     #[inline]
     pub fn check_runtime(&self) -> Result<(), TraceAbort> {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.cancel.is_cancelled() {
             return Err(TraceAbort::Cancelled);
         }
         if Instant::now() >= self.deadline {
@@ -450,9 +463,13 @@ impl<I> GuardInspector<I> {
         &mut self.inner
     }
 
-    /// Replaces the inner inspector between transactions in a block trace, carrying cumulative
-    /// limits and byte budgets forward while clearing per-transaction storage tracking.
+    /// Replaces the inner inspector between transactions in a block trace, resetting the
+    /// per-transaction call-frame and log counters and per-transaction storage slot tracking
+    /// while carrying the request-wide struct-log byte budget, deadline, and cancellation token
+    /// forward.
     pub(super) fn replace_inner(&mut self, next: I) -> I {
+        self.call_frames = 0;
+        self.logs = 0;
         if let Some(budget) = &mut self.struct_log_budget {
             budget.start_transaction();
         }
@@ -740,8 +757,31 @@ mod tests {
         assert_eq!(parse_trace_timeout("250µs").unwrap(), Duration::from_micros(250));
         assert_eq!(parse_trace_timeout("2h").unwrap(), Duration::from_secs(7200));
 
-        for invalid in ["", "   ", "0s", "-5s", "10", "5d", "1.2.3s", "abc", "+"] {
-            assert!(parse_trace_timeout(invalid).is_err(), "'{invalid}' must be rejected");
+        for (invalid, expected_substr) in [
+            ("", "must not be empty"),
+            ("   ", "must not be empty"),
+            ("0s", "must be positive"),
+            ("-5s", "must be positive"),
+            ("10", "invalid timeout unit"),
+            ("5d", "invalid timeout unit"),
+            ("1.2.3s", "invalid or overflowing timeout"),
+            ("abc", "invalid timeout"),
+            ("+", "invalid timeout"),
+            ("999999999999999999999999999999s", "invalid or overflowing timeout"),
+        ] {
+            let err =
+                parse_trace_timeout(invalid).expect_err(&format!("'{invalid}' must be rejected"));
+            assert!(
+                err.contains(expected_substr),
+                "input '{invalid}': expected '{expected_substr}' in '{err}'"
+            );
         }
+    }
+
+    #[test]
+    fn safe_deadline_never_falls_back_to_now_on_overflow() {
+        let now = Instant::now();
+        let deadline = safe_deadline(now, Duration::MAX);
+        assert!(deadline > now, "overflow fallback must remain in the future");
     }
 }
