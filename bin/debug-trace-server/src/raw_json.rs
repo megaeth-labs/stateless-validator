@@ -22,23 +22,16 @@ pub enum RawJsonError {
 }
 
 /// Counting [`io::Write`] sink that aborts immediately once `limit` bytes are exceeded so an
-/// oversized trace never allocates a full JSON buffer.
+/// oversized trace never allocates a full JSON buffer. It is the only I/O failure source of
+/// the serialization, so an I/O error from `serde_json` means the limit was hit.
 struct BoundedJsonWriter {
     buf: Vec<u8>,
     limit: usize,
-    exceeded: bool,
-}
-
-impl BoundedJsonWriter {
-    fn new(limit: usize) -> Self {
-        Self { buf: Vec::new(), limit, exceeded: false }
-    }
 }
 
 impl io::Write for BoundedJsonWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if self.buf.len().saturating_add(data.len()) > self.limit {
-            self.exceeded = true;
             return Err(io::Error::new(io::ErrorKind::WriteZero, "response size limit exceeded"));
         }
         self.buf.extend_from_slice(data);
@@ -76,13 +69,14 @@ impl RawJson {
         value: &T,
         max_bytes: usize,
     ) -> Result<Self, RawJsonError> {
-        let mut writer = BoundedJsonWriter::new(max_bytes);
-        if let Err(err) = serde_json::to_writer(&mut writer, value) {
-            if writer.exceeded {
-                return Err(RawJsonError::TooLarge { limit: max_bytes });
+        let mut writer = BoundedJsonWriter { buf: Vec::new(), limit: max_bytes };
+        serde_json::to_writer(&mut writer, value).map_err(|err| {
+            if err.is_io() {
+                RawJsonError::TooLarge { limit: max_bytes }
+            } else {
+                RawJsonError::Serialize(err)
             }
-            return Err(RawJsonError::Serialize(err));
-        }
+        })?;
         let json = String::from_utf8(writer.buf)
             .map_err(|e| serde_json::Error::io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
         let raw = RawValue::from_string(json)?;

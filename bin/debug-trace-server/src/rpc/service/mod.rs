@@ -36,8 +36,9 @@ use crate::{
     raw_json::{RawJson, RawJsonError},
     response_cache::{CachedResource, RequestShape, ResponseCache, ResponseVariant, TraceWeight},
     tracing_executor::{
-        TraceAbort, TraceError, TraceExecutionContext, TracePool, parse_trace_timeout,
-        safe_deadline,
+        TraceAbort, TraceError, TraceExecutionContext, TracePool, parity_trace_block,
+        parity_trace_transaction, parse_trace_timeout, safe_deadline, trace_block,
+        trace_transaction,
     },
 };
 
@@ -211,27 +212,17 @@ impl RpcContext {
         &self.watch_dog
     }
 
-    /// Maps a [`TraceError`] to its JSON-RPC error, recording the error metric inside the
-    /// handler's task-local scope and evicting cached block data only for [`TraceError::Data`].
+    /// Maps a trace failure to its JSON-RPC error, recording per-request metrics on the handler
+    /// task and evicting cached block data only for data-attributable failures
+    /// ([`SharedTraceError::Data`] or [`SharedTraceError::Internal`]): request-attributable
+    /// failures and bounded aborts say nothing about the block's data and never evict.
     fn trace_failure_to_rpc_err(
         &self,
         method: &'static str,
         block_hash: &B256,
-        error: TraceError,
+        error: impl Into<SharedTraceError>,
     ) -> jsonrpsee::types::ErrorObjectOwned {
-        self.shared_trace_failure_to_rpc_err(method, block_hash, SharedTraceError::from(error))
-    }
-
-    /// Maps a [`SharedTraceError`] to its JSON-RPC error, recording per-request metrics on
-    /// the handler task and evicting cached block data only for [`SharedTraceError::Data`] or
-    /// [`SharedTraceError::Internal`].
-    fn shared_trace_failure_to_rpc_err(
-        &self,
-        method: &'static str,
-        block_hash: &B256,
-        error: SharedTraceError,
-    ) -> jsonrpsee::types::ErrorObjectOwned {
-        let (reason, message, evict_block_data) = match error {
+        let (reason, message, evict_block_data) = match error.into() {
             SharedTraceError::Data(msg) => (ErrorReason::TraceFailed, msg, true),
             SharedTraceError::Request(msg) => (ErrorReason::TraceFailed, msg, false),
             SharedTraceError::Internal(msg) => (ErrorReason::Internal, msg, true),
@@ -281,7 +272,7 @@ impl RpcContext {
     /// by the resolved hash + number on the remaining budget (a tag resolution already
     /// bound number -> hash in its one upstream response, so it skips the canonical-hash
     /// step). Slow prelude stages are warned about here, where they are measured;
-    /// trace/serialize timing lives in [`compute_block_trace`] and cache-insert timing in
+    /// trace/serialize timing lives in [`compute_trace`] and cache-insert timing in
     /// [`insert_cache`].
     async fn lookup_block_by_number(
         &self,
@@ -371,137 +362,84 @@ impl RpcContext {
         }
     }
 
-    /// Offloads geth-style block tracing and JSON serialization onto [`TracePool`].
-    async fn compute_debug_trace(
+    /// Packages `trace` over `data` as a blocking-pool job that also records EVM metrics,
+    /// re-checks cancellation and the deadline, and serializes under `--max-response-size`.
+    fn trace_job<T: serde::Serialize>(
         &self,
-        data: Arc<BlockData>,
-        permit: Option<ExecutionPermit>,
         method: &'static str,
-        opts: GethDebugTracingOptions,
-        start: Instant,
-        requested_timeout: Option<Duration>,
-    ) -> Result<RawJson, jsonrpsee::types::ErrorObjectOwned> {
-        let block_hash = data.block.header.hash;
+        data: Arc<BlockData>,
+        trace: impl FnOnce(&ChainSpec, &BlockData, TraceExecutionContext) -> Result<T, TraceError>
+        + Send
+        + 'static,
+    ) -> impl FnOnce(TraceExecutionContext) -> Result<RawJson, TraceError> + Send + 'static {
         let chain_spec = Arc::clone(&self.chain_spec);
         let max_response_size = self.max_response_size;
-        self.trace_pool
-            .run(permit, start, requested_timeout, move |exec_ctx| {
-                compute_block_trace(&data, method, max_response_size, exec_ctx, |ctx| {
-                    crate::tracing_executor::trace_block(
-                        &chain_spec,
-                        &data.block,
-                        &data.witness,
-                        &data.contracts,
-                        opts,
-                        ctx,
-                    )
-                })
+        move |exec_ctx| {
+            compute_trace(&data, method, max_response_size, exec_ctx, |ctx| {
+                trace(&chain_spec, &data, ctx)
             })
+        }
+    }
+
+    /// Runs `trace` over `data` on [`TracePool`] for a single caller; `permit` stays owned by
+    /// the blocking task until it exits.
+    async fn run_trace<T: serde::Serialize>(
+        &self,
+        method: &'static str,
+        data: Arc<BlockData>,
+        permit: Option<ExecutionPermit>,
+        start: Instant,
+        requested_timeout: Option<Duration>,
+        trace: impl FnOnce(&ChainSpec, &BlockData, TraceExecutionContext) -> Result<T, TraceError>
+        + Send
+        + 'static,
+    ) -> RpcResult<RawJson> {
+        let block_hash = data.block.header.hash;
+        let job = self.trace_job(method, data, trace);
+        self.trace_pool
+            .run(permit, start, requested_timeout, job)
             .await
             .map_err(|e| self.trace_failure_to_rpc_err(method, &block_hash, e))
     }
 
-    /// Offloads a single `debug_traceTransaction` replay + serialization onto [`TracePool`],
-    /// using [`TxTraceSingleFlight`] for cacheable shapes so concurrent callers share one
-    /// execution and cancellation triggers only when the final waiter drops.
-    async fn run_debug_trace_transaction(
+    /// Runs a cacheable `debug_traceTransaction` job through [`TxTraceSingleFlight`], so
+    /// concurrent callers share one execution that is cancelled only when the final waiter
+    /// drops. The shared execution runs under the server's ceiling, while each caller waits
+    /// only as long as its own effective timeout; the result populates the response cache.
+    async fn shared_tx_trace(
         &self,
-        req: TxTraceRequest,
-    ) -> Result<RawJson, jsonrpsee::types::ErrorObjectOwned> {
-        let TxTraceRequest {
-            data,
-            tx_hash,
-            tx_index,
-            variant,
-            permit,
-            opts,
-            start,
-            requested_timeout,
-        } = req;
-        let block_hash = data.block.header.hash;
-        let max_response_size = self.max_response_size;
-        let chain_spec = Arc::clone(&self.chain_spec);
-
-        let build_tx_job = move |exec_ctx: TraceExecutionContext| {
-            execute_tx_trace(METHOD_DEBUG_TRACE_TRANSACTION, max_response_size, exec_ctx, |ctx| {
-                crate::tracing_executor::trace_transaction(
-                    &chain_spec,
-                    &data.block,
-                    tx_index,
-                    &data.witness,
-                    &data.contracts,
-                    opts,
-                    ctx,
-                )
-            })
+        key: TxTraceFlightKey,
+        permit: Option<ExecutionPermit>,
+        start: Instant,
+        requested_timeout: Option<Duration>,
+        job: impl FnOnce(TraceExecutionContext) -> Result<RawJson, TraceError> + Send + 'static,
+    ) -> RpcResult<RawJson> {
+        let method = METHOD_DEBUG_TRACE_TRANSACTION;
+        let timeout = self.trace_pool.effective_timeout(requested_timeout);
+        let waiter_deadline = safe_deadline(start, timeout);
+        let timed_out = || {
+            self.trace_failure_to_rpc_err(method, &key.block_hash, TraceAbort::Timeout { timeout })
         };
-
-        if let Some(variant) = variant {
-            let effective_timeout = self.trace_pool.effective_timeout(requested_timeout);
-            let waiter_deadline = safe_deadline(start, effective_timeout);
-            if Instant::now() >= waiter_deadline {
-                return Err(self.shared_trace_failure_to_rpc_err(
-                    METHOD_DEBUG_TRACE_TRANSACTION,
-                    &block_hash,
-                    SharedTraceError::Aborted(TraceAbort::Timeout { timeout: effective_timeout }),
-                ));
-            }
-
-            let key = TxTraceFlightKey { block_hash, tx_hash, variant };
-            let pool = self.trace_pool.clone();
-            let cache = self.response_cache.clone();
-            let flight_fut = self.tx_single_flight.execute(key, move |cancel| async move {
-                let (res, cpu_ns) =
-                    pool.run_cancellable(cancel, permit, start, None, build_tx_job).await;
-                match res {
-                    Ok(json) => {
-                        insert_cache(
-                            &cache,
-                            CachedResource::DebugTraceTransaction(tx_hash),
-                            block_hash,
-                            Some(variant),
-                            METHOD_DEBUG_TRACE_TRANSACTION,
-                            &json,
-                        );
-                        (Ok(json), cpu_ns)
-                    }
-                    Err(e) => (Err(SharedTraceError::from(e)), cpu_ns),
-                }
-            });
-            let reply = match tokio::time::timeout_at(waiter_deadline.into(), flight_fut).await {
-                Ok(reply) => reply,
-                Err(_) => {
-                    return Err(self.shared_trace_failure_to_rpc_err(
-                        METHOD_DEBUG_TRACE_TRANSACTION,
-                        &block_hash,
-                        SharedTraceError::Aborted(TraceAbort::Timeout {
-                            timeout: effective_timeout,
-                        }),
-                    ));
-                }
-            };
-            crate::middleware::timing::record_off_thread_cpu(reply.cpu_ns);
-            reply.outcome.map_err(|e| {
-                self.shared_trace_failure_to_rpc_err(METHOD_DEBUG_TRACE_TRANSACTION, &block_hash, e)
-            })
-        } else {
-            self.trace_pool.run(permit, start, requested_timeout, build_tx_job).await.map_err(|e| {
-                self.trace_failure_to_rpc_err(METHOD_DEBUG_TRACE_TRANSACTION, &block_hash, e)
-            })
+        if Instant::now() >= waiter_deadline {
+            return Err(timed_out());
         }
-    }
-}
 
-/// Parameters for offloading a single `debug_traceTransaction` execution onto [`TracePool`].
-struct TxTraceRequest {
-    data: Arc<BlockData>,
-    tx_hash: B256,
-    tx_index: usize,
-    variant: Option<ResponseVariant>,
-    permit: Option<ExecutionPermit>,
-    opts: GethDebugTracingOptions,
-    start: Instant,
-    requested_timeout: Option<Duration>,
+        let pool = self.trace_pool.clone();
+        let cache = self.response_cache.clone();
+        let flight = self.tx_single_flight.execute(key, move |cancel| async move {
+            let (res, cpu_ns) = pool.run_cancellable(cancel, permit, start, None, job).await;
+            if let Ok(json) = &res {
+                let resource = CachedResource::DebugTraceTransaction(key.tx_hash);
+                insert_cache(&cache, resource, key.block_hash, Some(key.variant), method, json);
+            }
+            (res.map_err(SharedTraceError::from), cpu_ns)
+        });
+        let reply = tokio::time::timeout_at(waiter_deadline.into(), flight)
+            .await
+            .map_err(|_| timed_out())?;
+        crate::middleware::timing::record_off_thread_cpu(reply.cpu_ns);
+        reply.outcome.map_err(|e| self.trace_failure_to_rpc_err(method, &key.block_hash, e))
+    }
 }
 
 /// Outcome of [`RpcContext::lookup_block_by_number`].
@@ -632,13 +570,14 @@ fn data_provider_failure(
 }
 
 // Trace Computation Helpers
-/// Runs a block-trace executor closure and wraps the scaffolding shared by every
-/// block-level handler: EVM timing + metrics, the single JSON serialization (straight
-/// from the trace output into [`RawJson`] bytes — the tree is never rebuilt as a
-/// `serde_json::Value`), the response-size metric, and the slow-stage warning. Returns
-/// the typed [`TraceError`] so the caller can key cache hygiene off its data-vs-request
-/// discriminant before rendering an RPC error.
-fn compute_block_trace<T: serde::Serialize>(
+/// Runs a trace executor closure on a blocking worker and wraps the scaffolding shared by
+/// every handler: EVM timing + metrics, a runtime (cancel/deadline) check before
+/// serialization, the single bounded JSON serialization (straight from the trace output
+/// into [`RawJson`] bytes — the tree is never rebuilt as a `serde_json::Value`), the
+/// response-size metric, and the slow-stage warning. Returns the typed [`TraceError`] so
+/// the caller can key cache hygiene off its data-vs-request discriminant before rendering
+/// an RPC error.
+fn compute_trace<T: serde::Serialize>(
     data: &BlockData,
     method_name: &'static str,
     max_response_size: usize,
@@ -646,17 +585,17 @@ fn compute_block_trace<T: serde::Serialize>(
     run: impl FnOnce(TraceExecutionContext) -> Result<T, TraceError>,
 ) -> Result<RawJson, TraceError> {
     let start = Instant::now();
-
     let results = run(exec_ctx.clone())?;
 
     let trace_ms = start.elapsed().as_millis();
+    let traced_txs = match method_name {
+        METHOD_DEBUG_TRACE_TRANSACTION | METHOD_TRACE_TRANSACTION => 1,
+        _ => data.block.transactions.len(),
+    };
     EvmExecutionMetrics::new_for_method(method_name)
-        .record(start.elapsed().as_secs_f64(), data.block.transactions.len());
+        .record(start.elapsed().as_secs_f64(), traced_txs);
 
     exec_ctx.check_runtime()?;
-    // Request-attributable, not data-attributable: the block is fine, the client asked for
-    // more output than this process will hand back. That discriminant is what keeps an
-    // oversized request from evicting a perfectly good block from the data cache.
     let json = serialize_bounded(&results, method_name, max_response_size)?;
 
     let serialize_ms = start.elapsed().as_millis() - trace_ms;
@@ -667,11 +606,11 @@ fn compute_block_trace<T: serde::Serialize>(
         warn!(
             method = method_name,
             block_number = data.block.header.number,
-            tx_count = data.block.transactions.len(),
+            traced_txs,
             trace_ms = trace_ms as u64,
             serialize_ms = serialize_ms as u64,
             response_size_kb = response_size / 1024,
-            "block trace slow stages detected"
+            "trace slow stages detected"
         );
     }
 
@@ -738,24 +677,6 @@ fn insert_cache(
             "slow response-cache insert"
         );
     }
-}
-
-/// Runs a single-transaction trace closure on a blocking worker, records EVM execution
-/// metrics, checks runtime cancellation/deadline before serialization, and serializes the
-/// output incrementally under `max_response_size`.
-fn execute_tx_trace<T: serde::Serialize>(
-    method_name: &'static str,
-    max_response_size: usize,
-    exec_ctx: TraceExecutionContext,
-    run: impl FnOnce(TraceExecutionContext) -> Result<T, TraceError>,
-) -> Result<RawJson, TraceError> {
-    let evm_start = Instant::now();
-    let traced = run(exec_ctx.clone())?;
-    EvmExecutionMetrics::new_for_method(method_name).record(evm_start.elapsed().as_secs_f64(), 1);
-    exec_ctx.check_runtime()?;
-    let json = serialize_bounded(&traced, method_name, max_response_size)?;
-    ResponseSizeMetrics::new_for_method(method_name).record(json.byte_len());
-    Ok(json)
 }
 
 /// Serializes `value` directly into [`RawJson`] while enforcing `--max-response-size`
@@ -837,13 +758,15 @@ impl DebugTraceRpcServer for RpcContext {
         let block_hash = data.block.header.hash;
         let block_num = data.block.header.number;
         let result = self
-            .compute_debug_trace(
+            .run_trace(
+                METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER,
                 data,
                 permit,
-                METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER,
-                opts,
                 start,
                 requested_timeout,
+                |spec, data, ctx| {
+                    trace_block(spec, &data.block, &data.witness, &data.contracts, opts, ctx)
+                },
             )
             .await?;
 
@@ -898,13 +821,15 @@ impl DebugTraceRpcServer for RpcContext {
             .map_err(|e| data_provider_failure(METHOD_DEBUG_TRACE_BLOCK_BY_HASH, &e))?;
         let block_num = data.block.header.number;
         let result = self
-            .compute_debug_trace(
+            .run_trace(
+                METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
                 data,
                 permit,
-                METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
-                opts,
                 start,
                 requested_timeout,
+                |spec, data, ctx| {
+                    trace_block(spec, &data.block, &data.witness, &data.contracts, opts, ctx)
+                },
             )
             .await?;
 
@@ -966,18 +891,37 @@ impl DebugTraceRpcServer for RpcContext {
             .map_err(|e| data_provider_failure(METHOD_DEBUG_TRACE_TRANSACTION, &e))?;
         let block_num = data.block.header.number;
 
-        let json = self
-            .run_debug_trace_transaction(TxTraceRequest {
-                data,
-                tx_hash,
-                tx_index: loc.tx_index,
-                variant,
-                permit,
+        let block_hash = data.block.header.hash;
+        let tx_index = loc.tx_index;
+        let trace = move |spec: &ChainSpec, data: &BlockData, ctx| {
+            trace_transaction(
+                spec,
+                &data.block,
+                tx_index,
+                &data.witness,
+                &data.contracts,
                 opts,
-                start,
-                requested_timeout,
-            })
-            .await?;
+                ctx,
+            )
+        };
+        let json = match variant {
+            Some(variant) => {
+                let key = TxTraceFlightKey { block_hash, tx_hash, variant };
+                let job = self.trace_job(METHOD_DEBUG_TRACE_TRANSACTION, data, trace);
+                self.shared_tx_trace(key, permit, start, requested_timeout, job).await?
+            }
+            None => {
+                self.run_trace(
+                    METHOD_DEBUG_TRACE_TRANSACTION,
+                    data,
+                    permit,
+                    start,
+                    requested_timeout,
+                    trace,
+                )
+                .await?
+            }
+        };
 
         let elapsed = start.elapsed();
         metrics::record_rpc_request(METHOD_DEBUG_TRACE_TRANSACTION, elapsed.as_secs_f64());
@@ -1059,23 +1003,11 @@ impl TraceRpcServer for RpcContext {
 
         let block_hash = data.block.header.hash;
         let block_num = data.block.header.number;
-        let chain_spec = Arc::clone(&self.chain_spec);
-        let max_response_size = self.max_response_size;
         let result = self
-            .trace_pool
-            .run(permit, start, None, move |exec_ctx| {
-                compute_block_trace(&data, METHOD_TRACE_BLOCK, max_response_size, exec_ctx, |ctx| {
-                    crate::tracing_executor::parity_trace_block(
-                        &chain_spec,
-                        &data.block,
-                        &data.witness,
-                        &data.contracts,
-                        ctx,
-                    )
-                })
+            .run_trace(METHOD_TRACE_BLOCK, data, permit, start, None, |spec, data, ctx| {
+                parity_trace_block(spec, &data.block, &data.witness, &data.contracts, ctx)
             })
-            .await
-            .map_err(|e| self.trace_failure_to_rpc_err(METHOD_TRACE_BLOCK, &block_hash, e))?;
+            .await?;
 
         insert_cache(
             &self.response_cache,
@@ -1133,26 +1065,26 @@ impl TraceRpcServer for RpcContext {
                 }
             };
 
-        let block_hash = data.block.header.hash;
         let block_num = data.block.header.number;
-        let chain_spec = Arc::clone(&self.chain_spec);
-        let max_response_size = self.max_response_size;
         let json = self
-            .trace_pool
-            .run(permit, start, None, move |exec_ctx| {
-                execute_tx_trace(METHOD_TRACE_TRANSACTION, max_response_size, exec_ctx, |ctx| {
-                    crate::tracing_executor::parity_trace_transaction(
-                        &chain_spec,
+            .run_trace(
+                METHOD_TRACE_TRANSACTION,
+                data,
+                permit,
+                start,
+                None,
+                move |spec, data, ctx| {
+                    parity_trace_transaction(
+                        spec,
                         &data.block,
                         tx_index,
                         &data.witness,
                         &data.contracts,
                         ctx,
                     )
-                })
-            })
-            .await
-            .map_err(|e| self.trace_failure_to_rpc_err(METHOD_TRACE_TRANSACTION, &block_hash, e))?;
+                },
+            )
+            .await?;
 
         let elapsed = start.elapsed();
         metrics::record_rpc_request(METHOD_TRACE_TRANSACTION, elapsed.as_secs_f64());

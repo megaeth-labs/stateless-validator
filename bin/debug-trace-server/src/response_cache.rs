@@ -266,20 +266,18 @@ impl RequestShape {
                 // nested `muxTracer`, `erc7562Tracer`, and malformed sub-configs fail with
                 // `-32602` before any block fetch or worker execution.
                 GethDebugBuiltInTracerType::MuxTracer => {
-                    match opts.tracer_config.clone().into_mux_config() {
-                        Ok(config) => {
-                            match revm_inspectors::tracing::MuxInspector::try_from_config(config) {
-                                Ok(_) => Self::Bypass("mux_tracer"),
-                                Err(error) => Self::InvalidTracerConfig {
-                                    label: "mux_tracer",
-                                    error: error.to_string(),
-                                },
-                            }
-                        }
-                        Err(error) => Self::InvalidTracerConfig {
-                            label: "mux_tracer",
-                            error: error.to_string(),
-                        },
+                    let validated = opts
+                        .tracer_config
+                        .clone()
+                        .into_mux_config()
+                        .map_err(|e| e.to_string())
+                        .and_then(|config| {
+                            revm_inspectors::tracing::MuxInspector::try_from_config(config)
+                                .map_err(|e| e.to_string())
+                        });
+                    match validated {
+                        Ok(_) => Self::Bypass("mux_tracer"),
+                        Err(error) => Self::InvalidTracerConfig { label: "mux_tracer", error },
                     }
                 }
                 GethDebugBuiltInTracerType::Erc7562Tracer => {
@@ -702,35 +700,26 @@ mod tests {
             RequestShape::Unsupported { label: "js_tracer" }
         ));
 
-        let valid_mux =
-            with_config(GethDebugBuiltInTracerType::MuxTracer, json!({"callTracer": {}}));
+        let mux = |config| with_config(GethDebugBuiltInTracerType::MuxTracer, config);
+        let valid_mux = mux(json!({"callTracer": {}}));
         assert!(matches!(RequestShape::classify(&valid_mux), RequestShape::Bypass("mux_tracer")));
 
-        // Custom JS sub-tracer key inside `muxTracer` must be rejected upfront.
-        let mux_with_js =
-            with_config(GethDebugBuiltInTracerType::MuxTracer, json!({"{fault: () => {}}": {}}));
-        assert!(matches!(
-            RequestShape::classify(&mux_with_js),
-            RequestShape::InvalidTracerConfig { label: "mux_tracer", .. }
-        ));
-
-        // Nested `muxTracer` inside `muxTracer` must be rejected upfront.
-        let nested_mux = with_config(
-            GethDebugBuiltInTracerType::MuxTracer,
+        // A JS sub-tracer key, a nested `muxTracer`, an unsupported sub-tracer, and an unknown
+        // tracer name must all be rejected upfront.
+        for config in [
+            json!({"{fault: () => {}}": {}}),
             json!({"muxTracer": {"callTracer": {}}}),
-        );
-        assert!(matches!(
-            RequestShape::classify(&nested_mux),
-            RequestShape::InvalidTracerConfig { label: "mux_tracer", .. }
-        ));
-
-        // Unsupported `erc7562Tracer` inside `muxTracer` must be rejected upfront.
-        let mux_with_erc7562 =
-            with_config(GethDebugBuiltInTracerType::MuxTracer, json!({"erc7562Tracer": {}}));
-        assert!(matches!(
-            RequestShape::classify(&mux_with_erc7562),
-            RequestShape::InvalidTracerConfig { label: "mux_tracer", .. }
-        ));
+            json!({"erc7562Tracer": {}}),
+            json!({"notATracer": {}}),
+        ] {
+            assert!(
+                matches!(
+                    RequestShape::classify(&mux(config.clone())),
+                    RequestShape::InvalidTracerConfig { label: "mux_tracer", .. }
+                ),
+                "{config}"
+            );
+        }
     }
 
     /// The reviewer's blocking case: `tracerConfig` must not be able to mint unlimited

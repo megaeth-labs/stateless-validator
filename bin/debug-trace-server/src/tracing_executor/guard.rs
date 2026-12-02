@@ -249,20 +249,11 @@ pub struct TraceExecutionContext {
 }
 
 impl TraceExecutionContext {
-    /// Builds an execution context with a deadline computed from `limits.timeout`.
+    /// Builds a fresh, uncancelled context whose deadline starts now.
     #[cfg(test)]
-    pub fn new(limits: TraceLimits, cancel: CancellationToken) -> Self {
+    pub fn new(limits: TraceLimits) -> Self {
         let deadline = safe_deadline(Instant::now(), limits.timeout);
-        Self { limits, deadline, cancel }
-    }
-
-    /// Builds an execution context with an explicit `deadline`.
-    pub fn with_deadline(
-        limits: TraceLimits,
-        deadline: Instant,
-        cancel: CancellationToken,
-    ) -> Self {
-        Self { limits, deadline, cancel }
+        Self { limits, deadline, cancel: CancellationToken::new() }
     }
 
     /// Checks whether the trace has been cancelled or reached its wall-clock deadline.
@@ -316,85 +307,71 @@ impl StructLogBudget {
         }
     }
 
-    #[inline]
-    fn is_exceeded(&self) -> bool {
-        self.used > self.limit
-    }
-
     /// Clears per-transaction storage snapshot tracking while carrying spent bytes forward.
     fn start_transaction(&mut self) {
         self.storage_slots.clear();
         self.storage_access = None;
     }
 
+    /// Adds `bytes` to the running total; `false` once the total is over the limit.
+    #[inline]
+    fn charge(&mut self, bytes: u64) -> bool {
+        self.used = self.used.saturating_add(bytes);
+        self.used <= self.limit
+    }
+
+    /// Charges the entry the struct logger records for the step about to execute.
     fn charge_step<CTX>(&mut self, interp: &Interpreter, context: &CTX) -> bool
     where
         CTX: ContextTr<Journal: JournalExt>,
     {
-        if self.is_exceeded() {
-            return false;
-        }
-
+        let list =
+            |field: u64, items: u64, item: u64| field.saturating_add(items.saturating_mul(item));
         let mut bytes = ENTRY_BYTES;
         if self.record_stack {
-            bytes = bytes.saturating_add(
-                STACK_FIELD_BYTES
-                    .saturating_add((interp.stack.len() as u64).saturating_mul(STACK_WORD_BYTES)),
-            );
+            let words = interp.stack.len() as u64;
+            bytes = bytes.saturating_add(list(STACK_FIELD_BYTES, words, STACK_WORD_BYTES));
         }
         if self.record_memory {
             let words = (interp.memory.size() as u64).div_ceil(32);
-            bytes = bytes.saturating_add(
-                MEMORY_FIELD_BYTES.saturating_add(words.saturating_mul(MEMORY_WORD_BYTES)),
-            );
+            bytes = bytes.saturating_add(list(MEMORY_FIELD_BYTES, words, MEMORY_WORD_BYTES));
         }
         if self.record_return_data {
             let len = interp.return_data.buffer().len() as u64;
-            bytes = bytes.saturating_add(
-                RETURN_DATA_FIELD_BYTES.saturating_add(len.saturating_mul(RETURN_DATA_BYTE_BYTES)),
-            );
+            bytes =
+                bytes.saturating_add(list(RETURN_DATA_FIELD_BYTES, len, RETURN_DATA_BYTE_BYTES));
         }
         if self.record_storage && matches!(interp.bytecode.opcode(), opcode::SLOAD | opcode::SSTORE)
         {
             let address = interp.input.target_address();
             let slots = self.storage_slots.get(&address).map_or(0, HashSet::len) as u64;
-            bytes = bytes.saturating_add(
-                STORAGE_FIELD_BYTES.saturating_add(slots.saturating_mul(STORAGE_SLOT_BYTES)),
-            );
+            bytes = bytes.saturating_add(list(STORAGE_FIELD_BYTES, slots, STORAGE_SLOT_BYTES));
             let journal_len = context.journal_ref().journal().len();
             self.storage_access = Some(StorageAccess { address, journal_len });
         }
-
         self.charge(bytes)
     }
 
+    /// Charges a storage slot first touched by the step that just finished, since every later
+    /// struct-log entry of the transaction repeats it in its storage snapshot.
     fn charge_storage_access<CTX>(&mut self, context: &CTX) -> bool
     where
         CTX: ContextTr<Journal: JournalExt>,
     {
-        let Some(StorageAccess { address, journal_len }) = self.storage_access.take() else {
-            return !self.is_exceeded();
-        };
-        let journal = context.journal_ref().journal();
-        if journal.len() == journal_len {
-            return !self.is_exceeded();
+        let mut bytes = 0;
+        if let Some(StorageAccess { address, journal_len }) = self.storage_access.take() {
+            let journal = context.journal_ref().journal();
+            if journal.len() != journal_len &&
+                let Some(
+                    JournalEntry::StorageChanged { key, .. } |
+                    JournalEntry::StorageWarmed { key, .. },
+                ) = journal.last() &&
+                self.storage_slots.entry(address).or_default().insert((*key).into())
+            {
+                bytes = STORAGE_SLOT_BYTES;
+            }
         }
-        let key = match journal.last() {
-            Some(
-                JournalEntry::StorageChanged { key, .. } | JournalEntry::StorageWarmed { key, .. },
-            ) => *key,
-            _ => return !self.is_exceeded(),
-        };
-        if self.storage_slots.entry(address).or_default().insert(key.into()) {
-            return self.charge(STORAGE_SLOT_BYTES);
-        }
-        !self.is_exceeded()
-    }
-
-    #[inline]
-    fn charge(&mut self, bytes: u64) -> bool {
-        self.used = self.used.saturating_add(bytes);
-        !self.is_exceeded()
+        self.charge(bytes)
     }
 }
 
@@ -414,38 +391,28 @@ pub(super) struct GuardInspector<I> {
 }
 
 impl<I> GuardInspector<I> {
-    /// Creates an active guard wrapping `inner`. Pass `Some(opts)` to enable struct-log byte
-    /// accounting for the default struct logger.
+    /// Creates a guard wrapping `inner`. Pass `Some(opts)` to enable struct-log byte accounting
+    /// for the default struct logger. An inactive guard (`active = false`) replays preceding
+    /// transactions: deadline and cancellation are enforced, while `inner` recording and output
+    /// caps stay paused until [`Self::activate`] is called for the target transaction.
     pub(super) fn new(
         inner: I,
         ctx: TraceExecutionContext,
         struct_log_opts: Option<&GethDefaultTracingOptions>,
+        active: bool,
     ) -> Self {
         let struct_log_budget =
             struct_log_opts.map(|opts| StructLogBudget::new(opts, ctx.limits.max_struct_log_bytes));
         Self {
             inner,
             ctx,
-            active: true,
+            active,
             steps: 0,
             call_frames: 0,
             logs: 0,
             struct_log_budget,
             abort: None,
         }
-    }
-
-    /// Creates an inactive guard for replaying preceding transactions: deadline and
-    /// cancellation are enforced, while `inner` recording and output caps stay paused until
-    /// [`Self::activate`] is called for the target transaction.
-    pub(super) fn inactive(
-        inner: I,
-        ctx: TraceExecutionContext,
-        struct_log_opts: Option<&GethDefaultTracingOptions>,
-    ) -> Self {
-        let mut guard = Self::new(inner, ctx, struct_log_opts);
-        guard.active = false;
-        guard
     }
 
     /// Enables forwarding to the inner inspector and starts enforcing output limits.
@@ -476,50 +443,53 @@ impl<I> GuardInspector<I> {
         core::mem::replace(&mut self.inner, next)
     }
 
-    /// Returns the recorded abort reason, if execution was halted early.
-    pub(super) fn abort_reason(&self) -> Option<&TraceAbort> {
-        self.abort.as_ref()
-    }
-
-    /// Checks whether the guard has already aborted or whether cancellation/deadline tripped
-    /// before starting the next transaction.
-    pub(super) fn check_before_tx(&mut self) -> Result<(), TraceAbort> {
-        if let Some(reason) = &self.abort {
-            return Err(reason.clone());
-        }
-        if let Err(reason) = self.ctx.check_runtime() {
-            self.abort = Some(reason.clone());
-            return Err(reason);
-        }
-        Ok(())
+    /// Returns the recorded abort, checking cancellation and the deadline first. Called before
+    /// and after every transaction, so a bounded halt surfaces ahead of any replay error and
+    /// no frame is built or serialized after the request ran out of time.
+    pub(super) fn checkpoint(&mut self) -> Result<(), TraceAbort> {
+        self.tripped();
+        self.abort.clone().map_or(Ok(()), Err)
     }
 
     /// Records a runtime abort (cancel or deadline) if tripped, returning `true` when aborted.
     #[inline]
-    fn check_runtime_or_aborted(&mut self) -> bool {
-        if self.abort.is_some() {
-            return true;
-        }
-        if let Err(reason) = self.ctx.check_runtime() {
+    fn tripped(&mut self) -> bool {
+        if self.abort.is_none() &&
+            let Err(reason) = self.ctx.check_runtime()
+        {
             self.abort = Some(reason);
-            return true;
         }
-        false
+        self.abort.is_some()
+    }
+
+    /// Whether hooks are forwarded to `inner`: the guard is active and nothing has aborted.
+    #[inline]
+    fn forwarding(&self) -> bool {
+        self.active && self.abort.is_none()
+    }
+
+    /// Counts one call/create frame, returning `true` when it crosses the per-tx cap.
+    fn frame_over_cap(&mut self) -> bool {
+        self.call_frames += 1;
+        let limit = self.ctx.limits.max_call_frames;
+        self.call_frames > limit && self.trip(TraceAbort::CallFrameLimit { limit })
+    }
+
+    /// Counts one emitted log, returning `true` when it crosses the per-tx cap.
+    fn log_over_cap(&mut self) -> bool {
+        self.logs += 1;
+        let limit = self.ctx.limits.max_logs;
+        self.logs > limit && self.trip(TraceAbort::LogLimit { limit })
+    }
+
+    fn trip(&mut self, reason: TraceAbort) -> bool {
+        self.abort = Some(reason);
+        true
     }
 }
 
-fn aborted_call_outcome(inputs: &CallInputs) -> CallOutcome {
-    CallOutcome::new(
-        InterpreterResult::new(InstructionResult::OutOfGas, Bytes::new(), Gas::new(0)),
-        inputs.return_memory_offset.clone(),
-    )
-}
-
-fn aborted_create_outcome() -> CreateOutcome {
-    CreateOutcome::new(
-        InterpreterResult::new(InstructionResult::OutOfGas, Bytes::new(), Gas::new(0)),
-        None,
-    )
+fn aborted_result() -> InterpreterResult {
+    InterpreterResult::new(InstructionResult::OutOfGas, Bytes::new(), Gas::new(0))
 }
 
 impl<CTX, I> Inspector<CTX> for GuardInspector<I>
@@ -528,25 +498,20 @@ where
     I: Inspector<CTX>,
 {
     fn initialize_interp(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        if self.check_runtime_or_aborted() {
+        if self.tripped() {
             interp.halt(InstructionResult::OutOfGas);
-            return;
-        }
-        if self.active {
+        } else if self.active {
             self.inner.initialize_interp(interp, context);
         }
     }
 
     fn step(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        if self.abort.is_some() {
-            interp.halt(InstructionResult::OutOfGas);
-            return;
-        }
-        if (self.steps & RUNTIME_CHECK_STEP_MASK) == 0 && self.check_runtime_or_aborted() {
-            interp.halt(InstructionResult::OutOfGas);
-            return;
-        }
+        let check_runtime = self.steps & RUNTIME_CHECK_STEP_MASK == 0;
         self.steps = self.steps.wrapping_add(1);
+        if self.abort.is_some() || (check_runtime && self.tripped()) {
+            interp.halt(InstructionResult::OutOfGas);
+            return;
+        }
         if !self.active {
             return;
         }
@@ -561,7 +526,7 @@ where
     }
 
     fn step_end(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        if self.abort.is_some() || !self.active {
+        if !self.forwarding() {
             return;
         }
         self.inner.step_end(interp, context);
@@ -574,32 +539,18 @@ where
     }
 
     fn log(&mut self, context: &mut CTX, log: Log) {
-        if self.check_runtime_or_aborted() || !self.active {
-            return;
-        }
-        self.logs = self.logs.saturating_add(1);
-        if self.logs > self.ctx.limits.max_logs {
-            self.abort = Some(TraceAbort::LogLimit { limit: self.ctx.limits.max_logs });
+        if self.tripped() || !self.active || self.log_over_cap() {
             return;
         }
         self.inner.log(context, log);
     }
 
     fn log_full(&mut self, interp: &mut Interpreter, context: &mut CTX, log: Log) {
-        if self.check_runtime_or_aborted() {
+        if self.tripped() || (self.active && self.log_over_cap()) {
             interp.halt(InstructionResult::OutOfGas);
-            return;
+        } else if self.active {
+            self.inner.log_full(interp, context, log);
         }
-        if !self.active {
-            return;
-        }
-        self.logs = self.logs.saturating_add(1);
-        if self.logs > self.ctx.limits.max_logs {
-            self.abort = Some(TraceAbort::LogLimit { limit: self.ctx.limits.max_logs });
-            interp.halt(InstructionResult::OutOfGas);
-            return;
-        }
-        self.inner.log_full(interp, context, log);
     }
 
     fn frame_start(
@@ -607,7 +558,7 @@ where
         context: &mut CTX,
         frame_input: &mut FrameInput,
     ) -> Option<FrameResult> {
-        if self.abort.is_some() || !self.active {
+        if !self.forwarding() {
             return None;
         }
         self.inner.frame_start(context, frame_input)
@@ -619,47 +570,33 @@ where
         frame_input: &FrameInput,
         frame_result: &mut FrameResult,
     ) {
-        if self.abort.is_some() || !self.active {
-            return;
+        if self.forwarding() {
+            self.inner.frame_end(context, frame_input, frame_result);
         }
-        self.inner.frame_end(context, frame_input, frame_result);
     }
 
     fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
-        if self.check_runtime_or_aborted() {
-            return Some(aborted_call_outcome(inputs));
+        if self.tripped() || (self.active && self.frame_over_cap()) {
+            return Some(CallOutcome::new(aborted_result(), inputs.return_memory_offset.clone()));
         }
         if !self.active {
             return None;
-        }
-        self.call_frames = self.call_frames.saturating_add(1);
-        if self.call_frames > self.ctx.limits.max_call_frames {
-            self.abort =
-                Some(TraceAbort::CallFrameLimit { limit: self.ctx.limits.max_call_frames });
-            return Some(aborted_call_outcome(inputs));
         }
         self.inner.call(context, inputs)
     }
 
     fn call_end(&mut self, context: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
-        if self.abort.is_some() || !self.active {
-            return;
+        if self.forwarding() {
+            self.inner.call_end(context, inputs, outcome);
         }
-        self.inner.call_end(context, inputs, outcome);
     }
 
     fn create(&mut self, context: &mut CTX, inputs: &mut CreateInputs) -> Option<CreateOutcome> {
-        if self.check_runtime_or_aborted() {
-            return Some(aborted_create_outcome());
+        if self.tripped() || (self.active && self.frame_over_cap()) {
+            return Some(CreateOutcome::new(aborted_result(), None));
         }
         if !self.active {
             return None;
-        }
-        self.call_frames = self.call_frames.saturating_add(1);
-        if self.call_frames > self.ctx.limits.max_call_frames {
-            self.abort =
-                Some(TraceAbort::CallFrameLimit { limit: self.ctx.limits.max_call_frames });
-            return Some(aborted_create_outcome());
         }
         self.inner.create(context, inputs)
     }
@@ -670,17 +607,15 @@ where
         inputs: &CreateInputs,
         outcome: &mut CreateOutcome,
     ) {
-        if self.abort.is_some() || !self.active {
-            return;
+        if self.forwarding() {
+            self.inner.create_end(context, inputs, outcome);
         }
-        self.inner.create_end(context, inputs, outcome);
     }
 
     fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
-        if self.abort.is_some() || !self.active {
-            return;
+        if self.forwarding() {
+            self.inner.selfdestruct(contract, target, value);
         }
-        self.inner.selfdestruct(contract, target, value);
     }
 }
 

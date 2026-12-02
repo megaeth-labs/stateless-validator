@@ -57,8 +57,16 @@ impl From<TraceError> for SharedTraceError {
     }
 }
 
+impl From<TraceAbort> for SharedTraceError {
+    fn from(abort: TraceAbort) -> Self {
+        Self::Aborted(abort)
+    }
+}
+
 /// Shared outcome broadcast to every waiter attached to an in-flight transaction trace.
 pub(crate) type TxTraceOutcome = Result<RawJson, SharedTraceError>;
+
+type FlightMap = DashMap<TxTraceFlightKey, Arc<InFlightTrace>>;
 
 /// Mutable lifecycle state for one in-flight trace execution.
 struct FlightState {
@@ -77,46 +85,82 @@ struct InFlightTrace {
     waiter_changed: tokio::sync::Notify,
 }
 
-/// RAII waiter handle: decrements the waiter count on drop and cancels the shared execution
-/// only if this was the final active waiter before completion.
-struct FlightWaiter {
-    map: Arc<DashMap<TxTraceFlightKey, Arc<InFlightTrace>>>,
-    key: TxTraceFlightKey,
-    flight: Arc<InFlightTrace>,
-}
+impl InFlightTrace {
+    /// Creates a flight with its initiator as the sole waiter, plus the sender that publishes
+    /// its outcome.
+    fn start() -> (Arc<Self>, watch::Sender<Option<TxTraceOutcome>>) {
+        let (tx, rx) = watch::channel(None);
+        let flight = Arc::new(Self {
+            state: Mutex::new(FlightState {
+                waiters: 1,
+                done: false,
+                cancel: CancellationToken::new(),
+            }),
+            cpu_unclaimed: AtomicU64::new(0),
+            result_rx: rx,
+            #[cfg(test)]
+            waiter_changed: tokio::sync::Notify::new(),
+        });
+        (flight, tx)
+    }
 
-impl Drop for FlightWaiter {
-    fn drop(&mut self) {
-        let cancel_to_fire = {
-            let mut state = self.flight.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.waiters = state.waiters.saturating_sub(1);
-            if state.waiters == 0 && !state.done { Some(state.cancel.clone()) } else { None }
+    fn state(&self) -> std::sync::MutexGuard<'_, FlightState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Attaches one more waiter, unless the flight already lost its last waiter and was
+    /// cancelled (a new caller then starts a fresh flight instead).
+    fn try_join(&self) -> bool {
+        let joined = {
+            let mut state = self.state();
+            let live = state.waiters > 0 && !state.cancel.is_cancelled();
+            state.waiters += usize::from(live);
+            live
         };
         #[cfg(test)]
-        self.flight.waiter_changed.notify_waiters();
-        // Never hold `flight.state` while cancelling or touching `DashMap` to preserve a single
-        // lock order.
-        if let Some(cancel) = cancel_to_fire {
-            cancel.cancel();
-            self.map.remove_if(&self.key, |_, existing| Arc::ptr_eq(existing, &self.flight));
+        if joined {
+            self.waiter_changed.notify_waiters();
         }
+        joined
     }
 }
 
-/// Removes the flight from the map when the runner task exits (normal completion or unwind).
-struct RunnerCleanup {
-    map: Arc<DashMap<TxTraceFlightKey, Arc<InFlightTrace>>>,
+/// RAII handle on a flight, held by each waiter and by the runner task.
+///
+/// A waiter's drop decrements the waiter count and, only if it was the final active waiter
+/// before completion, cancels the shared execution. The runner's drop (normal completion or
+/// unwind) marks the flight done. Either way a finished or cancelled flight leaves the map.
+struct FlightGuard {
+    map: Arc<FlightMap>,
     key: TxTraceFlightKey,
     flight: Arc<InFlightTrace>,
+    runner: bool,
 }
 
-impl Drop for RunnerCleanup {
+impl Drop for FlightGuard {
     fn drop(&mut self) {
-        {
-            let mut state = self.flight.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.done = true;
+        let cancel = {
+            let mut state = self.flight.state();
+            if self.runner {
+                state.done = true;
+                None
+            } else {
+                state.waiters = state.waiters.saturating_sub(1);
+                (state.waiters == 0 && !state.done).then(|| state.cancel.clone())
+            }
+        };
+        #[cfg(test)]
+        if !self.runner {
+            self.flight.waiter_changed.notify_waiters();
         }
-        self.map.remove_if(&self.key, |_, existing| Arc::ptr_eq(existing, &self.flight));
+        // Never hold `flight.state` while cancelling or touching `DashMap` to preserve a single
+        // lock order.
+        if let Some(cancel) = &cancel {
+            cancel.cancel();
+        }
+        if self.runner || cancel.is_some() {
+            self.map.remove_if(&self.key, |_, existing| Arc::ptr_eq(existing, &self.flight));
+        }
     }
 }
 
@@ -132,15 +176,10 @@ pub(crate) struct FlightReply {
     pub(crate) coalesced: bool,
 }
 
-enum FlightSlot {
-    Joined(Arc<InFlightTrace>),
-    Started(Arc<InFlightTrace>, watch::Sender<Option<TxTraceOutcome>>, CancellationToken),
-}
-
 /// Process-wide single-flight map for `debug_traceTransaction`.
 #[derive(Clone, Default)]
 pub(crate) struct TxTraceSingleFlight {
-    in_flight: Arc<DashMap<TxTraceFlightKey, Arc<InFlightTrace>>>,
+    in_flight: Arc<FlightMap>,
 }
 
 impl TxTraceSingleFlight {
@@ -154,74 +193,46 @@ impl TxTraceSingleFlight {
         F: FnOnce(CancellationToken) -> Fut,
         Fut: Future<Output = (TxTraceOutcome, u64)> + Send + 'static,
     {
-        let slot = match self.in_flight.entry(key) {
-            Entry::Occupied(mut occupied) => {
-                let existing = Arc::clone(occupied.get());
-                let joined = {
-                    let mut state = existing.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if state.waiters > 0 && !state.cancel.is_cancelled() {
-                        state.waiters += 1;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if joined {
-                    #[cfg(test)]
-                    existing.waiter_changed.notify_waiters();
-                    FlightSlot::Joined(existing)
-                } else {
-                    let (flight, tx, cancel) = new_flight();
-                    occupied.insert(Arc::clone(&flight));
-                    FlightSlot::Started(flight, tx, cancel)
-                }
-            }
-            Entry::Vacant(vacant) => {
-                let (flight, tx, cancel) = new_flight();
-                vacant.insert(Arc::clone(&flight));
-                FlightSlot::Started(flight, tx, cancel)
+        let (flight, publish) = match self.in_flight.entry(key) {
+            Entry::Occupied(entry) if entry.get().try_join() => (Arc::clone(entry.get()), None),
+            entry => {
+                let (flight, publish) = InFlightTrace::start();
+                entry.insert(Arc::clone(&flight));
+                (flight, Some(publish))
             }
         };
-
-        let (flight, initiator_parts) = match slot {
-            FlightSlot::Joined(existing) => {
-                SingleFlightMetrics::new_for_type("coalesced").record();
-                (existing, None)
-            }
-            FlightSlot::Started(flight, tx, cancel) => {
-                SingleFlightMetrics::new_for_type("new").record();
-                (Arc::clone(&flight), Some((flight, tx, cancel)))
-            }
+        let guard = |runner| FlightGuard {
+            map: Arc::clone(&self.in_flight),
+            key,
+            flight: Arc::clone(&flight),
+            runner,
         };
-
-        let mut rx = flight.result_rx.clone();
-        let waiter =
-            FlightWaiter { map: Arc::clone(&self.in_flight), key, flight: Arc::clone(&flight) };
-
+        let waiter = guard(false);
         #[cfg(test)]
-        let coalesced = initiator_parts.is_none();
-        if let Some((runner_flight, tx, cancel)) = initiator_parts {
-            let fut = start(cancel);
-            let cleanup = RunnerCleanup {
-                map: Arc::clone(&self.in_flight),
-                key,
-                flight: Arc::clone(&runner_flight),
-            };
+        let coalesced = publish.is_none();
+
+        if let Some(publish) = publish {
+            SingleFlightMetrics::new_for_type("new").record();
+            let runner = guard(true);
+            let fut = start(flight.state().cancel.clone());
             tokio::spawn(async move {
-                let _cleanup = cleanup;
                 let (outcome, cpu_ns) = fut.await;
-                runner_flight.cpu_unclaimed.store(cpu_ns, Ordering::Release);
-                let _ = tx.send(Some(outcome));
+                runner.flight.cpu_unclaimed.store(cpu_ns, Ordering::Release);
+                let _ = publish.send(Some(outcome));
+                drop(runner);
             });
+        } else {
+            SingleFlightMetrics::new_for_type("coalesced").record();
         }
 
-        let outcome = match rx.wait_for(|v| v.is_some()).await {
-            Ok(guard) => guard.as_ref().expect("wait_for guarantees Some").clone(),
+        let mut rx = flight.result_rx.clone();
+        let outcome = match rx.wait_for(Option::is_some).await {
+            Ok(published) => published.clone().expect("wait_for guarantees Some"),
             Err(_) => Err(SharedTraceError::Internal(
                 "trace execution task terminated unexpectedly".to_string(),
             )),
         };
-        let cpu_ns = waiter.flight.cpu_unclaimed.swap(0, Ordering::AcqRel);
+        let cpu_ns = flight.cpu_unclaimed.swap(0, Ordering::AcqRel);
         drop(waiter);
 
         FlightReply {
@@ -237,54 +248,29 @@ impl TxTraceSingleFlight {
         self.in_flight.len()
     }
 
-    /// Waits deterministically until the in-flight entry for `key` reaches `expected` waiters.
+    /// Waits deterministically until the in-flight entry for `key` reaches `expected` waiters;
+    /// the entry must exist, so a flight removed early fails the test instead of hanging it.
     #[cfg(test)]
     async fn wait_for_waiters(&self, key: &TxTraceFlightKey, expected: usize) {
+        let flight = self.in_flight.get(key).map(|entry| Arc::clone(entry.value()));
+        let flight = flight.expect("flight must still be in flight");
         loop {
-            let flight = self.in_flight.get(key).map(|entry| Arc::clone(entry.value()));
-            let Some(flight) = flight else {
-                if expected == 0 {
-                    return;
-                }
-                tokio::task::yield_now().await;
-                continue;
-            };
             let notified = flight.waiter_changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let count = flight.state.lock().unwrap_or_else(|e| e.into_inner()).waiters;
-            if count == expected {
+            let waiters = flight.state().waiters;
+            if waiters == expected {
                 return;
             }
+            assert!(waiters > 0, "flight lost every waiter while waiting for {expected}");
             notified.await;
         }
     }
 }
 
-type NewFlightParts =
-    (Arc<InFlightTrace>, watch::Sender<Option<TxTraceOutcome>>, CancellationToken);
-
-fn new_flight() -> NewFlightParts {
-    let cancel = CancellationToken::new();
-    let (tx, rx) = watch::channel(None);
-    let flight = Arc::new(InFlightTrace {
-        state: Mutex::new(FlightState { waiters: 1, done: false, cancel: cancel.clone() }),
-        cpu_unclaimed: AtomicU64::new(0),
-        result_rx: rx,
-        #[cfg(test)]
-        waiter_changed: tokio::sync::Notify::new(),
-    });
-    (flight, tx, cancel)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::atomic::{AtomicBool, AtomicUsize},
-        time::Duration,
-    };
-
-    use tokio::sync::Notify;
+    use tokio::{sync::oneshot, task::JoinHandle};
 
     use super::*;
 
@@ -296,57 +282,67 @@ mod tests {
         }
     }
 
+    fn json(value: serde_json::Value) -> TxTraceOutcome {
+        Ok(RawJson::try_new(&value).unwrap())
+    }
+
+    /// Spawns the initiating caller for `key` running `trace`, returning once the flight
+    /// exists, together with the flight's shared cancellation token.
+    async fn spawn_initiator<Fut>(
+        sf: &TxTraceSingleFlight,
+        key: TxTraceFlightKey,
+        trace: impl FnOnce(CancellationToken) -> Fut + Send + 'static,
+    ) -> (JoinHandle<FlightReply>, CancellationToken)
+    where
+        Fut: Future<Output = (TxTraceOutcome, u64)> + Send + 'static,
+    {
+        let (token_tx, token_rx) = oneshot::channel();
+        let sf = sf.clone();
+        let handle = tokio::spawn(async move {
+            sf.execute(key, move |cancel| {
+                let _ = token_tx.send(cancel.clone());
+                trace(cancel)
+            })
+            .await
+        });
+        (handle, token_rx.await.expect("initiator started"))
+    }
+
+    /// Spawns a caller that must coalesce onto the running flight for `key`, returning once
+    /// the flight counts `waiters` attached callers.
+    async fn spawn_joiner(
+        sf: &TxTraceSingleFlight,
+        key: TxTraceFlightKey,
+        waiters: usize,
+    ) -> JoinHandle<FlightReply> {
+        let joiner = sf.clone();
+        let handle = tokio::spawn(async move {
+            joiner.execute(key, |_| async { unreachable!("must coalesce") }).await
+        });
+        sf.wait_for_waiters(&key, waiters).await;
+        handle
+    }
+
     /// Concurrent callers share one execution, receive the same response bytes, and claim the
     /// worker's CPU time exactly once across the coalesced group.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_callers_coalesce_onto_one_execution() {
         let sf = TxTraceSingleFlight::default();
         let key = test_key(1);
-        let starts = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new(Notify::new());
-        let entered = Arc::new(Notify::new());
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+        let (t1, _) = spawn_initiator(&sf, key, move |_| async move {
+            let _ = gate_rx.await;
+            (json(serde_json::json!({"ok": true})), 42)
+        })
+        .await;
+        let t2 = spawn_joiner(&sf, key, 2).await;
+        gate_tx.send(()).unwrap();
 
-        let sf1 = sf.clone();
-        let starts1 = Arc::clone(&starts);
-        let gate1 = Arc::clone(&gate);
-        let entered1 = Arc::clone(&entered);
-        let t1 = tokio::spawn(async move {
-            sf1.execute(key, move |_cancel| async move {
-                starts1.fetch_add(1, Ordering::Relaxed);
-                entered1.notify_one();
-                gate1.notified().await;
-                let json = RawJson::try_new(&serde_json::json!({"ok": true})).unwrap();
-                (Ok(json), 42)
-            })
-            .await
-        });
-
-        entered.notified().await;
-
-        let sf2 = sf.clone();
-        let starts2 = Arc::clone(&starts);
-        let t2 = tokio::spawn(async move {
-            sf2.execute(key, move |_cancel| async move {
-                starts2.fetch_add(1, Ordering::Relaxed);
-                unreachable!("second caller must coalesce")
-            })
-            .await
-        });
-
-        sf.wait_for_waiters(&key, 2).await;
-        gate.notify_one();
-
-        let (r1, r2) = tokio::join!(t1, t2);
-        let r1 = r1.unwrap();
-        let r2 = r2.unwrap();
-        assert_eq!(starts.load(Ordering::Relaxed), 1);
-        assert!(!r1.coalesced);
-        assert!(r2.coalesced);
+        let (r1, r2) = (t1.await.unwrap(), t2.await.unwrap());
+        assert!(!r1.coalesced && r2.coalesced);
         assert_eq!(r1.cpu_ns + r2.cpu_ns, 42, "worker CPU must be attributed once, not doubled");
         assert!(r1.cpu_ns == 0 || r2.cpu_ns == 0);
-        let j1 = r1.outcome.unwrap();
-        let j2 = r2.outcome.unwrap();
-        assert!(j1.shares_bytes_with(&j2));
+        assert!(r1.outcome.unwrap().shares_bytes_with(&r2.outcome.unwrap()));
         assert_eq!(sf.active_flights(), 0);
     }
 
@@ -356,44 +352,48 @@ mod tests {
     async fn dropping_initiator_does_not_cancel_while_second_waiter_is_active() {
         let sf = TxTraceSingleFlight::default();
         let key = test_key(2);
-        let cancel_observed = Arc::new(AtomicBool::new(false));
-        let entered = Arc::new(Notify::new());
-        let gate = Arc::new(Notify::new());
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+        let (t1, _) = spawn_initiator(&sf, key, move |cancel| async move {
+            let _ = gate_rx.await;
+            (json(serde_json::json!({"cancelled": cancel.is_cancelled()})), 77)
+        })
+        .await;
+        let t2 = spawn_joiner(&sf, key, 2).await;
 
-        let sf1 = sf.clone();
-        let cancel_obs = Arc::clone(&cancel_observed);
-        let entered1 = Arc::clone(&entered);
-        let gate1 = Arc::clone(&gate);
-        let t1 = tokio::spawn(async move {
-            sf1.execute(key, move |cancel| async move {
-                entered1.notify_one();
-                gate1.notified().await;
-                cancel_obs.store(cancel.is_cancelled(), Ordering::Relaxed);
-                let json = RawJson::try_new(&serde_json::json!({"shared": 1})).unwrap();
-                (Ok(json), 77)
-            })
-            .await
-        });
-
-        entered.notified().await;
-
-        let sf2 = sf.clone();
-        let t2 = tokio::spawn(async move {
-            sf2.execute(key, move |_c| async move { unreachable!("must coalesce") }).await
-        });
-
-        sf.wait_for_waiters(&key, 2).await;
-        // Disconnect the initiator while t2 is still waiting.
+        // Disconnect the initiator while t2 is still waiting, then release the runner.
         t1.abort();
         let _ = t1.await;
         sf.wait_for_waiters(&key, 1).await;
+        gate_tx.send(()).unwrap();
 
-        // Release the runner; t2 must succeed, claim CPU, and cancel must never have tripped.
-        gate.notify_one();
         let r2 = t2.await.unwrap();
-        assert!(!cancel_observed.load(Ordering::Relaxed), "shared flight must not cancel early");
+        assert_eq!(r2.outcome.unwrap().as_str(), r#"{"cancelled":false}"#);
         assert_eq!(r2.cpu_ns, 77, "surviving waiter must inherit CPU attribution");
-        assert_eq!(r2.outcome.unwrap().as_str(), r#"{"shared":1}"#);
+        assert_eq!(sf.active_flights(), 0);
+    }
+
+    /// Dropping the last remaining waiter trips cancellation and clears the flight map so a
+    /// subsequent request starts fresh; dropping any earlier waiter does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_last_waiter_cancels_shared_execution() {
+        let sf = TxTraceSingleFlight::default();
+        let key = test_key(3);
+        let (t1, cancel) = spawn_initiator(&sf, key, |cancel| async move {
+            cancel.cancelled().await;
+            (Err(SharedTraceError::Aborted(TraceAbort::Cancelled)), 0)
+        })
+        .await;
+        let t2 = spawn_joiner(&sf, key, 2).await;
+
+        t1.abort();
+        let _ = t1.await;
+        sf.wait_for_waiters(&key, 1).await;
+        assert!(!cancel.is_cancelled(), "must not cancel while the second waiter is alive");
+
+        // Cancellation fires synchronously in the final waiter's drop.
+        t2.abort();
+        let _ = t2.await;
+        assert!(cancel.is_cancelled(), "dropping the final waiter must trip cancellation");
         assert_eq!(sf.active_flights(), 0);
     }
 
@@ -402,68 +402,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn error_outcome_still_returns_worker_cpu() {
         let sf = TxTraceSingleFlight::default();
-        let key = test_key(4);
-
+        let abort = TraceAbort::CallFrameLimit { limit: 10 };
+        let expected = abort.clone();
         let reply = sf
-            .execute(key, move |_cancel| async move {
-                (Err(SharedTraceError::Aborted(TraceAbort::CallFrameLimit { limit: 10 })), 123_456)
-            })
+            .execute(
+                test_key(4),
+                |_| async move { (Err(SharedTraceError::Aborted(abort)), 123_456) },
+            )
             .await;
-
-        assert!(matches!(
-            reply.outcome,
-            Err(SharedTraceError::Aborted(TraceAbort::CallFrameLimit { limit: 10 }))
-        ));
+        assert!(matches!(reply.outcome, Err(SharedTraceError::Aborted(got)) if got == expected));
         assert_eq!(reply.cpu_ns, 123_456);
-        assert_eq!(sf.active_flights(), 0);
-    }
-
-    /// Dropping the last remaining waiter trips cancellation promptly and clears the flight
-    /// map so a subsequent request starts fresh.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dropping_last_waiter_cancels_shared_execution() {
-        let sf = TxTraceSingleFlight::default();
-        let key = test_key(3);
-        let entered = Arc::new(Notify::new());
-        let cancelled = Arc::new(Notify::new());
-
-        let sf1 = sf.clone();
-        let entered1 = Arc::clone(&entered);
-        let cancelled1 = Arc::clone(&cancelled);
-        let t1 = tokio::spawn(async move {
-            sf1.execute(key, move |cancel| async move {
-                entered1.notify_one();
-                cancel.cancelled().await;
-                assert!(cancel.is_cancelled());
-                cancelled1.notify_one();
-                (Err(SharedTraceError::Aborted(TraceAbort::Cancelled)), 0)
-            })
-            .await
-        });
-
-        entered.notified().await;
-
-        let sf2 = sf.clone();
-        let t2 = tokio::spawn(async move {
-            sf2.execute(key, move |_c| async move { unreachable!("must coalesce") }).await
-        });
-
-        sf.wait_for_waiters(&key, 2).await;
-        t1.abort();
-        let _ = t1.await;
-        sf.wait_for_waiters(&key, 1).await;
-        // Still one waiter (t2) active: runner must not have been cancelled yet.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(30), cancelled.notified()).await.is_err(),
-            "must not cancel while second waiter is alive"
-        );
-
-        // Drop the final waiter: cancellation must fire immediately.
-        t2.abort();
-        let _ = t2.await;
-        tokio::time::timeout(Duration::from_secs(2), cancelled.notified())
-            .await
-            .expect("dropping the final waiter must trip cancellation");
         assert_eq!(sf.active_flights(), 0);
     }
 }

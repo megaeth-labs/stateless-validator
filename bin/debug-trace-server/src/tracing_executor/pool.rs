@@ -9,10 +9,13 @@
 //! on the request future, so dropping the caller's future cannot release the slot until the
 //! blocking task has actually observed cancellation and exited.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use eyre::Result;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -40,30 +43,6 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         s.clone()
     } else {
         "non-string panic payload".to_string()
-    }
-}
-
-/// Cancels a [`CancellationToken`] if the owning future is dropped before completion.
-struct CancelOnDrop {
-    cancel: CancellationToken,
-    armed: bool,
-}
-
-impl CancelOnDrop {
-    fn new(cancel: CancellationToken) -> Self {
-        Self { cancel, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if self.armed {
-            self.cancel.cancel();
-        }
     }
 }
 
@@ -102,7 +81,7 @@ impl TracePool {
 
     /// Computes the effective per-request trace timeout, always capped by the server's
     /// configured maximum timeout so callers cannot extend past it.
-    pub fn effective_timeout(&self, requested: Option<std::time::Duration>) -> std::time::Duration {
+    pub fn effective_timeout(&self, requested: Option<Duration>) -> Duration {
         requested.map_or(self.limits.timeout, |d| d.min(self.limits.timeout))
     }
 
@@ -110,6 +89,13 @@ impl TracePool {
     #[cfg(test)]
     pub fn available_permits(&self) -> usize {
         self.semaphore.available_permits()
+    }
+
+    /// Resolves once every worker permit is back, i.e. every dispatched closure has exited.
+    #[cfg(test)]
+    pub async fn wait_idle(&self) {
+        let all = u32::try_from(self.max_concurrent).expect("test pool size fits u32");
+        drop(self.semaphore.acquire_many(all).await.expect("trace pool semaphore open"));
     }
 
     /// Runs a trace closure on the blocking pool for a single caller.
@@ -123,7 +109,7 @@ impl TracePool {
         &self,
         hold_until_exit: H,
         request_start: Instant,
-        requested_timeout: Option<std::time::Duration>,
+        requested_timeout: Option<Duration>,
         f: F,
     ) -> Result<T, TraceError>
     where
@@ -132,11 +118,11 @@ impl TracePool {
         F: FnOnce(TraceExecutionContext) -> Result<T, TraceError> + Send + 'static,
     {
         let cancel = CancellationToken::new();
-        let mut cancel_guard = CancelOnDrop::new(cancel.clone());
+        let cancel_on_drop = cancel.clone().drop_guard();
         let (result, cpu_ns) = self
             .run_cancellable(cancel, hold_until_exit, request_start, requested_timeout, f)
             .await;
-        cancel_guard.disarm();
+        cancel_on_drop.disarm();
         crate::middleware::timing::record_off_thread_cpu(cpu_ns);
         result
     }
@@ -151,7 +137,7 @@ impl TracePool {
         cancel: CancellationToken,
         hold_until_exit: H,
         request_start: Instant,
-        requested_timeout: Option<std::time::Duration>,
+        requested_timeout: Option<Duration>,
         f: F,
     ) -> (Result<T, TraceError>, u64)
     where
@@ -163,27 +149,20 @@ impl TracePool {
             return (Err(TraceError::Aborted(TraceAbort::Cancelled)), 0);
         }
 
-        let effective_timeout = self.effective_timeout(requested_timeout);
-        let effective_limits = TraceLimits { timeout: effective_timeout, ..self.limits };
-        let deadline = safe_deadline(request_start, effective_timeout);
+        let timeout = self.effective_timeout(requested_timeout);
+        let deadline = safe_deadline(request_start, timeout);
         if Instant::now() >= deadline {
-            return (
-                Err(TraceError::Aborted(TraceAbort::Timeout { timeout: effective_timeout })),
-                0,
-            );
+            return (Err(TraceError::Aborted(TraceAbort::Timeout { timeout })), 0);
         }
 
-        let permit = match self.acquire_permit(deadline, effective_timeout, &cancel).await {
-            Ok(permit) => permit,
+        let permit = match self.acquire_permit(deadline, timeout, &cancel).await {
+            Ok(permit) if !cancel.is_cancelled() => permit,
+            Ok(_) => return (Err(TraceError::Aborted(TraceAbort::Cancelled)), 0),
             Err(err) => return (Err(err), 0),
         };
 
-        if cancel.is_cancelled() {
-            drop(permit);
-            return (Err(TraceError::Aborted(TraceAbort::Cancelled)), 0);
-        }
-
-        let exec_ctx = TraceExecutionContext::with_deadline(effective_limits, deadline, cancel);
+        let limits = TraceLimits { timeout, ..self.limits };
+        let exec_ctx = TraceExecutionContext { limits, deadline, cancel };
         let span = tracing::Span::current();
         let (tx, rx) = oneshot::channel();
         self.pool.spawn(move || {
@@ -208,22 +187,19 @@ impl TracePool {
             let _ = tx.send((result, cpu_ns));
         });
 
-        match rx.await {
-            Ok((result, cpu_ns)) => (result, cpu_ns),
-            Err(_) => {
-                (Err(TraceError::Panic("trace worker terminated unexpectedly".to_string())), 0)
-            }
-        }
+        rx.await.unwrap_or_else(|_| {
+            (Err(TraceError::Panic("trace worker terminated unexpectedly".to_string())), 0)
+        })
     }
 
     async fn acquire_permit(
         &self,
         deadline: Instant,
-        timeout: std::time::Duration,
+        timeout: Duration,
         cancel: &CancellationToken,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, TraceError> {
-        let sem = Arc::clone(&self.semaphore);
-        let acquire = tokio::time::timeout_at(deadline.into(), sem.acquire_owned());
+    ) -> Result<OwnedSemaphorePermit, TraceError> {
+        let acquire =
+            tokio::time::timeout_at(deadline.into(), Arc::clone(&self.semaphore).acquire_owned());
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(TraceError::Aborted(TraceAbort::Cancelled)),

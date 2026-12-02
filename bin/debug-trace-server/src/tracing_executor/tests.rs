@@ -1,8 +1,5 @@
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -19,81 +16,88 @@ use stateless_core::{
     light_witness::{LightWitness, LightWitnessExecutor},
 };
 use stateless_test_utils::fixtures::TestFixtures;
-use tokio_util::sync::CancellationToken;
+use tokio::sync::oneshot;
 
 use super::*;
 use crate::data_provider::{BlockData, test_support::fixture_block_data};
 
 fn default_ctx() -> TraceExecutionContext {
-    TraceExecutionContext::new(TraceLimits::default(), CancellationToken::new())
+    TraceExecutionContext::new(TraceLimits::default())
 }
 
-fn ctx_with_limits(limits: TraceLimits) -> TraceExecutionContext {
-    TraceExecutionContext::new(limits, CancellationToken::new())
+fn builtin(tracer: GethDebugBuiltInTracerType) -> GethDebugTracingOptions {
+    GethDebugTracingOptions {
+        tracer: Some(GethDebugTracerType::BuiltInTracer(tracer)),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn call_tracer() -> GethDebugTracingOptions {
+    builtin(GethDebugBuiltInTracerType::CallTracer)
+}
+
+fn call_tracer_with_logs() -> GethDebugTracingOptions {
+    GethDebugTracingOptions {
+        tracer_config: GethDebugTracerConfig(serde_json::json!({"withLog": true})),
+        ..call_tracer()
+    }
+}
+
+/// Emits bytecode that runs `prelude`, then executes `body` `count` times in a decrement loop
+/// (with the remaining count on top of the stack), then stops.
+fn counted_loop(prelude: &[u8], count: u32, body: &[u8]) -> Bytecode {
+    let mut code = prelude.to_vec();
+    code.push(0x63); // PUSH4 count
+    code.extend_from_slice(&count.to_be_bytes());
+    let loop_pc = code.len() as u8;
+    // JUMPDEST, DUP1, ISZERO, PUSH1 <done_pc>, JUMPI
+    code.extend_from_slice(&[0x5b, 0x80, 0x15, 0x60, 0x00, 0x57]);
+    let done_patch = code.len() - 2;
+    code.extend_from_slice(body);
+    // PUSH1 1, SWAP1, SUB, PUSH1 loop_pc, JUMP
+    code.extend_from_slice(&[0x60, 0x01, 0x90, 0x03, 0x60, loop_pc, 0x56]);
+    code[done_patch] = code.len() as u8;
+    code.extend_from_slice(&[0x5b, 0x00]); // JUMPDEST, STOP
+    Bytecode::new_raw(Bytes::from(code))
 }
 
 /// Emits bytecode that loops `n_calls` times issuing `STATICCALL` to itself, where each child
 /// sees the `0xdead` marker in calldata and returns immediately.
-pub(crate) fn wide_calls_bytecode(n_calls: u16) -> Bytecode {
-    let mut code = Vec::new();
-    // Child check: if CALLDATALOAD(0) == 0xdead -> STOP
-    code.extend_from_slice(&[
-        0x60,
-        0x00, // PUSH1 0
+pub(crate) fn wide_calls_bytecode(n_calls: u32) -> Bytecode {
+    let prelude = [
+        0x60, 0x00, // PUSH1 0
         0x35, // CALLDATALOAD
-        0x61,
-        0xde,
-        0xad, // PUSH2 0xdead
+        0x61, 0xde, 0xad, // PUSH2 0xdead
         0x14, // EQ
         0x15, // ISZERO
-        0x60,
-        0x0c, // PUSH1 0x0c (parent entry)
+        0x60, 0x0c, // PUSH1 0x0c (parent entry)
         0x57, // JUMPI
         0x00, // STOP (child exits)
         0x5b, // JUMPDEST (0x0c: parent entry)
-        0x61,
-        0xde,
-        0xad, // PUSH2 0xdead
-        0x60,
-        0x00, // PUSH1 0
+        0x61, 0xde, 0xad, // PUSH2 0xdead
+        0x60, 0x00, // PUSH1 0
         0x52, // MSTORE
-        0x61,
-        (n_calls >> 8) as u8,
-        n_calls as u8, // PUSH2 n_calls
-    ]);
-    let loop_pc = code.len() as u8;
-    code.push(0x5b); // JUMPDEST (loop_pc)
-    code.push(0x80); // DUP1
-    code.push(0x15); // ISZERO
-    let done_jump_patch = code.len() + 1;
-    code.extend_from_slice(&[0x60, 0x00, 0x57]); // PUSH1 <done_pc>, JUMPI
-    // STATICCALL(gas=0xffff, addr=ADDRESS, argsOff=0, argsSize=32, retOff=0, retSize=0)
-    code.extend_from_slice(&[
-        0x60, 0x00, // retSize = 0
-        0x60, 0x00, // retOff = 0
-        0x60, 0x20, // argsSize = 32
-        0x60, 0x00, // argsOff = 0
-        0x30, // ADDRESS
-        0x61, 0xff, 0xff, // gas = 0xffff
-        0xfa, // STATICCALL
-        0x50, // POP
-        0x60, 0x01, // PUSH1 1
-        0x90, // SWAP1
-        0x03, // SUB
-        0x60, loop_pc, // PUSH1 loop_pc
-        0x56,    // JUMP
-    ]);
-    let done_pc = code.len() as u8;
-    code[done_jump_patch] = done_pc;
-    code.extend_from_slice(&[0x5b, 0x00]); // JUMPDEST, STOP
-    Bytecode::new_raw(Bytes::from(code))
+    ];
+    // STATICCALL(gas=0xffff, addr=ADDRESS, argsOff=0, argsSize=32, retOff=0, retSize=0), POP
+    let body = [0x60, 0x00, 0x60, 0x00, 0x60, 0x20, 0x60, 0x00, 0x30, 0x61, 0xff, 0xff, 0xfa, 0x50];
+    counted_loop(&prelude, n_calls, &body)
+}
+
+/// Emits bytecode that loops `n_logs` times executing `LOG0(0, 0)`.
+fn many_logs_bytecode(n_logs: u32) -> Bytecode {
+    counted_loop(&[], n_logs, &[0x60, 0x00, 0x60, 0x00, 0xa0])
+}
+
+/// Emits bytecode that runs `iterations` rounds of a tight decrement loop.
+pub(crate) fn cheap_loop_bytecode(iterations: u32) -> Bytecode {
+    counted_loop(&[], iterations, &[])
 }
 
 /// Emits bytecode that recursively `STATICCALL`s itself `depth` levels deep.
 ///
 /// Recursive invocations pass `0xBEEF_0000 | remaining` in calldata word 0; the root call
 /// starts from `depth` regardless of external calldata.
-pub(crate) fn deep_calls_bytecode(depth: u16) -> Bytecode {
+fn deep_calls_bytecode(depth: u16) -> Bytecode {
     let mut code = Vec::new();
     // Check whether (CALLDATALOAD(0) >> 16) == 0xBEEF
     code.extend_from_slice(&[
@@ -153,56 +157,6 @@ pub(crate) fn deep_calls_bytecode(depth: u16) -> Bytecode {
         0xfa, // STATICCALL
         0x50, // POP
         0x00, // STOP
-    ]);
-    let done_pc = code.len() as u8;
-    code[done_patch] = done_pc;
-    code.extend_from_slice(&[0x5b, 0x00]); // JUMPDEST, STOP
-    Bytecode::new_raw(Bytes::from(code))
-}
-
-/// Emits bytecode that loops `n_logs` times executing `LOG0(0, 0)`.
-pub(crate) fn many_logs_bytecode(n_logs: u16) -> Bytecode {
-    let mut code = Vec::new();
-    code.extend_from_slice(&[0x61, (n_logs >> 8) as u8, n_logs as u8]); // PUSH2 n_logs
-    let loop_pc = code.len() as u8;
-    code.push(0x5b); // JUMPDEST
-    code.push(0x80); // DUP1
-    code.push(0x15); // ISZERO
-    let done_patch = code.len() + 1;
-    code.extend_from_slice(&[0x60, 0x00, 0x57]); // PUSH1 <done_pc>, JUMPI
-    code.extend_from_slice(&[
-        0x60, 0x00, // size = 0
-        0x60, 0x00, // offset = 0
-        0xa0, // LOG0
-        0x60, 0x01, // PUSH1 1
-        0x90, // SWAP1
-        0x03, // SUB
-        0x60, loop_pc, // PUSH1 loop_pc
-        0x56,    // JUMP
-    ]);
-    let done_pc = code.len() as u8;
-    code[done_patch] = done_pc;
-    code.extend_from_slice(&[0x5b, 0x00]); // JUMPDEST, STOP
-    Bytecode::new_raw(Bytes::from(code))
-}
-
-/// Emits bytecode that runs `iterations` rounds of a tight decrement loop.
-pub(crate) fn cheap_loop_bytecode(iterations: u32) -> Bytecode {
-    let mut code = Vec::new();
-    code.push(0x63); // PUSH4
-    code.extend_from_slice(&iterations.to_be_bytes());
-    let loop_pc = code.len() as u8;
-    code.push(0x5b); // JUMPDEST
-    code.push(0x80); // DUP1
-    code.push(0x15); // ISZERO
-    let done_patch = code.len() + 1;
-    code.extend_from_slice(&[0x60, 0x00, 0x57]); // PUSH1 <done_pc>, JUMPI
-    code.extend_from_slice(&[
-        0x60, 0x01, // PUSH1 1
-        0x90, // SWAP1
-        0x03, // SUB
-        0x60, loop_pc, // PUSH1 loop_pc
-        0x56,    // JUMP
     ]);
     let done_pc = code.len() as u8;
     code[done_patch] = done_pc;
@@ -339,39 +293,17 @@ fn test_flat_call_tracer_config() {
 }
 
 #[test]
-fn js_tracer_is_rejected_by_executor() {
-    let chain_spec =
-        ChainSpec::from_genesis(TestFixtures::synthetic_shared().load_genesis().expect("genesis"));
-    let BlockData { block, witness, contracts } = fixture_block_data();
-    let opts = GethDebugTracingOptions {
-        tracer: Some(GethDebugTracerType::JsTracer(
-            "{ result: function() { return {}; } }".to_string(),
-        )),
-        ..Default::default()
-    };
-
-    let err = trace_block(&chain_spec, &block, &witness, &contracts, opts.clone(), default_ctx())
-        .expect_err("custom JS tracer must be rejected in trace_block");
-    assert!(
-        matches!(&err, TraceError::Request(msg) if msg.contains("Unsupported tracer")),
-        "got: {err:?}"
-    );
-
-    let err = trace_transaction(&chain_spec, &block, 0, &witness, &contracts, opts, default_ctx())
-        .expect_err("custom JS tracer must be rejected in trace_transaction");
-    assert!(
-        matches!(&err, TraceError::Request(msg) if msg.contains("Unsupported tracer")),
-        "got: {err:?}"
-    );
-}
-
-#[test]
 fn test_default_struct_logger() {
     let opts = GethDebugTracingOptions::default();
     assert!(opts.tracer.is_none());
     let _config = TracingInspectorConfig::from_geth_config(&opts.config);
 }
 
+/// The error discriminant the RPC layer keys cache hygiene off: a replay failure
+/// (here: every bytecode missing from the contracts map) aborts the block trace with
+/// [`TraceError::Data`] instead of returning `Ok` full of `TraceResult::Error`
+/// entries, while an unparsable mux config over healthy data is
+/// [`TraceError::Request`].
 #[test]
 fn trace_block_discriminates_data_and_request_errors() {
     let chain_spec =
@@ -399,6 +331,12 @@ fn trace_block_discriminates_data_and_request_errors() {
     assert!(matches!(err, TraceError::Request(_)), "got: {err:?}");
 }
 
+/// `trace_transaction` replays the preceding transactions under a recording-free
+/// inspector and only then installs the real tracer, while `trace_block` keeps the tracer
+/// installed throughout. The frame for transaction `k` must come out byte-identical either
+/// way, for every transaction of every fixture block and on every inspector-based path —
+/// the preceding replay may not leave anything behind in the executor that the recording
+/// inspector would have shaped differently.
 #[test]
 fn single_transaction_trace_is_byte_identical_to_its_block_trace_frame() {
     let fixtures = TestFixtures::synthetic_shared();
@@ -484,547 +422,313 @@ fn single_transaction_trace_is_byte_identical_to_its_block_trace_frame() {
 }
 
 #[test]
-fn malformed_tracer_config_is_rejected_not_defaulted() {
+fn malformed_tracer_config_and_js_tracers_are_rejected_not_defaulted() {
     let chain_spec =
         ChainSpec::from_genesis(TestFixtures::synthetic_shared().load_genesis().expect("genesis"));
     let BlockData { block, witness, contracts } = fixture_block_data();
 
-    let malformed = [
-        (GethDebugBuiltInTracerType::CallTracer, serde_json::json!({"onlyTopCall": "yes"})),
-        (GethDebugBuiltInTracerType::PreStateTracer, serde_json::json!({"diffMode": "yes"})),
-        (
-            GethDebugBuiltInTracerType::FlatCallTracer,
-            serde_json::json!({"convertParityErrors": "yes"}),
-        ),
-        (GethDebugBuiltInTracerType::MuxTracer, serde_json::json!({"notATracer": {}})),
-    ];
-    for (tracer, config) in malformed {
-        let opts = GethDebugTracingOptions {
-            tracer: Some(GethDebugTracerType::BuiltInTracer(tracer)),
-            tracer_config: GethDebugTracerConfig(config),
-            ..Default::default()
-        };
-
-        let err =
-            trace_block(&chain_spec, &block, &witness, &contracts, opts.clone(), default_ctx())
-                .expect_err("malformed config must fail the block trace");
-        assert!(
-            matches!(&err, TraceError::Request(msg) if msg.contains("tracerConfig")),
-            "got: {err:?}"
-        );
-
-        let err =
-            trace_transaction(&chain_spec, &block, 0, &witness, &contracts, opts, default_ctx())
-                .expect_err("malformed config must fail the tx trace");
-        assert!(
-            matches!(&err, TraceError::Request(msg) if msg.contains("tracerConfig")),
-            "got: {err:?}"
-        );
-    }
-
-    let opts = GethDebugTracingOptions {
-        tracer: Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer)),
-        tracer_config: GethDebugTracerConfig(serde_json::json!({"onlyTopCall": true})),
+    let with_config = |tracer, config| GethDebugTracingOptions {
+        tracer_config: GethDebugTracerConfig(config),
+        ..builtin(tracer)
+    };
+    let js = GethDebugTracingOptions {
+        tracer: Some(GethDebugTracerType::JsTracer(
+            "{ result: function() { return {}; } }".to_string(),
+        )),
         ..Default::default()
     };
+    let rejected = [
+        (
+            with_config(
+                GethDebugBuiltInTracerType::CallTracer,
+                serde_json::json!({"onlyTopCall": "yes"}),
+            ),
+            "tracerConfig",
+        ),
+        (
+            with_config(
+                GethDebugBuiltInTracerType::PreStateTracer,
+                serde_json::json!({"diffMode": "yes"}),
+            ),
+            "tracerConfig",
+        ),
+        (
+            with_config(
+                GethDebugBuiltInTracerType::FlatCallTracer,
+                serde_json::json!({"convertParityErrors": "yes"}),
+            ),
+            "tracerConfig",
+        ),
+        (
+            with_config(
+                GethDebugBuiltInTracerType::MuxTracer,
+                serde_json::json!({"notATracer": {}}),
+            ),
+            "tracerConfig",
+        ),
+        (js, "Unsupported tracer"),
+    ];
+    for (opts, needle) in rejected {
+        let block_err =
+            trace_block(&chain_spec, &block, &witness, &contracts, opts.clone(), default_ctx());
+        let tx_err =
+            trace_transaction(&chain_spec, &block, 0, &witness, &contracts, opts, default_ctx());
+        for err in [block_err.map(drop), tx_err.map(drop)] {
+            assert!(
+                matches!(&err, Err(TraceError::Request(msg)) if msg.contains(needle)),
+                "expected a request error mentioning {needle:?}, got: {err:?}"
+            );
+        }
+    }
+
+    let opts = with_config(
+        GethDebugBuiltInTracerType::CallTracer,
+        serde_json::json!({"onlyTopCall": true}),
+    );
     trace_block(&chain_spec, &block, &witness, &contracts, opts, default_ctx())
         .expect("a well-formed config must trace");
 }
 
-#[test]
-fn deep_call_tree_hits_call_frame_limit_across_tracers() {
-    let (chain_spec, data) = synthetic_block_with_bytecode(deep_calls_bytecode(60), 5_000_000);
-    let target_idx = data.block.transactions.len() - 1;
+/// A synthetic block plus the four executor entry points, so limit tests read as
+/// `(entry point, limits) -> outcome`.
+struct Synthetic {
+    chain_spec: ChainSpec,
+    data: BlockData,
+}
 
-    let call_opts = GethDebugTracingOptions {
-        tracer: Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer)),
-        ..Default::default()
-    };
+/// One executor entry point, traced over the block's last transaction for the `*Tx` variants.
+#[derive(Clone)]
+enum Entry {
+    Block(GethDebugTracingOptions),
+    Tx(GethDebugTracingOptions),
+    ParityBlock,
+    ParityTx,
+}
 
-    // Control: succeeds when the cap accommodates the tree.
-    let ok_limits = TraceLimits { max_call_frames: 200, ..TraceLimits::default() };
-    trace_transaction(
-        &chain_spec,
-        &data.block,
-        target_idx,
-        &data.witness,
-        &data.contracts,
-        call_opts.clone(),
-        ctx_with_limits(ok_limits),
-    )
-    .expect("deep call tree within cap must succeed");
+impl Synthetic {
+    fn new(bytecode: Bytecode, gas_limit: u64) -> Self {
+        let (chain_spec, data) = synthetic_block_with_bytecode(bytecode, gas_limit);
+        Self { chain_spec, data }
+    }
 
-    // Tight cap: callTracer, default struct logger, and parity tracer all abort cleanly.
-    let tight_limits = TraceLimits { max_call_frames: 20, ..TraceLimits::default() };
+    /// Like [`Self::new`], with the block's final deposit replicated into `copies` transactions
+    /// (distinct deposit hashes), so a block can exceed a per-tx cap in aggregate while every
+    /// individual transaction stays within it.
+    fn replicated(bytecode: Bytecode, copies: usize) -> Self {
+        let mut block = Self::new(bytecode, 5_000_000);
+        let BlockTransactions::Full(ref mut txs) = block.data.block.transactions else {
+            panic!("expected full transactions");
+        };
+        let template = txs.last().expect("at least one tx").clone();
+        let sender = template.inner.inner.signer();
+        let OpTxEnvelope::Deposit(ref sealed_dep) = *template.inner.inner.inner() else {
+            panic!("expected deposit tx template");
+        };
+        let base_deposit = sealed_dep.inner().clone();
+        for i in 1..copies {
+            let dep = TxDeposit {
+                source_hash: B256::from([(0x20 + i) as u8; 32]),
+                ..base_deposit.clone()
+            };
+            let tx_hash = B256::from([(0x80 + i) as u8; 32]);
+            let mut cloned = template.clone();
+            cloned.inner.inner = alloy_consensus::transaction::Recovered::new_unchecked(
+                OpTxEnvelope::Deposit(Sealed::new_unchecked(dep, tx_hash)),
+                sender,
+            );
+            cloned.transaction_index = Some(txs.len() as u64);
+            txs.push(cloned);
+        }
+        let header = &mut block.data.block.header.inner;
+        header.gas_limit = header.gas_limit.saturating_mul(copies as u64 + 1);
+        block
+    }
 
-    let err = trace_transaction(
-        &chain_spec,
-        &data.block,
-        target_idx,
-        &data.witness,
-        &data.contracts,
-        call_opts,
-        ctx_with_limits(tight_limits),
-    )
-    .expect_err("callTracer must enforce call-frame limit");
-    assert!(
-        matches!(err, TraceError::Aborted(TraceAbort::CallFrameLimit { limit: 20 })),
-        "{err:?}"
-    );
+    fn run(&self, entry: &Entry, limits: TraceLimits) -> Result<(), TraceError> {
+        let Self { chain_spec, data: BlockData { block, witness, contracts } } = self;
+        let ctx = TraceExecutionContext::new(limits);
+        let target = block.transactions.len() - 1;
+        match entry.clone() {
+            Entry::Block(opts) => {
+                trace_block(chain_spec, block, witness, contracts, opts, ctx).map(drop)
+            }
+            Entry::Tx(opts) => {
+                trace_transaction(chain_spec, block, target, witness, contracts, opts, ctx)
+                    .map(drop)
+            }
+            Entry::ParityBlock => {
+                parity_trace_block(chain_spec, block, witness, contracts, ctx).map(drop)
+            }
+            Entry::ParityTx => {
+                parity_trace_transaction(chain_spec, block, target, witness, contracts, ctx)
+                    .map(drop)
+            }
+        }
+    }
+}
 
-    let err = trace_transaction(
-        &chain_spec,
-        &data.block,
-        target_idx,
-        &data.witness,
-        &data.contracts,
-        GethDebugTracingOptions::default(),
-        ctx_with_limits(tight_limits),
-    )
-    .expect_err("default struct logger must enforce call-frame limit");
-    assert!(
-        matches!(err, TraceError::Aborted(TraceAbort::CallFrameLimit { limit: 20 })),
-        "{err:?}"
-    );
+fn frames(max_call_frames: u64) -> TraceLimits {
+    TraceLimits { max_call_frames, ..TraceLimits::default() }
+}
 
-    let err = parity_trace_transaction(
-        &chain_spec,
-        &data.block,
-        target_idx,
-        &data.witness,
-        &data.contracts,
-        ctx_with_limits(tight_limits),
-    )
-    .expect_err("parity tracer must enforce call-frame limit");
-    assert!(
-        matches!(err, TraceError::Aborted(TraceAbort::CallFrameLimit { limit: 20 })),
-        "{err:?}"
-    );
+fn logs(max_logs: u64) -> TraceLimits {
+    TraceLimits { max_logs, ..TraceLimits::default() }
+}
+
+/// Runs each `(block, entry, limits, expected)` case: `None` must trace, `Some(abort)` must
+/// halt with exactly that typed reason.
+fn assert_outcomes(cases: &[(&Synthetic, Entry, TraceLimits, Option<TraceAbort>)]) {
+    for (i, (block, entry, limits, expected)) in cases.iter().enumerate() {
+        match (block.run(entry, *limits), expected) {
+            (Ok(()), None) => {}
+            (Err(TraceError::Aborted(abort)), Some(want)) if abort == *want => {}
+            (got, _) => panic!("case {i}: expected {expected:?}, got {got:?}"),
+        }
+    }
 }
 
 #[test]
-fn wide_call_tree_hits_call_frame_limit_before_deadline() {
-    let (chain_spec, data) = synthetic_block_with_bytecode(wide_calls_bytecode(250), 5_000_000);
-    let target_idx = data.block.transactions.len() - 1;
-
-    let call_opts = GethDebugTracingOptions {
-        tracer: Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer)),
-        ..Default::default()
-    };
-
-    // Control: succeeds under a sufficient limit.
-    let ok_limits = TraceLimits { max_call_frames: 500, ..TraceLimits::default() };
-    trace_transaction(
-        &chain_spec,
-        &data.block,
-        target_idx,
-        &data.witness,
-        &data.contracts,
-        call_opts.clone(),
-        ctx_with_limits(ok_limits),
-    )
-    .expect("wide call tree within cap must succeed");
-
-    // Tight cap: aborts cleanly with CallFrameLimit (not timeout).
-    let tight_limits = TraceLimits { max_call_frames: 50, ..TraceLimits::default() };
-    let err = trace_block(
-        &chain_spec,
-        &data.block,
-        &data.witness,
-        &data.contracts,
-        call_opts,
-        ctx_with_limits(tight_limits),
-    )
-    .expect_err("wide call tree must hit call-frame limit");
-    assert!(
-        matches!(err, TraceError::Aborted(TraceAbort::CallFrameLimit { limit: 50 })),
-        "{err:?}"
-    );
-
-    let err = parity_trace_block(
-        &chain_spec,
-        &data.block,
-        &data.witness,
-        &data.contracts,
-        ctx_with_limits(tight_limits),
-    )
-    .expect_err("parity block trace must hit call-frame limit");
-    assert!(
-        matches!(err, TraceError::Aborted(TraceAbort::CallFrameLimit { limit: 50 })),
-        "{err:?}"
-    );
+fn call_frame_and_log_caps_abort_every_tracer_with_a_typed_reason() {
+    let deep = Synthetic::new(deep_calls_bytecode(60), 5_000_000);
+    let wide = Synthetic::new(wide_calls_bytecode(250), 5_000_000);
+    let logging = Synthetic::new(many_logs_bytecode(150), 5_000_000);
+    let frame_abort = |limit| Some(TraceAbort::CallFrameLimit { limit });
+    let log_abort = |limit| Some(TraceAbort::LogLimit { limit });
+    let default = GethDebugTracingOptions::default;
+    assert_outcomes(&[
+        // Deep recursion: within the cap it traces, and every tracer honors a tight cap.
+        (&deep, Entry::Tx(call_tracer()), frames(200), None),
+        (&deep, Entry::Tx(call_tracer()), frames(20), frame_abort(20)),
+        (&deep, Entry::Tx(default()), frames(20), frame_abort(20)),
+        (&deep, Entry::ParityTx, frames(20), frame_abort(20)),
+        // Wide fan-out: the cap fires long before the deadline would.
+        (&wide, Entry::Tx(call_tracer()), frames(500), None),
+        (&wide, Entry::Block(call_tracer()), frames(50), frame_abort(50)),
+        (&wide, Entry::ParityBlock, frames(50), frame_abort(50)),
+        // Log loop.
+        (&logging, Entry::Tx(call_tracer_with_logs()), logs(300), None),
+        (&logging, Entry::Tx(call_tracer_with_logs()), logs(40), log_abort(40)),
+        (&logging, Entry::Block(default()), logs(40), log_abort(40)),
+        (&logging, Entry::ParityTx, logs(40), log_abort(40)),
+    ]);
 }
 
+/// Call-frame and log limits are enforced per transaction, so a block of ten transactions whose
+/// aggregate frames/logs exceed the per-tx cap still traces cleanly, while a cap below a single
+/// transaction's usage aborts.
 #[test]
-fn many_logs_hits_log_limit_before_deadline() {
-    let (chain_spec, data) = synthetic_block_with_bytecode(many_logs_bytecode(150), 5_000_000);
-    let target_idx = data.block.transactions.len() - 1;
-
-    let call_with_logs = GethDebugTracingOptions {
-        tracer: Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer)),
-        tracer_config: GethDebugTracerConfig(serde_json::json!({"withLog": true})),
-        ..Default::default()
-    };
-
-    // Control: succeeds when the log cap is high enough.
-    let ok_limits = TraceLimits { max_logs: 300, ..TraceLimits::default() };
-    trace_transaction(
-        &chain_spec,
-        &data.block,
-        target_idx,
-        &data.witness,
-        &data.contracts,
-        call_with_logs.clone(),
-        ctx_with_limits(ok_limits),
-    )
-    .expect("log loop within cap must succeed");
-
-    // Tight cap: aborts cleanly with LogLimit across callTracer, default, and parity.
-    let tight_limits = TraceLimits { max_logs: 40, ..TraceLimits::default() };
-
-    let err = trace_transaction(
-        &chain_spec,
-        &data.block,
-        target_idx,
-        &data.witness,
-        &data.contracts,
-        call_with_logs,
-        ctx_with_limits(tight_limits),
-    )
-    .expect_err("callTracer must enforce log limit");
-    assert!(matches!(err, TraceError::Aborted(TraceAbort::LogLimit { limit: 40 })), "{err:?}");
-
-    let err = trace_block(
-        &chain_spec,
-        &data.block,
-        &data.witness,
-        &data.contracts,
-        GethDebugTracingOptions::default(),
-        ctx_with_limits(tight_limits),
-    )
-    .expect_err("default struct logger must enforce log limit");
-    assert!(matches!(err, TraceError::Aborted(TraceAbort::LogLimit { limit: 40 })), "{err:?}");
-
-    let err = parity_trace_transaction(
-        &chain_spec,
-        &data.block,
-        target_idx,
-        &data.witness,
-        &data.contracts,
-        ctx_with_limits(tight_limits),
-    )
-    .expect_err("parity tracer must enforce log limit");
-    assert!(matches!(err, TraceError::Aborted(TraceAbort::LogLimit { limit: 40 })), "{err:?}");
+fn per_tx_call_frame_and_log_limits_do_not_reject_large_multi_tx_blocks() {
+    // Each transaction makes 3 call frames (1 top + 2 staticcalls) and emits 3 logs.
+    let calls = Synthetic::replicated(wide_calls_bytecode(2), 10);
+    let logging = Synthetic::replicated(many_logs_bytecode(3), 10);
+    assert_outcomes(&[
+        (&calls, Entry::Block(call_tracer()), frames(5), None),
+        (&calls, Entry::Block(GethDebugTracingOptions::default()), frames(5), None),
+        (&calls, Entry::ParityBlock, frames(5), None),
+        (
+            &calls,
+            Entry::Block(call_tracer()),
+            frames(2),
+            Some(TraceAbort::CallFrameLimit { limit: 2 }),
+        ),
+        (&logging, Entry::Block(call_tracer_with_logs()), logs(5), None),
+        (&logging, Entry::ParityBlock, logs(5), None),
+        (
+            &logging,
+            Entry::Block(call_tracer_with_logs()),
+            logs(2),
+            Some(TraceAbort::LogLimit { limit: 2 }),
+        ),
+    ]);
 }
 
 #[test]
 fn cheap_loop_hits_struct_log_budget_and_deadline() {
-    // 25_000 iterations produce ~200_000 steps — well over a small struct-log byte budget.
-    let (chain_spec, data) = synthetic_block_with_bytecode(cheap_loop_bytecode(25_000), 10_000_000);
-    let target_idx = data.block.transactions.len() - 1;
-
-    let budget_limits = TraceLimits { max_struct_log_bytes: 16 * 1024, ..TraceLimits::default() };
-    let err = trace_transaction(
-        &chain_spec,
-        &data.block,
-        target_idx,
-        &data.witness,
-        &data.contracts,
-        GethDebugTracingOptions::default(),
-        ctx_with_limits(budget_limits),
-    )
-    .expect_err("default struct logger must stop once struct-log byte budget is exceeded");
-    assert!(
-        matches!(err, TraceError::Aborted(TraceAbort::StructLogBudget { limit: 16_384 })),
-        "{err:?}"
-    );
-
-    // Non-default struct logger options (e.g. stack disabled) are still budgeted.
+    // 25_000 iterations produce ~200_000 steps — well over a small struct-log byte budget, for
+    // the default struct logger and a configured one (stack disabled) alike.
+    let loop_block = Synthetic::new(cheap_loop_bytecode(25_000), 10_000_000);
+    let budget = TraceLimits { max_struct_log_bytes: 16 * 1024, ..TraceLimits::default() };
     let no_stack = GethDebugTracingOptions {
         config: GethDefaultTracingOptions { disable_stack: Some(true), ..Default::default() },
         ..Default::default()
     };
-    let err = trace_transaction(
-        &chain_spec,
-        &data.block,
-        target_idx,
-        &data.witness,
-        &data.contracts,
-        no_stack,
-        ctx_with_limits(budget_limits),
-    )
-    .expect_err("configured struct logger must also enforce struct-log byte budget");
-    assert!(
-        matches!(err, TraceError::Aborted(TraceAbort::StructLogBudget { limit: 16_384 })),
-        "{err:?}"
-    );
+    let over_budget = Some(TraceAbort::StructLogBudget { limit: 16 * 1024 });
+    assert_outcomes(&[
+        (&loop_block, Entry::Tx(GethDebugTracingOptions::default()), budget, over_budget.clone()),
+        (&loop_block, Entry::Tx(no_stack), budget, over_budget),
+    ]);
 
-    // Deadline check on a long loop with callTracer (no struct-log budget active).
-    let (long_spec, long_data) =
-        synthetic_block_with_bytecode(cheap_loop_bytecode(50_000_000), 10_000_000_000);
-    let long_idx = long_data.block.transactions.len() - 1;
-    let short_timeout = Duration::from_millis(30);
-    let timeout_limits = TraceLimits { timeout: short_timeout, ..TraceLimits::default() };
-    let call_opts = GethDebugTracingOptions {
-        tracer: Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer)),
-        ..Default::default()
-    };
+    // A long loop under callTracer (no struct-log budget) stops promptly at its deadline.
+    let long_block = Synthetic::new(cheap_loop_bytecode(50_000_000), 10_000_000_000);
+    let timeout = Duration::from_millis(30);
     let started = Instant::now();
-    let err = trace_transaction(
-        &long_spec,
-        &long_data.block,
-        long_idx,
-        &long_data.witness,
-        &long_data.contracts,
-        call_opts,
-        ctx_with_limits(timeout_limits),
-    )
-    .expect_err("long loop must stop when per-request deadline elapses");
-    assert!(matches!(err, TraceError::Aborted(TraceAbort::Timeout { .. })), "{err:?}");
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "timeout must abort promptly, elapsed {:?}",
-        started.elapsed()
-    );
+    assert_outcomes(&[(
+        &long_block,
+        Entry::Tx(call_tracer()),
+        TraceLimits { timeout, ..TraceLimits::default() },
+        Some(TraceAbort::Timeout { timeout }),
+    )]);
+    assert!(started.elapsed() < Duration::from_secs(5), "elapsed {:?}", started.elapsed());
 }
 
-/// Dropping the request future cancels an active blocking trace promptly and keeps the pool's
-/// semaphore permit held until the worker thread actually exits.
+/// Dropping the request future cancels an active trace promptly, while the pool's CPU permit
+/// and the caller's `hold_until_exit` value stay owned by the blocking closure until it
+/// actually exits, even when it keeps running after observing the cancellation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dropping_future_cancels_active_trace_and_releases_permit_on_exit() {
-    let (chain_spec, data) =
-        synthetic_block_with_bytecode(cheap_loop_bytecode(100_000_000), 10_000_000_000);
-    let target_idx = data.block.transactions.len() - 1;
-    let chain_spec = Arc::new(chain_spec);
-    let data = Arc::new(data);
-
+async fn dropping_future_cancels_trace_but_permits_stay_held_until_worker_exit() {
+    let block = Arc::new(Synthetic::new(cheap_loop_bytecode(100_000_000), 10_000_000_000));
     let pool = TracePool::new(1, TraceLimits::default()).expect("trace pool");
-    let entered = Arc::new(AtomicBool::new(false));
-    let exited = Arc::new(AtomicBool::new(false));
+    let held = Arc::new(());
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (traced_tx, traced_rx) = oneshot::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
 
-    let entered_worker = Arc::clone(&entered);
-    let exited_worker = Arc::clone(&exited);
-    let spec_worker = Arc::clone(&chain_spec);
-    let data_worker = Arc::clone(&data);
-
-    let call_opts = GethDebugTracingOptions {
-        tracer: Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer)),
-        ..Default::default()
-    };
-
-    let pool_clone = pool.clone();
+    let (worker_block, worker_pool, worker_held) =
+        (Arc::clone(&block), pool.clone(), Arc::clone(&held));
     let handle = tokio::spawn(async move {
-        pool_clone
-            .run((), Instant::now(), None, move |ctx| {
-                entered_worker.store(true, Ordering::Release);
-                let res = trace_transaction(
-                    &spec_worker,
-                    &data_worker.block,
-                    target_idx,
-                    &data_worker.witness,
-                    &data_worker.contracts,
-                    call_opts,
+        worker_pool
+            .run(worker_held, Instant::now(), None, move |ctx| {
+                let _ = entered_tx.send(());
+                let Synthetic { chain_spec, data } = &*worker_block;
+                let target = data.block.transactions.len() - 1;
+                let traced = trace_transaction(
+                    chain_spec,
+                    &data.block,
+                    target,
+                    &data.witness,
+                    &data.contracts,
+                    call_tracer(),
                     ctx,
                 );
-                exited_worker.store(true, Ordering::Release);
-                res
+                let _ = traced_tx.send(traced.map(drop));
+                // Keep running after the trace returns, as a slow-to-exit worker would.
+                let _ = release_rx.recv();
+                Ok(())
             })
             .await
     });
 
-    // Wait until the blocking worker has actually entered EVM execution.
-    let wait_start = Instant::now();
-    while !entered.load(Ordering::Acquire) {
-        assert!(wait_start.elapsed() < Duration::from_secs(5), "worker never started");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    entered_rx.await.expect("worker started");
     assert_eq!(pool.available_permits(), 0, "permit must be checked out while worker runs");
 
-    // Abort the caller future (simulating client disconnect).
+    // Abort the caller future (simulating client disconnect): the trace observes cancellation.
     handle.abort();
     let _ = handle.await;
+    let traced = tokio::time::timeout(Duration::from_secs(5), traced_rx)
+        .await
+        .expect("cancelled trace must stop promptly")
+        .expect("worker reports its trace result");
+    assert!(matches!(traced, Err(TraceError::Aborted(TraceAbort::Cancelled))), "{traced:?}");
 
-    // The worker must observe the cancellation flag and exit promptly, returning its permit
-    // only after exiting.
-    let cancel_start = Instant::now();
-    while pool.available_permits() == 0 {
-        assert!(
-            cancel_start.elapsed() < Duration::from_secs(5),
-            "cancelled worker did not release its permit promptly"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(exited.load(Ordering::Acquire), "permit must not be released before worker exits");
-}
+    // The worker is still running: both permits remain owned by it.
+    assert_eq!(pool.available_permits(), 0, "permit must remain held while the worker runs");
+    assert_eq!(Arc::strong_count(&held), 2, "held value must stay with the worker");
 
-/// While a blocking task ignores cancellation briefly, dropping the caller future does NOT
-/// release the pool's permit early: the permit is owned by the blocking closure itself.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn blocking_task_owns_semaphore_permit_until_exit() {
-    let pool = TracePool::new(1, TraceLimits::default()).expect("trace pool");
-    let started = Arc::new(AtomicBool::new(false));
-    let release_gate = Arc::new(AtomicBool::new(false));
-
-    let started_w = Arc::clone(&started);
-    let gate_w = Arc::clone(&release_gate);
-    let pool_clone = pool.clone();
-    let handle = tokio::spawn(async move {
-        pool_clone
-            .run((), Instant::now(), None, move |_ctx| {
-                started_w.store(true, Ordering::Release);
-                while !gate_w.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Ok::<(), TraceError>(())
-            })
-            .await
-    });
-
-    while !started.load(Ordering::Acquire) {
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    handle.abort();
-    let _ = handle.await;
-
-    // Even after the caller future has been dropped, the permit stays checked out because the
-    // worker closure is still running.
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert_eq!(pool.available_permits(), 0, "permit must remain held while blocking task runs");
-
-    release_gate.store(true, Ordering::Release);
-    let wait = Instant::now();
-    while pool.available_permits() == 0 {
-        assert!(wait.elapsed() < Duration::from_secs(5), "permit was not released after exit");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert_eq!(pool.available_permits(), 1);
-}
-
-/// Helper that replicates the final deposit transaction in a synthetic block `copies` times
-/// (with distinct deposit hashes) so a multi-transaction block can exceed a per-tx cap in
-/// aggregate while every individual transaction stays within the cap.
-fn replicate_last_deposit_tx(data: &mut BlockData, copies: usize) {
-    let BlockTransactions::Full(ref mut txs) = data.block.transactions else {
-        panic!("expected full transactions");
-    };
-    let template = txs.last().expect("at least one tx").clone();
-    let sender = template.inner.inner.signer();
-    let OpTxEnvelope::Deposit(ref sealed_dep) = *template.inner.inner.inner() else {
-        panic!("expected deposit tx template");
-    };
-    let base_deposit = sealed_dep.inner().clone();
-    for i in 1..copies {
-        let mut dep = base_deposit.clone();
-        dep.source_hash = B256::from([(0x20 + i) as u8; 32]);
-        let tx_hash = B256::from([(0x80 + i) as u8; 32]);
-        let mut cloned = template.clone();
-        cloned.inner.inner = alloy_consensus::transaction::Recovered::new_unchecked(
-            OpTxEnvelope::Deposit(Sealed::new_unchecked(dep, tx_hash)),
-            sender,
-        );
-        cloned.transaction_index = Some(txs.len() as u64);
-        txs.push(cloned);
-    }
-    data.block.header.inner.gas_limit =
-        data.block.header.inner.gas_limit.saturating_mul(copies as u64 + 1);
-}
-
-/// Call-frame and log limits are enforced per transaction, so a block containing many normal
-/// transactions whose aggregate frames/logs exceed the per-tx cap still traces cleanly, while a
-/// single transaction exceeding the cap aborts.
-#[test]
-fn per_tx_call_frame_and_log_limits_do_not_reject_large_multi_tx_blocks() {
-    // 10 transactions each making 3 call frames (1 top + 2 staticcalls) = 30 total frames.
-    let (chain_spec, mut call_data) =
-        synthetic_block_with_bytecode(wide_calls_bytecode(2), 5_000_000);
-    replicate_last_deposit_tx(&mut call_data, 10);
-
-    let call_opts = GethDebugTracingOptions {
-        tracer: Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer)),
-        ..Default::default()
-    };
-
-    // Per-tx cap of 5 is below the block total (30+) yet above each tx (3): block trace succeeds.
-    let per_tx_ok = TraceLimits { max_call_frames: 5, ..TraceLimits::default() };
-    trace_block(
-        &chain_spec,
-        &call_data.block,
-        &call_data.witness,
-        &call_data.contracts,
-        call_opts.clone(),
-        ctx_with_limits(per_tx_ok),
-    )
-    .expect("callTracer block trace must succeed when each tx is under max_call_frames");
-    trace_block(
-        &chain_spec,
-        &call_data.block,
-        &call_data.witness,
-        &call_data.contracts,
-        GethDebugTracingOptions::default(),
-        ctx_with_limits(per_tx_ok),
-    )
-    .expect("default struct logger block trace must succeed when each tx is under max_call_frames");
-    parity_trace_block(
-        &chain_spec,
-        &call_data.block,
-        &call_data.witness,
-        &call_data.contracts,
-        ctx_with_limits(per_tx_ok),
-    )
-    .expect("parity block trace must succeed when each tx is under max_call_frames");
-
-    // Per-tx cap of 2 is below a single tx's 3 frames: aborts with CallFrameLimit.
-    let per_tx_tight = TraceLimits { max_call_frames: 2, ..TraceLimits::default() };
-    let err = trace_block(
-        &chain_spec,
-        &call_data.block,
-        &call_data.witness,
-        &call_data.contracts,
-        call_opts,
-        ctx_with_limits(per_tx_tight),
-    )
-    .expect_err("single tx exceeding max_call_frames must abort");
-    assert!(matches!(err, TraceError::Aborted(TraceAbort::CallFrameLimit { limit: 2 })), "{err:?}");
-
-    // 10 transactions each emitting 3 logs = 30 total logs.
-    let (log_spec, mut log_data) = synthetic_block_with_bytecode(many_logs_bytecode(3), 5_000_000);
-    replicate_last_deposit_tx(&mut log_data, 10);
-    let call_with_logs = GethDebugTracingOptions {
-        tracer: Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer)),
-        tracer_config: GethDebugTracerConfig(serde_json::json!({"withLog": true})),
-        ..Default::default()
-    };
-
-    let logs_ok = TraceLimits { max_logs: 5, ..TraceLimits::default() };
-    trace_block(
-        &log_spec,
-        &log_data.block,
-        &log_data.witness,
-        &log_data.contracts,
-        call_with_logs.clone(),
-        ctx_with_limits(logs_ok),
-    )
-    .expect("callTracer block trace must succeed when each tx is under max_logs");
-    parity_trace_block(
-        &log_spec,
-        &log_data.block,
-        &log_data.witness,
-        &log_data.contracts,
-        ctx_with_limits(logs_ok),
-    )
-    .expect("parity block trace must succeed when each tx is under max_logs");
-
-    let logs_tight = TraceLimits { max_logs: 2, ..TraceLimits::default() };
-    let err = trace_block(
-        &log_spec,
-        &log_data.block,
-        &log_data.witness,
-        &log_data.contracts,
-        call_with_logs,
-        ctx_with_limits(logs_tight),
-    )
-    .expect_err("single tx exceeding max_logs must abort");
-    assert!(matches!(err, TraceError::Aborted(TraceAbort::LogLimit { limit: 2 })), "{err:?}");
+    release_tx.send(()).expect("worker waits for release");
+    tokio::time::timeout(Duration::from_secs(5), pool.wait_idle())
+        .await
+        .expect("permit must be released once the worker exits");
+    assert_eq!(Arc::strong_count(&held), 1, "held value is dropped when the worker exits");
 }
 
 /// A panic inside a blocking trace worker is caught, surfaces as `TraceError::Panic` with the
@@ -1042,5 +746,7 @@ async fn worker_panic_returns_trace_error_panic() {
         matches!(&err, TraceError::Panic(msg) if msg.contains("synthetic worker panic")),
         "got: {err:?}"
     );
-    assert_eq!(pool.available_permits(), 1);
+    tokio::time::timeout(Duration::from_secs(5), pool.wait_idle())
+        .await
+        .expect("panicked worker must release its permit");
 }
