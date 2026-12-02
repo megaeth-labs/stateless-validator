@@ -79,6 +79,8 @@ impl Default for ResponseCacheConfig {
 pub enum CachedResource {
     /// Debug trace block data (from `debug_traceBlockByNumber` or `debug_traceBlockByHash`)
     DebugTraceBlock,
+    /// Debug trace transaction data (from `debug_traceTransaction`), carrying the tx hash.
+    DebugTraceTransaction(B256),
     /// Parity trace block data (from `trace_block`)
     TraceBlock,
 }
@@ -217,10 +219,9 @@ impl RequestShape {
     /// bare default struct-logger request (no tracer, no `tracerConfig`, default
     /// `opts.config` — those flags change struct-logger output).
     ///
-    /// Bypassed: JS tracers (the response depends on the tracer source, which has no place
-    /// in a bounded key), `muxTracer`, and struct-logger requests with non-default
-    /// `opts.config`. The unimplemented `erc7562Tracer` classifies as [`Self::Unsupported`]
-    /// and is rejected at the gate.
+    /// Bypassed: `muxTracer` and struct-logger requests with non-default `opts.config`.
+    /// Unsupported: `erc7562Tracer` and custom JS tracers classify as [`Self::Unsupported`]
+    /// and are rejected at the gate before any block fetch or worker execution.
     pub fn classify(opts: &GethDebugTracingOptions) -> Self {
         use alloy_rpc_types_trace::geth::{GethDebugBuiltInTracerType, GethDebugTracerType};
 
@@ -266,7 +267,7 @@ impl RequestShape {
                     Self::Unsupported { label: "erc7562_tracer" }
                 }
             },
-            Some(GethDebugTracerType::JsTracer(_)) => Self::Bypass("js_tracer"),
+            Some(GethDebugTracerType::JsTracer(_)) => Self::Unsupported { label: "js_tracer" },
         }
     }
 
@@ -480,7 +481,9 @@ impl ResponseCache {
     /// Returns the cache metrics for a given resource type.
     fn metrics_for_resource(&self, resource: CachedResource) -> &CacheMetrics {
         match resource {
-            CachedResource::DebugTraceBlock => &self.inner.metrics_debug_trace,
+            CachedResource::DebugTraceBlock | CachedResource::DebugTraceTransaction(_) => {
+                &self.inner.metrics_debug_trace
+            }
             CachedResource::TraceBlock => &self.inner.metrics_trace,
         }
     }
@@ -670,12 +673,15 @@ mod tests {
     }
 
     #[test]
-    fn classify_bypasses_js_and_mux() {
+    fn classify_rejects_js_and_bypasses_mux() {
         let js = GethDebugTracingOptions {
             tracer: Some(GethDebugTracerType::JsTracer("{fault: () => {}}".to_string())),
             ..Default::default()
         };
-        assert!(matches!(RequestShape::classify(&js), RequestShape::Bypass("js_tracer")));
+        assert!(matches!(
+            RequestShape::classify(&js),
+            RequestShape::Unsupported { label: "js_tracer" }
+        ));
 
         let mux = builtin_opts(GethDebugBuiltInTracerType::MuxTracer);
         assert!(matches!(RequestShape::classify(&mux), RequestShape::Bypass("mux_tracer")));
@@ -781,7 +787,8 @@ mod tests {
     /// metrics, and "cacheable" is exactly the complement of the bypass/invalid shapes.
     #[test]
     fn shape_label_matches_cacheability() {
-        let bypass = ["struct_logger_config", "js_tracer", "mux_tracer"];
+        let bypass = ["struct_logger_config", "mux_tracer"];
+        let unsupported = ["js_tracer", "erc7562_tracer"];
         let cases = [
             GethDebugTracingOptions::default(),
             builtin_opts(GethDebugBuiltInTracerType::CallTracer),
@@ -814,7 +821,7 @@ mod tests {
             );
             assert_eq!(
                 shape.cache_variant().is_some(),
-                !bypass.contains(&label),
+                !bypass.contains(&label) && !unsupported.contains(&label),
                 "cacheability must match the shape classification for {label}"
             );
         }

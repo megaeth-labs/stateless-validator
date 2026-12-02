@@ -14,6 +14,10 @@ use crate::{
     data_provider, metrics,
     response_cache::DEFAULT_RESPONSE_CACHE_ESTIMATED_ITEMS,
     rpc::{admission, middleware as rpc_middleware},
+    tracing_executor::{
+        DEFAULT_TRACE_MAX_CALL_FRAMES, DEFAULT_TRACE_MAX_LOGS, DEFAULT_TRACE_MAX_STRUCT_LOG_BYTES,
+        DEFAULT_TRACE_TIMEOUT_SECS, TraceLimits, default_trace_max_concurrent,
+    },
 };
 
 /// Command line arguments for the debug-trace-server.
@@ -221,6 +225,53 @@ pub(crate) struct Args {
         value_parser = parse_size,
     )]
     pub(crate) max_batch_response_size: u64,
+
+    /// Maximum concurrent blocking EVM trace executions on the dedicated trace worker pool.
+    /// Defaults to the host's available CPU parallelism.
+    #[clap(
+        long,
+        env = "DEBUG_TRACE_SERVER_TRACE_MAX_CONCURRENT",
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
+    pub(crate) trace_max_concurrent: Option<u64>,
+
+    /// Per-request wall-clock timeout for EVM trace execution in seconds (including worker
+    /// queue wait).
+    #[clap(
+        long,
+        env = "DEBUG_TRACE_SERVER_TRACE_TIMEOUT_SECS",
+        default_value_t = DEFAULT_TRACE_TIMEOUT_SECS,
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
+    pub(crate) trace_timeout_secs: u64,
+
+    /// Maximum call/create frames recorded per trace request.
+    #[clap(
+        long,
+        env = "DEBUG_TRACE_SERVER_TRACE_MAX_CALL_FRAMES",
+        default_value_t = DEFAULT_TRACE_MAX_CALL_FRAMES,
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
+    pub(crate) trace_max_call_frames: u64,
+
+    /// Maximum EVM log entries recorded per trace request.
+    #[clap(
+        long,
+        env = "DEBUG_TRACE_SERVER_TRACE_MAX_LOGS",
+        default_value_t = DEFAULT_TRACE_MAX_LOGS,
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
+    pub(crate) trace_max_logs: u64,
+
+    /// Maximum lower-bound compact-JSON bytes recorded by the default struct logger per request
+    /// (e.g., "64MB"). Clamped to `--max-response-size` at runtime.
+    #[clap(
+        long,
+        env = "DEBUG_TRACE_SERVER_TRACE_MAX_STRUCT_LOG_BYTES",
+        default_value_t = DEFAULT_TRACE_MAX_STRUCT_LOG_BYTES,
+        value_parser = parse_size,
+    )]
+    pub(crate) trace_max_struct_log_bytes: u64,
 
     /// Address of the loopback-only admin RPC listener (e.g. `127.0.0.1:8546`).
     ///
@@ -525,6 +576,25 @@ fn parse_size(s: &str) -> Result<u64, String> {
     value.checked_mul(multiplier).ok_or_else(|| format!("size overflow: '{}'", s))
 }
 
+/// Effective blocking trace worker count: explicit `--trace-max-concurrent`, or host CPU
+/// parallelism when unset.
+pub(crate) fn trace_max_concurrent(args: &Args) -> usize {
+    args.trace_max_concurrent
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+        .unwrap_or_else(default_trace_max_concurrent)
+}
+
+/// Effective per-request [`TraceLimits`] derived from CLI flags, with the struct-log byte
+/// budget clamped to `--max-response-size`.
+pub(crate) fn trace_limits(args: &Args) -> TraceLimits {
+    TraceLimits {
+        timeout: std::time::Duration::from_secs(args.trace_timeout_secs),
+        max_call_frames: args.trace_max_call_frames,
+        max_logs: args.trace_max_logs,
+        max_struct_log_bytes: args.trace_max_struct_log_bytes.min(args.max_response_size),
+    }
+}
+
 /// Effective old-block witness budget in seconds: the flag when set (clamped to
 /// `--witness-timeout`), otherwise the full `--witness-timeout` budget — raising the witness
 /// budget also raises the old-block cap.
@@ -657,6 +727,9 @@ pub(crate) fn validate_args(args: &Args) -> Result<R2Config> {
             RESPONSE_ENVELOPE_HEADROOM,
             framework_ceiling
         );
+    }
+    if args.trace_max_struct_log_bytes == 0 {
+        eyre::bail!("--trace-max-struct-log-bytes must be at least 1 byte");
     }
     admin_bind_addr(args)?;
     Ok(config)
@@ -1520,5 +1593,81 @@ mod tests {
         for (flag, _) in quad {
             assert!(validate_args(&build(Some(flag), true)).is_err(), "{flag} empty must fail");
         }
+    }
+
+    #[test]
+    fn trace_bounds_flags_defaults_env_and_validation() {
+        let guard = stateless_test_utils::env::env_lock();
+
+        let defaults = parse_args(&[]);
+        assert_eq!(defaults.trace_max_concurrent, None);
+        assert_eq!(trace_max_concurrent(&defaults), default_trace_max_concurrent());
+        assert_eq!(defaults.trace_timeout_secs, DEFAULT_TRACE_TIMEOUT_SECS);
+        assert_eq!(defaults.trace_max_call_frames, DEFAULT_TRACE_MAX_CALL_FRAMES);
+        assert_eq!(defaults.trace_max_logs, DEFAULT_TRACE_MAX_LOGS);
+        assert_eq!(defaults.trace_max_struct_log_bytes, DEFAULT_TRACE_MAX_STRUCT_LOG_BYTES);
+
+        // Struct-log byte budget clamps to --max-response-size when smaller.
+        let clamped = parse_args(&["--max-response-size", "16MB"]);
+        assert_eq!(trace_limits(&clamped).max_struct_log_bytes, 16 * 1024 * 1024);
+
+        // Zero values are rejected.
+        let base =
+            ["debug-trace-server", "--rpc-endpoint", "http://r", "--witness-endpoint", "http://w"];
+        for flag in [
+            "--trace-max-concurrent",
+            "--trace-timeout-secs",
+            "--trace-max-call-frames",
+            "--trace-max-logs",
+        ] {
+            assert!(
+                Args::try_parse_from(base.iter().chain(&[flag, "0"])).is_err(),
+                "{flag} 0 must be rejected"
+            );
+        }
+        assert!(
+            validate_args(&parse_args(&["--trace-max-struct-log-bytes", "0"])).is_err(),
+            "zero struct-log byte budget must be rejected"
+        );
+
+        let via_env = stateless_test_utils::env::with_env_var(
+            &guard,
+            "DEBUG_TRACE_SERVER_TRACE_MAX_CONCURRENT",
+            "6",
+            || parse_args(&[]).trace_max_concurrent,
+        );
+        assert_eq!(via_env, Some(6));
+
+        let timeout_env = stateless_test_utils::env::with_env_var(
+            &guard,
+            "DEBUG_TRACE_SERVER_TRACE_TIMEOUT_SECS",
+            "45",
+            || parse_args(&[]).trace_timeout_secs,
+        );
+        assert_eq!(timeout_env, 45);
+
+        let frames_env = stateless_test_utils::env::with_env_var(
+            &guard,
+            "DEBUG_TRACE_SERVER_TRACE_MAX_CALL_FRAMES",
+            "1234",
+            || parse_args(&[]).trace_max_call_frames,
+        );
+        assert_eq!(frames_env, 1234);
+
+        let logs_env = stateless_test_utils::env::with_env_var(
+            &guard,
+            "DEBUG_TRACE_SERVER_TRACE_MAX_LOGS",
+            "5678",
+            || parse_args(&[]).trace_max_logs,
+        );
+        assert_eq!(logs_env, 5678);
+
+        let struct_env = stateless_test_utils::env::with_env_var(
+            &guard,
+            "DEBUG_TRACE_SERVER_TRACE_MAX_STRUCT_LOG_BYTES",
+            "32MB",
+            || parse_args(&[]).trace_max_struct_log_bytes,
+        );
+        assert_eq!(struct_env, 32 * 1024 * 1024);
     }
 }

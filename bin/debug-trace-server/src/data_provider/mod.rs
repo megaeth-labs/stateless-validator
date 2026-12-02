@@ -425,6 +425,17 @@ impl CanonicalHashMemo {
     }
 }
 
+/// Resolved block coordinates of a mined transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxLocation {
+    /// Canonical hash of the block containing the transaction.
+    pub block_hash: B256,
+    /// Optional block number reported alongside the transaction receipt/lookup.
+    pub block_number: Option<u64>,
+    /// Zero-based index of the transaction within its block.
+    pub tx_index: usize,
+}
+
 impl DataProvider {
     /// Creates a new data provider.
     ///
@@ -753,11 +764,12 @@ impl DataProvider {
     /// Gets block data for a transaction by its hash. A single deadline covers the transaction
     /// lookup and the subsequent block-data fetch.
     #[instrument(skip(self), name = "get_block_data_for_tx", fields(tx_hash = %tx_hash))]
-    pub async fn get_block_data_for_tx(
+    /// Resolves a transaction hash to its mined block coordinates under `deadline`.
+    pub async fn resolve_tx_location(
         &self,
         tx_hash: B256,
         deadline: Instant,
-    ) -> DataProviderResult<(Arc<BlockData>, usize)> {
+    ) -> DataProviderResult<TxLocation> {
         trace!(tx_hash = %tx_hash, "Looking up transaction");
 
         // Fetch the transaction to find its block. The outer result is `Err(Deadline)`; the
@@ -780,10 +792,17 @@ impl DataProvider {
             "Transaction located in block"
         );
 
-        // A mined tx carries its block number next to the hash; missing it is not a reason
-        // to fail the request, just to fall back to number discovery in the fetch pipeline.
-        let data = self.get_block_data(block_hash, tx.block_number, deadline).await?;
-        Ok((data, tx_index))
+        Ok(TxLocation { block_hash, block_number: tx.block_number, tx_index })
+    }
+
+    pub async fn get_block_data_for_tx(
+        &self,
+        tx_hash: B256,
+        deadline: Instant,
+    ) -> DataProviderResult<(Arc<BlockData>, usize)> {
+        let loc = self.resolve_tx_location(tx_hash, deadline).await?;
+        let data = self.get_block_data(loc.block_hash, loc.block_number, deadline).await?;
+        Ok((data, loc.tx_index))
     }
 
     /// Resolves a block tag to a concrete block number — and, for the upstream tags, the

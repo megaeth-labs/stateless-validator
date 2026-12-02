@@ -26,12 +26,34 @@ use crate::metrics::CpuTimeMetrics;
 /// Header name for execution time in nanoseconds.
 pub const TIMING_HEADER_NAME: &str = "x-execution-time-ns";
 
-/// Response-extension marker carrying CPU nanoseconds consumed on other runtime tasks
-/// on behalf of this request (spawned batch entries). The thread-clock sampling below
-/// only sees polls of the request's own future, so off-task work reports its summed CPU
-/// out-of-band and [`TimedResponseFuture`] folds it into the header and metric.
+/// Response-extension marker carrying CPU nanoseconds consumed on other threads or tasks
+/// on behalf of this request (spawned batch entries and offloaded blocking trace workers).
+/// The thread-clock sampling below only sees polls of the request's own future, so off-task
+/// work reports its summed CPU out-of-band and [`TimedResponseFuture`] folds it into the
+/// header and metric.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SpawnedCpuNanos(pub u64);
+
+tokio::task_local! {
+    /// Accumulator for CPU nanoseconds spent on blocking worker threads on behalf of the
+    /// currently polled RPC request task.
+    static OFF_THREAD_CPU_NANOS: Arc<AtomicU64>;
+}
+
+/// Runs `fut` with `sink` installed as the off-thread CPU accumulator for the current task.
+pub(crate) async fn scope_off_thread_cpu<F: Future>(sink: Arc<AtomicU64>, fut: F) -> F::Output {
+    OFF_THREAD_CPU_NANOS.scope(sink, fut).await
+}
+
+/// Adds `nanos` of off-thread CPU time to the current request task's accumulator, if scoped.
+pub(crate) fn record_off_thread_cpu(nanos: u64) {
+    if nanos == 0 {
+        return;
+    }
+    let _ = OFF_THREAD_CPU_NANOS.try_with(|sink| {
+        sink.fetch_add(nanos, Ordering::Relaxed);
+    });
+}
 
 pin_project! {
     /// Accumulates the polling thread's CPU time across this future's polls into a
