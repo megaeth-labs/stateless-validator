@@ -574,8 +574,8 @@ fn data_provider_failure(
 /// every handler: EVM timing + metrics, a runtime (cancel/deadline) check before
 /// serialization, the single bounded JSON serialization (straight from the trace output
 /// into [`RawJson`] bytes — the tree is never rebuilt as a `serde_json::Value`), the
-/// response-size metric, and the slow-stage warning. Returns the typed [`TraceError`] so
-/// the caller can key cache hygiene off its data-vs-request discriminant before rendering
+/// response-size metric, and the block-level slow-stage warning. Returns the typed [`TraceError`]
+/// so the caller can key cache hygiene off its data-vs-request discriminant before rendering
 /// an RPC error.
 fn compute_trace<T: serde::Serialize>(
     data: &BlockData,
@@ -588,12 +588,11 @@ fn compute_trace<T: serde::Serialize>(
     let results = run(exec_ctx.clone())?;
 
     let trace_ms = start.elapsed().as_millis();
-    let traced_txs = match method_name {
-        METHOD_DEBUG_TRACE_TRANSACTION | METHOD_TRACE_TRANSACTION => 1,
-        _ => data.block.transactions.len(),
-    };
+    let single_tx =
+        matches!(method_name, METHOD_DEBUG_TRACE_TRANSACTION | METHOD_TRACE_TRANSACTION);
+    let tx_count = if single_tx { 1 } else { data.block.transactions.len() };
     EvmExecutionMetrics::new_for_method(method_name)
-        .record(start.elapsed().as_secs_f64(), traced_txs);
+        .record(start.elapsed().as_secs_f64(), tx_count);
 
     exec_ctx.check_runtime()?;
     let json = serialize_bounded(&results, method_name, max_response_size)?;
@@ -602,15 +601,17 @@ fn compute_trace<T: serde::Serialize>(
     let response_size = json.byte_len();
     ResponseSizeMetrics::new_for_method(method_name).record(response_size);
 
-    if trace_ms >= SLOW_STAGE_THRESHOLD_MS || serialize_ms >= SLOW_STAGE_THRESHOLD_MS {
+    if !single_tx &&
+        (trace_ms >= SLOW_STAGE_THRESHOLD_MS || serialize_ms >= SLOW_STAGE_THRESHOLD_MS)
+    {
         warn!(
             method = method_name,
             block_number = data.block.header.number,
-            traced_txs,
+            tx_count,
             trace_ms = trace_ms as u64,
             serialize_ms = serialize_ms as u64,
             response_size_kb = response_size / 1024,
-            "trace slow stages detected"
+            "block trace slow stages detected"
         );
     }
 

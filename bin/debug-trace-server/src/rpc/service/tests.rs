@@ -778,6 +778,12 @@ async fn js_and_invalid_mux_tracers_are_rejected_before_fetch() {
         assert!(started.elapsed() < Duration::from_secs(1), "{raw}: rejected after a fetch");
         for err in [by_hash.unwrap_err(), by_tx.unwrap_err()] {
             assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE, "{raw}");
+            assert!(
+                err.message().contains("unsupported tracer: js_tracer") ||
+                    err.message().contains("invalid tracerConfig for mux_tracer"),
+                "{raw}: {}",
+                err.message()
+            );
         }
     }
 }
@@ -814,4 +820,24 @@ async fn client_trace_timeout_is_validated_and_clamped_to_server_max() {
             started.elapsed()
         );
     }
+}
+
+/// Callers of one transaction share an execution but keep their own deadlines: a short client
+/// timeout ends only that caller's wait, while the other still receives the completed trace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coalesced_tx_trace_callers_keep_their_own_timeouts() {
+    let (chain_spec, data) =
+        synthetic_block_with_bytecode(cheap_loop_bytecode(100_000_000), 10_000_000_000);
+    let target = data.block.transactions.len() - 1;
+    let (ctx, tx_hash, _server) =
+        tx_trace_context(chain_spec, data, target, TraceLimits::default(), None).await;
+
+    let short = GethDebugTracingOptions { timeout: Some("50ms".to_string()), ..call_tracer() };
+    let (short, long) = tokio::join!(
+        ctx.trace_transaction(tx_hash, Some(short)),
+        ctx.trace_transaction(tx_hash, Some(call_tracer())),
+    );
+    let short = short.expect_err("the short caller must stop waiting at its own timeout");
+    assert!(short.message().contains("timed out after 50ms"), "got: {}", short.message());
+    long.expect("the short caller's timeout must not end the shared trace");
 }

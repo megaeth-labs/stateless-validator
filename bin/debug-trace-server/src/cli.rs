@@ -1114,6 +1114,7 @@ mod tests {
     /// non-loopback bind is refused by name rather than warned about.
     #[test]
     fn admin_addr_must_be_a_loopback_literal() {
+        let _guard = stateless_test_utils::env::env_lock();
         for accepted in ["127.0.0.1:8546", "127.0.0.5:1", "[::1]:8546"] {
             let args = parse_args(&["--admin-addr", accepted]);
             assert!(admin_bind_addr(&args).is_ok(), "{accepted} should be accepted");
@@ -1138,6 +1139,7 @@ mod tests {
     /// batch on a completely idle server — caught at startup, by name.
     #[test]
     fn admission_capacity_must_cover_one_batch() {
+        let _guard = stateless_test_utils::env::env_lock();
         let args = parse_args(&[
             "--batch-item-concurrency",
             "16",
@@ -1168,6 +1170,7 @@ mod tests {
     /// assemble even a single maximal response.
     #[test]
     fn batch_response_cap_must_cover_one_response_plus_its_envelope() {
+        let _guard = stateless_test_utils::env::env_lock();
         let args =
             parse_args(&["--max-response-size", "512MB", "--max-batch-response-size", "256MB"]);
         let err = validate_args(&args).expect_err("a batch cap below the entry cap").to_string();
@@ -1190,6 +1193,7 @@ mod tests {
     /// served. Rejected at startup, by name.
     #[test]
     fn response_cap_must_fit_the_framework_ceiling() {
+        let _guard = stateless_test_utils::env::env_lock();
         let args = parse_args(&["--max-response-size", "5GB", "--max-batch-response-size", "11GB"]);
         let err = validate_args(&args).expect_err("5GB cannot fit a u32 ceiling").to_string();
         assert!(err.contains("--max-response-size"), "the error must name the flag: {err}");
