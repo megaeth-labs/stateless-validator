@@ -44,7 +44,7 @@ pub const MAX_TRACE_TIMEOUT_SECS: u64 = 86_400;
 pub const DEFAULT_TRACE_MAX_CALL_FRAMES: u64 = 20_000;
 
 /// Default maximum EVM log entries recorded per transaction.
-pub const DEFAULT_TRACE_MAX_LOGS: u64 = 20_000;
+pub const DEFAULT_TRACE_MAX_LOGS: u64 = 100_000;
 
 /// Default maximum lower-bound compact-JSON struct-log bytes per request (64 MiB).
 pub const DEFAULT_TRACE_MAX_STRUCT_LOG_BYTES: u64 = 64 * 1024 * 1024;
@@ -423,6 +423,11 @@ impl<I> GuardInspector<I> {
     /// Returns a shared reference to the wrapped inspector.
     pub(super) fn inner(&self) -> &I {
         &self.inner
+    }
+
+    /// Returns the execution context (limits, deadline, cancellation token) enforced by this guard.
+    pub(super) fn ctx(&self) -> &TraceExecutionContext {
+        &self.ctx
     }
 
     /// Returns a mutable reference to the wrapped inspector.

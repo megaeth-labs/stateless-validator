@@ -26,6 +26,7 @@ use super::{
 use crate::{
     data_provider::{
         BlockData, DataProvider, DataProviderError, SLOW_STAGE_THRESHOLD_MS, TimeoutStage,
+        verify_tx_index,
     },
     metrics::{
         self, BlockDataEvictionMetrics, CacheStats, DataSourceMetrics, ErrorReason,
@@ -33,11 +34,11 @@ use crate::{
         METHOD_DEBUG_TRACE_TRANSACTION, METHOD_TRACE_BLOCK, METHOD_TRACE_TRANSACTION,
         ResponseSizeMetrics, RpcGlobalMetrics, SingleFlightMetrics,
     },
-    raw_json::{RawJson, RawJsonError},
+    raw_json::{BoundedJsonArrayWriter, RawJson, RawJsonError},
     response_cache::{CachedResource, RequestShape, ResponseCache, ResponseVariant, TraceWeight},
     tracing_executor::{
-        TraceAbort, TraceError, TraceExecutionContext, TracePool, parity_trace_block,
-        parity_trace_transaction, parse_trace_timeout, safe_deadline, trace_block,
+        TraceAbort, TraceError, TraceExecutionContext, TracePool, parity_trace_block_with_sink,
+        parity_trace_transaction, parse_trace_timeout, safe_deadline, trace_block_with_sink,
         trace_transaction,
     },
 };
@@ -266,14 +267,52 @@ impl RpcContext {
         Ok(module)
     }
 
+    /// Records a `TraceTimeout` error for `method` without evicting block data.
+    fn trace_timeout_err(
+        &self,
+        method: &'static str,
+        timeout: Duration,
+    ) -> jsonrpsee::types::ErrorObjectOwned {
+        metrics::record_rpc_error(method, ErrorReason::TraceTimeout);
+        rpc_err(format!("Trace execution failed: {}", TraceAbort::Timeout { timeout }))
+    }
+
+    /// Bounds an async pre-trace prelude by the caller's effective trace deadline when that
+    /// deadline is earlier than `fetch_deadline`.
+    ///
+    /// The inner future keeps `fetch_deadline` rather than the caller's tighter deadline so
+    /// shared single-flight block fetches retain their full budget for concurrent callers and
+    /// admission permit cutoffs do not collapse into spurious `-32013` rejections.
+    async fn await_within_trace_deadline<T, Fut>(
+        &self,
+        method: &'static str,
+        start: Instant,
+        requested_timeout: Option<Duration>,
+        fetch_deadline: Instant,
+        fut: Fut,
+    ) -> RpcResult<T>
+    where
+        Fut: std::future::Future<Output = RpcResult<T>>,
+    {
+        let effective_timeout = self.trace_pool.effective_timeout(requested_timeout);
+        let waiter_deadline = safe_deadline(start, effective_timeout);
+        if waiter_deadline >= fetch_deadline {
+            return fut.await;
+        }
+        tokio::time::timeout_at(waiter_deadline.into(), fut)
+            .await
+            .unwrap_or_else(|_| Err(self.trace_timeout_err(method, effective_timeout)))
+    }
+
     /// The shared by-number prelude, encoding the reorg-safety invariant once for both
     /// by-number handlers: resolve tag -> number -> canonical hash (local index first)
     /// *before* the cache lookup, all on one request deadline; on a miss, fetch block data
     /// by the resolved hash + number on the remaining budget (a tag resolution already
     /// bound number -> hash in its one upstream response, so it skips the canonical-hash
     /// step). Slow prelude stages are warned about here, where they are measured;
-    /// trace/serialize timing lives in [`compute_trace`] and cache-insert timing in
-    /// [`insert_cache`].
+    /// trace/serialize timing lives in [`compute_streaming_block_trace`] and cache-insert timing
+    /// in [`insert_cache`].
+    #[allow(clippy::too_many_arguments)]
     async fn lookup_block_by_number(
         &self,
         method: &'static str,
@@ -282,64 +321,67 @@ impl RpcContext {
         weight: TraceWeight,
         block_number: BlockNumberOrTag,
         start: Instant,
+        requested_timeout: Option<Duration>,
     ) -> Result<BlockLookup, jsonrpsee::types::ErrorObjectOwned> {
         let deadline = self.data_provider.fetch_deadline();
-
-        let t0 = Instant::now();
-        let (block_num, tag_hash) = self
-            .data_provider
-            .resolve_block_number(block_number, deadline)
-            .await
-            .map_err(|e| data_provider_failure(method, &e))?;
-        let resolve_ms = t0.elapsed().as_millis();
-        tracing::Span::current().record("block_number", block_num);
-
-        let t1 = Instant::now();
-        let block_hash = match tag_hash {
-            Some(hash) => hash,
-            None => self
+        self.await_within_trace_deadline(method, start, requested_timeout, deadline, async {
+            let t0 = Instant::now();
+            let (block_num, tag_hash) = self
                 .data_provider
-                .resolve_canonical_hash(block_num, deadline)
+                .resolve_block_number(block_number, deadline)
                 .await
-                .map_err(|e| data_provider_failure(method, &e))?,
-        };
-        let resolve_hash_ms = t1.elapsed().as_millis();
+                .map_err(|e| data_provider_failure(method, &e))?;
+            let resolve_ms = t0.elapsed().as_millis();
+            tracing::Span::current().record("block_number", block_num);
 
-        if let Some(cached) =
-            check_cache(&self.response_cache, resource, block_hash, variant, method, start)
-        {
-            return Ok(BlockLookup::Cached(cached));
-        }
+            let t1 = Instant::now();
+            let block_hash = match tag_hash {
+                Some(hash) => hash,
+                None => self
+                    .data_provider
+                    .resolve_canonical_hash(block_num, deadline)
+                    .await
+                    .map_err(|e| data_provider_failure(method, &e))?,
+            };
+            let resolve_hash_ms = t1.elapsed().as_millis();
 
-        // Past the cache: this request is going to fetch and replay a block, so it needs an
-        // execution permit. Acquired *here* rather than at the gate so a cache hit — which
-        // costs microseconds — is never queued behind cold traces, and so the wait sits
-        // inside the deadline minted above instead of on top of it.
-        let permit = self.acquire_execution(method, weight, deadline).await?;
+            if let Some(cached) =
+                check_cache(&self.response_cache, resource, block_hash, variant, method, start)
+            {
+                return Ok(BlockLookup::Cached(cached));
+            }
 
-        let t2 = Instant::now();
-        let data = self
-            .data_provider
-            .get_block_data(block_hash, Some(block_num), deadline)
-            .await
-            .map_err(|e| data_provider_failure(method, &e))?;
-        let fetch_ms = t2.elapsed().as_millis();
+            // Past the cache: this request is going to fetch and replay a block, so it needs an
+            // execution permit. Acquired *here* rather than at the gate so a cache hit — which
+            // costs microseconds — is never queued behind cold traces, and so the wait sits
+            // inside the deadline minted above instead of on top of it.
+            let permit = self.acquire_execution(method, weight, deadline).await?;
 
-        if resolve_ms >= SLOW_STAGE_THRESHOLD_MS ||
-            resolve_hash_ms >= SLOW_STAGE_THRESHOLD_MS ||
-            fetch_ms >= SLOW_STAGE_THRESHOLD_MS
-        {
-            warn!(
-                method,
-                block_number = block_num,
-                resolve_ms = resolve_ms as u64,
-                resolve_hash_ms = resolve_hash_ms as u64,
-                fetch_data_ms = fetch_ms as u64,
-                "by-number lookup slow stages detected"
-            );
-        }
+            let t2 = Instant::now();
+            let data = self
+                .data_provider
+                .get_block_data(block_hash, Some(block_num), deadline)
+                .await
+                .map_err(|e| data_provider_failure(method, &e))?;
+            let fetch_ms = t2.elapsed().as_millis();
 
-        Ok(BlockLookup::Fetched(data, permit))
+            if resolve_ms >= SLOW_STAGE_THRESHOLD_MS ||
+                resolve_hash_ms >= SLOW_STAGE_THRESHOLD_MS ||
+                fetch_ms >= SLOW_STAGE_THRESHOLD_MS
+            {
+                warn!(
+                    method,
+                    block_number = block_num,
+                    resolve_ms = resolve_ms as u64,
+                    resolve_hash_ms = resolve_hash_ms as u64,
+                    fetch_data_ms = fetch_ms as u64,
+                    "by-number lookup slow stages detected"
+                );
+            }
+
+            Ok(BlockLookup::Fetched(data, permit))
+        })
+        .await
     }
 
     /// Waits for an execution permit, or refuses when the wait would outlast the budget.
@@ -402,6 +444,43 @@ impl RpcContext {
             .map_err(|e| self.trace_failure_to_rpc_err(method, &block_hash, e))
     }
 
+    /// Runs a block-level trace on [`TracePool`], streaming each element directly into a
+    /// [`BoundedJsonArrayWriter`] so memory stays bounded by one element plus
+    /// `--max-response-size` and oversized responses abort mid-block.
+    async fn run_streaming_block_trace<T: serde::Serialize>(
+        &self,
+        method: &'static str,
+        data: Arc<BlockData>,
+        permit: Option<ExecutionPermit>,
+        start: Instant,
+        requested_timeout: Option<Duration>,
+        trace: impl FnOnce(
+            &ChainSpec,
+            &BlockData,
+            TraceExecutionContext,
+            &mut dyn FnMut(T) -> Result<(), TraceError>,
+        ) -> Result<(), TraceError>
+        + Send
+        + 'static,
+    ) -> RpcResult<RawJson> {
+        let block_hash = data.block.header.hash;
+        let chain_spec = Arc::clone(&self.chain_spec);
+        let max_response_size = self.max_response_size;
+        let job = move |exec_ctx| {
+            compute_streaming_block_trace(
+                &data,
+                method,
+                max_response_size,
+                exec_ctx,
+                |ctx, emit| trace(&chain_spec, &data, ctx, emit),
+            )
+        };
+        self.trace_pool
+            .run(permit, start, requested_timeout, job)
+            .await
+            .map_err(|e| self.trace_failure_to_rpc_err(method, &block_hash, e))
+    }
+
     /// Runs a cacheable `debug_traceTransaction` job through [`TxTraceSingleFlight`], so
     /// concurrent callers share one execution that is cancelled only when the final waiter
     /// drops. The shared execution runs under the server's ceiling, while each caller waits
@@ -417,9 +496,7 @@ impl RpcContext {
         let method = METHOD_DEBUG_TRACE_TRANSACTION;
         let timeout = self.trace_pool.effective_timeout(requested_timeout);
         let waiter_deadline = safe_deadline(start, timeout);
-        let timed_out = || {
-            self.trace_failure_to_rpc_err(method, &key.block_hash, TraceAbort::Timeout { timeout })
-        };
+        let timed_out = || self.trace_timeout_err(method, timeout);
         if Instant::now() >= waiter_deadline {
             return Err(timed_out());
         }
@@ -427,9 +504,17 @@ impl RpcContext {
         let pool = self.trace_pool.clone();
         let cache = self.response_cache.clone();
         let flight = self.tx_single_flight.execute(key, move |cancel| async move {
+            let resource = CachedResource::DebugTraceTransaction(key.tx_hash);
+            // Re-check the response cache after awaiting permit/block fetch and outside any
+            // single-flight map lock so a caller arriving right after an earlier flight wrote
+            // the cache and exited skips duplicate EVM execution.
+            if let Some(cached) =
+                cache.as_ref().and_then(|c| c.recheck(resource, key.block_hash, key.variant))
+            {
+                return (Ok(cached), 0);
+            }
             let (res, cpu_ns) = pool.run_cancellable(cancel, permit, start, None, job).await;
             if let Ok(json) = &res {
-                let resource = CachedResource::DebugTraceTransaction(key.tx_hash);
                 insert_cache(&cache, resource, key.block_hash, Some(key.variant), method, json);
             }
             (res.map_err(SharedTraceError::from), cpu_ns)
@@ -448,6 +533,14 @@ enum BlockLookup {
     Cached(RawJson),
     /// Cache miss: block data fetched by the resolved canonical hash, ready to trace.
     Fetched(Arc<BlockData>, Option<ExecutionPermit>),
+}
+
+/// Outcome of the `debug_traceTransaction` pre-trace prelude.
+enum TxLookup {
+    /// Served straight from the response cache.
+    Cached(RawJson),
+    /// Cache miss: block data fetched and transaction index verified against `tx_hash`.
+    Fetched(Arc<BlockData>, usize, Option<ExecutionPermit>),
 }
 
 // Error Helpers
@@ -595,7 +688,7 @@ fn compute_trace<T: serde::Serialize>(
         .record(start.elapsed().as_secs_f64(), tx_count);
 
     exec_ctx.check_runtime()?;
-    let json = serialize_bounded(&results, method_name, max_response_size)?;
+    let json = serialize_bounded(&results, method_name, max_response_size, &exec_ctx)?;
 
     let serialize_ms = start.elapsed().as_millis() - trace_ms;
     let response_size = json.byte_len();
@@ -604,6 +697,62 @@ fn compute_trace<T: serde::Serialize>(
     if !single_tx &&
         (trace_ms >= SLOW_STAGE_THRESHOLD_MS || serialize_ms >= SLOW_STAGE_THRESHOLD_MS)
     {
+        warn!(
+            method = method_name,
+            block_number = data.block.header.number,
+            tx_count,
+            trace_ms = trace_ms as u64,
+            serialize_ms = serialize_ms as u64,
+            response_size_kb = response_size / 1024,
+            "block trace slow stages detected"
+        );
+    }
+
+    Ok(json)
+}
+
+/// Streams a block-level trace directly into a [`BoundedJsonArrayWriter`], dropping each
+/// transaction's trace struct immediately after serialization and aborting mid-block if
+/// `--max-response-size`, the deadline, or cancellation trips.
+fn compute_streaming_block_trace<T: serde::Serialize>(
+    data: &BlockData,
+    method_name: &'static str,
+    max_response_size: usize,
+    exec_ctx: TraceExecutionContext,
+    run: impl FnOnce(
+        TraceExecutionContext,
+        &mut dyn FnMut(T) -> Result<(), TraceError>,
+    ) -> Result<(), TraceError>,
+) -> Result<RawJson, TraceError> {
+    let start = Instant::now();
+    let check_ctx = exec_ctx.clone();
+    let mut writer =
+        BoundedJsonArrayWriter::new(max_response_size, move || check_ctx.check_runtime())
+            .map_err(|err| map_raw_json_error(err, method_name))?;
+    let mut serialize_elapsed = Duration::ZERO;
+
+    run(exec_ctx, &mut |elem| {
+        let ser_start = Instant::now();
+        let res = writer.push(&elem).map_err(|err| map_raw_json_error(err, method_name));
+        serialize_elapsed += ser_start.elapsed();
+        res
+    })?;
+
+    let ser_start = Instant::now();
+    let json = writer.finish().map_err(|err| map_raw_json_error(err, method_name))?;
+    serialize_elapsed += ser_start.elapsed();
+
+    let total_elapsed = start.elapsed();
+    let trace_elapsed = total_elapsed.saturating_sub(serialize_elapsed);
+    let tx_count = data.block.transactions.len();
+    EvmExecutionMetrics::new_for_method(method_name).record(trace_elapsed.as_secs_f64(), tx_count);
+
+    let response_size = json.byte_len();
+    ResponseSizeMetrics::new_for_method(method_name).record(response_size);
+
+    let trace_ms = trace_elapsed.as_millis();
+    let serialize_ms = serialize_elapsed.as_millis();
+    if trace_ms >= SLOW_STAGE_THRESHOLD_MS || serialize_ms >= SLOW_STAGE_THRESHOLD_MS {
         warn!(
             method = method_name,
             block_number = data.block.header.number,
@@ -680,18 +829,10 @@ fn insert_cache(
     }
 }
 
-/// Serializes `value` directly into [`RawJson`] while enforcing `--max-response-size`
-/// incrementally, aborting immediately once the byte limit would be exceeded.
-///
-/// Errors return as [`TraceError::Request`] rather than recording RPC error counters directly
-/// so the async handler task records the error inside `track_handler_errors`'s task-local scope
-/// and never evicts healthy block data from the data cache.
-fn serialize_bounded<T: serde::Serialize>(
-    value: &T,
-    method_name: &'static str,
-    max_response_size: usize,
-) -> Result<RawJson, TraceError> {
-    RawJson::try_new_bounded(value, max_response_size).map_err(|err| match err {
+/// Maps a bounded-serialization error into [`TraceError`], separating runtime aborts
+/// (deadline/cancellation) from response-size rejections and generic serialization errors.
+fn map_raw_json_error(err: RawJsonError<TraceAbort>, method_name: &'static str) -> TraceError {
+    match err {
         RawJsonError::TooLarge { limit } => {
             metrics::record_response_oversized(method_name);
             warn!(
@@ -704,8 +845,26 @@ fn serialize_bounded<T: serde::Serialize>(
                  blocks per batch"
             ))
         }
+        RawJsonError::Aborted(abort) => TraceError::Aborted(abort),
         RawJsonError::Serialize(e) => TraceError::Request(format!("Serialization failed: {e}")),
-    })
+    }
+}
+
+/// Serializes `value` directly into [`RawJson`] while enforcing `--max-response-size` and
+/// periodic deadline/cancellation checks incrementally.
+///
+/// Size and serialization errors return as [`TraceError::Request`] rather than recording RPC
+/// error counters directly so the async handler task records the error inside
+/// `track_handler_errors`'s task-local scope and never evicts healthy block data from the data
+/// cache.
+fn serialize_bounded<T: serde::Serialize>(
+    value: &T,
+    method_name: &'static str,
+    max_response_size: usize,
+    exec_ctx: &TraceExecutionContext,
+) -> Result<RawJson, TraceError> {
+    RawJson::try_new_bounded_with_check(value, max_response_size, || exec_ctx.check_runtime())
+        .map_err(|err| map_raw_json_error(err, method_name))
 }
 
 /// Records metrics and logs for a completed request.
@@ -749,6 +908,7 @@ impl DebugTraceRpcServer for RpcContext {
                 weight,
                 block_number,
                 start,
+                requested_timeout,
             )
             .await?
         {
@@ -759,14 +919,22 @@ impl DebugTraceRpcServer for RpcContext {
         let block_hash = data.block.header.hash;
         let block_num = data.block.header.number;
         let result = self
-            .run_trace(
+            .run_streaming_block_trace(
                 METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER,
                 data,
                 permit,
                 start,
                 requested_timeout,
-                |spec, data, ctx| {
-                    trace_block(spec, &data.block, &data.witness, &data.contracts, opts, ctx)
+                |spec, data, ctx, emit| {
+                    trace_block_with_sink(
+                        spec,
+                        &data.block,
+                        &data.witness,
+                        &data.contracts,
+                        opts,
+                        ctx,
+                        emit,
+                    )
                 },
             )
             .await?;
@@ -813,23 +981,43 @@ impl DebugTraceRpcServer for RpcContext {
         // out of the request's budget rather than added on top of it; the permit is moved into
         // the blocking trace task and released only when execution exits.
         let deadline = self.data_provider.fetch_deadline();
-        let permit =
-            self.acquire_execution(METHOD_DEBUG_TRACE_BLOCK_BY_HASH, weight, deadline).await?;
-        let data = self
-            .data_provider
-            .get_block_data_by_hash(block_hash, deadline)
-            .await
-            .map_err(|e| data_provider_failure(METHOD_DEBUG_TRACE_BLOCK_BY_HASH, &e))?;
+        let (data, permit) = self
+            .await_within_trace_deadline(
+                METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
+                start,
+                requested_timeout,
+                deadline,
+                async {
+                    let permit = self
+                        .acquire_execution(METHOD_DEBUG_TRACE_BLOCK_BY_HASH, weight, deadline)
+                        .await?;
+                    let data = self
+                        .data_provider
+                        .get_block_data_by_hash(block_hash, deadline)
+                        .await
+                        .map_err(|e| data_provider_failure(METHOD_DEBUG_TRACE_BLOCK_BY_HASH, &e))?;
+                    Ok((data, permit))
+                },
+            )
+            .await?;
         let block_num = data.block.header.number;
         let result = self
-            .run_trace(
+            .run_streaming_block_trace(
                 METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
                 data,
                 permit,
                 start,
                 requested_timeout,
-                |spec, data, ctx| {
-                    trace_block(spec, &data.block, &data.witness, &data.contracts, opts, ctx)
+                |spec, data, ctx, emit| {
+                    trace_block_with_sink(
+                        spec,
+                        &data.block,
+                        &data.witness,
+                        &data.contracts,
+                        opts,
+                        ctx,
+                        emit,
+                    )
                 },
             )
             .await?;
@@ -865,40 +1053,58 @@ impl DebugTraceRpcServer for RpcContext {
         // Resolve canonical block coordinates first so cacheable shapes can hit the response
         // cache without acquiring an execution permit or fetching block/witness data.
         let deadline = self.data_provider.fetch_deadline();
-        let loc = self
-            .data_provider
-            .resolve_tx_location(tx_hash, deadline)
-            .await
-            .map_err(|e| data_provider_failure(METHOD_DEBUG_TRACE_TRANSACTION, &e))?;
+        let (data, tx_index, permit) = match self
+            .await_within_trace_deadline(
+                METHOD_DEBUG_TRACE_TRANSACTION,
+                start,
+                requested_timeout,
+                deadline,
+                async {
+                    let loc =
+                        self.data_provider.resolve_tx_location(tx_hash, deadline).await.map_err(
+                            |e| data_provider_failure(METHOD_DEBUG_TRACE_TRANSACTION, &e),
+                        )?;
 
-        if let Some(cached) = check_cache(
-            &self.response_cache,
-            CachedResource::DebugTraceTransaction(tx_hash),
-            loc.block_hash,
-            variant,
-            METHOD_DEBUG_TRACE_TRANSACTION,
-            start,
-        ) {
-            return Ok(cached);
-        }
+                    if let Some(cached) = check_cache(
+                        &self.response_cache,
+                        CachedResource::DebugTraceTransaction(tx_hash),
+                        loc.block_hash,
+                        variant,
+                        METHOD_DEBUG_TRACE_TRANSACTION,
+                        start,
+                    ) {
+                        return Ok(TxLookup::Cached(cached));
+                    }
 
-        let permit =
-            self.acquire_execution(METHOD_DEBUG_TRACE_TRANSACTION, weight, deadline).await?;
+                    let permit = self
+                        .acquire_execution(METHOD_DEBUG_TRACE_TRANSACTION, weight, deadline)
+                        .await?;
 
-        let data = self
-            .data_provider
-            .get_block_data(loc.block_hash, loc.block_number, deadline)
-            .await
-            .map_err(|e| data_provider_failure(METHOD_DEBUG_TRACE_TRANSACTION, &e))?;
+                    let data = self
+                        .data_provider
+                        .get_block_data(loc.block_hash, loc.block_number, deadline)
+                        .await
+                        .map_err(|e| data_provider_failure(METHOD_DEBUG_TRACE_TRANSACTION, &e))?;
+
+                    let tx_index = verify_tx_index(&data.block, tx_hash, loc.tx_index)
+                        .map_err(|e| data_provider_failure(METHOD_DEBUG_TRACE_TRANSACTION, &e))?;
+
+                    Ok(TxLookup::Fetched(data, tx_index, permit))
+                },
+            )
+            .await?
+        {
+            TxLookup::Cached(cached) => return Ok(cached),
+            TxLookup::Fetched(data, tx_index, permit) => (data, tx_index, permit),
+        };
         let block_num = data.block.header.number;
-
         let block_hash = data.block.header.hash;
-        let tx_index = loc.tx_index;
         let trace = move |spec: &ChainSpec, data: &BlockData, ctx| {
             trace_transaction(
                 spec,
                 &data.block,
                 tx_index,
+                tx_hash,
                 &data.witness,
                 &data.contracts,
                 opts,
@@ -995,6 +1201,7 @@ impl TraceRpcServer for RpcContext {
                 TraceWeight::Normal,
                 block_number,
                 start,
+                None,
             )
             .await?
         {
@@ -1005,9 +1212,23 @@ impl TraceRpcServer for RpcContext {
         let block_hash = data.block.header.hash;
         let block_num = data.block.header.number;
         let result = self
-            .run_trace(METHOD_TRACE_BLOCK, data, permit, start, None, |spec, data, ctx| {
-                parity_trace_block(spec, &data.block, &data.witness, &data.contracts, ctx)
-            })
+            .run_streaming_block_trace(
+                METHOD_TRACE_BLOCK,
+                data,
+                permit,
+                start,
+                None,
+                |spec, data, ctx, emit| {
+                    parity_trace_block_with_sink(
+                        spec,
+                        &data.block,
+                        &data.witness,
+                        &data.contracts,
+                        ctx,
+                        emit,
+                    )
+                },
+            )
             .await?;
 
         insert_cache(
@@ -1035,36 +1256,43 @@ impl TraceRpcServer for RpcContext {
         // a client that reads `null` learns "no such transaction" and does not back off.
         // One deadline for the wait and the fetch; see `trace_block_by_hash`.
         let deadline = self.data_provider.fetch_deadline();
-        let permit =
-            self.acquire_execution(METHOD_TRACE_TRANSACTION, TraceWeight::Normal, deadline).await?;
+        let (data, tx_index, permit) = match self
+            .await_within_trace_deadline(METHOD_TRACE_TRANSACTION, start, None, deadline, async {
+                let permit = self
+                    .acquire_execution(METHOD_TRACE_TRANSACTION, TraceWeight::Normal, deadline)
+                    .await?;
 
-        // Return null instead of error when tx not found or unreachable (matches mega-reth);
-        // surface genuine Internal failures as -32000. Branches on the typed variant so any
-        // future `DataProviderError` addition must be classified explicitly at compile time.
-        let (data, tx_index) =
-            match self.data_provider.get_block_data_for_tx(tx_hash, deadline).await {
-                Ok(result) => result,
-                Err(
-                    e @ (DataProviderError::TransactionNotFound(_) |
-                    DataProviderError::TransactionPending(_) |
-                    DataProviderError::Timeout { .. }),
-                ) => {
-                    // A null result is still a served request — count it as one, and keep
-                    // the degraded cause visible on its own counter.
-                    metrics::record_null_result(METHOD_TRACE_TRANSACTION, error_reason(&e));
-                    metrics::record_rpc_request(
-                        METHOD_TRACE_TRANSACTION,
-                        start.elapsed().as_secs_f64(),
-                    );
-                    return Ok(RawJson::null());
+                // Return null instead of error when tx not found or unreachable (matches
+                // mega-reth); surface genuine Internal failures as -32000. Branches on the
+                // typed variant so any future `DataProviderError` addition must be classified
+                // explicitly at compile time.
+                match self.data_provider.get_block_data_for_tx(tx_hash, deadline).await {
+                    Ok((data, tx_index)) => Ok(TxLookup::Fetched(data, tx_index, permit)),
+                    Err(
+                        e @ (DataProviderError::TransactionNotFound(_) |
+                        DataProviderError::TransactionPending(_) |
+                        DataProviderError::Timeout { .. }),
+                    ) => {
+                        // A null result is still a served request — count it as one, and keep
+                        // the degraded cause visible on its own counter.
+                        metrics::record_null_result(METHOD_TRACE_TRANSACTION, error_reason(&e));
+                        metrics::record_rpc_request(
+                            METHOD_TRACE_TRANSACTION,
+                            start.elapsed().as_secs_f64(),
+                        );
+                        Ok(TxLookup::Cached(RawJson::null()))
+                    }
+                    Err(
+                        e @ (DataProviderError::Internal(_) |
+                        DataProviderError::UnsupportedBlockTag(_)),
+                    ) => Err(data_provider_failure(METHOD_TRACE_TRANSACTION, &e)),
                 }
-                Err(
-                    e
-                    @ (DataProviderError::Internal(_) | DataProviderError::UnsupportedBlockTag(_)),
-                ) => {
-                    return Err(data_provider_failure(METHOD_TRACE_TRANSACTION, &e));
-                }
-            };
+            })
+            .await?
+        {
+            TxLookup::Cached(null_json) => return Ok(null_json),
+            TxLookup::Fetched(data, tx_index, permit) => (data, tx_index, permit),
+        };
 
         let block_num = data.block.header.number;
         let json = self
@@ -1079,6 +1307,7 @@ impl TraceRpcServer for RpcContext {
                         spec,
                         &data.block,
                         tx_index,
+                        tx_hash,
                         &data.witness,
                         &data.contracts,
                         ctx,

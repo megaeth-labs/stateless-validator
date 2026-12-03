@@ -196,12 +196,12 @@ Disable the whole mechanism with `--admission-disabled`.
 **Response size limits:**
 `--max-response-size` (default 256MB) caps one serialized reply and `--max-batch-response-size` (default 1GB) caps a whole assembled batch response; an over-limit single response is counted on `debug_trace_response_oversized_total{method}`.
 They bound different things: a batch retains every completed entry's body until the batch finishes, so its memory is the sum of its entries rather than the largest of them, and left unbounded that accumulation — not any single response — is what has previously exhausted this process.
-Single-response serialization runs through a bounded counting writer (`RawJson::try_new_bounded`) that aborts immediately once the serialized bytes would exceed `--max-response-size`, avoiding materializing an oversized JSON string before discarding it; the framework's own cap is the backstop.
+Single-response serialization runs through a bounded counting writer (`BoundedJsonWriter`, plus streaming `BoundedJsonArrayWriter` for block-level traces) that drops each transaction's trace struct immediately after serializing it, checks execution deadlines and cancellation every 64 KiB, and aborts immediately once the serialized bytes would exceed `--max-response-size`, avoiding materializing an oversized JSON string or full-block trace vector before discarding it; the framework's own cap is the backstop.
 
 **Trace execution pool and bounds:**
 Synchronous EVM trace replay and JSON serialization execute on a dedicated blocking worker pool (`--trace-max-concurrent`, defaulting to host CPU parallelism, capped at 4096) rather than on Tokio's async worker threads, keeping cached responses, `/metrics`, RPC accept loops, and chain sync responsive while trace workers are busy.
 Both the pool's worker permit and any held admission execution permit move into the blocking task until it actually returns; dropping a caller future trips cooperative cancellation immediately, and for single-flight `debug_traceTransaction` requests cancellation fires only when the final waiter disconnects.
-Every tracer runs inside a `GuardInspector` enforcing per-transaction call-frame (`--trace-max-call-frames`, default 20,000) and log (`--trace-max-logs`, default 20,000) caps alongside per-request struct-log compact-JSON lower-bound byte (`--trace-max-struct-log-bytes`, default 64MB, clamped to `--max-response-size`) and wall-clock timeout (`--trace-timeout-secs`, default 60s, capped at 86,400s) bounds.
+Every tracer runs inside a `GuardInspector` enforcing per-transaction call-frame (`--trace-max-call-frames`, default 20,000) and log (`--trace-max-logs`, default 100,000) caps alongside per-request struct-log compact-JSON lower-bound byte (`--trace-max-struct-log-bytes`, default 64MB, clamped to `--max-response-size`) and wall-clock timeout (`--trace-timeout-secs`, default 60s, capped at 86,400s) bounds.
 The wall-clock deadline is measured from request start (including block fetch and worker queue wait); a per-request `timeout` in `GethDebugTracingOptions` is validated up front (`-32602` on invalid input) and clamped to `--trace-timeout-secs`.
 When `--admission-max-concurrent` exceeds `--trace-max-concurrent`, admitted requests beyond the worker count queue on the trace pool while retaining their admission permit and fetched `BlockData` until a worker frees up or `--trace-timeout-secs` elapses (logged at startup).
 Bounded aborts are reported on `debug_trace_rpc_errors_total` with `reason="trace_timeout"` or `reason="trace_limit_exceeded"` without evicting healthy block data from the block-data cache.
@@ -295,7 +295,7 @@ The round's last hop, and every hop of a single-provider chain, takes the remain
 - `--trace-max-concurrent`: Blocking trace worker threads (defaults to host CPU parallelism; 1..=4096).
 - `--trace-timeout-secs`: Per-request wall-clock trace timeout in seconds from request start (default: 60; 1..=86400).
 - `--trace-max-call-frames`: Maximum call/create frames recorded per transaction (default: 20000).
-- `--trace-max-logs`: Maximum EVM log entries recorded per transaction (default: 20000).
+- `--trace-max-logs`: Maximum EVM log entries recorded per transaction (default: 100000).
 - `--trace-max-struct-log-bytes`: Lower-bound compact-JSON byte budget for the default struct logger per request (default: 64MB; clamped to `--max-response-size`).
 
 `--admission-max-concurrent` + `--admission-max-queue` must be at least `--batch-item-concurrency`, and `--max-batch-response-size` at least `--max-response-size`; both are checked at startup and named in the error.

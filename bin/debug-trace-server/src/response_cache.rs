@@ -85,49 +85,55 @@ pub enum CachedResource {
     TraceBlock,
 }
 
-/// Hashable mirror of alloy's [`CallConfig`] (upstream derives `Eq` but not `Hash`).
+/// Hashable, canonical mirror of alloy's [`CallConfig`] (upstream derives `Eq` but not `Hash`).
+///
+/// Optional booleans are normalized via `unwrap_or_default()` so omitted and explicit `false`
+/// fields collapse onto identical cache and single-flight keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct CallConfigKey {
-    only_top_call: Option<bool>,
-    with_log: Option<bool>,
+    only_top_call: bool,
+    with_log: bool,
 }
 
 impl From<CallConfig> for CallConfigKey {
     fn from(config: CallConfig) -> Self {
-        Self { only_top_call: config.only_top_call, with_log: config.with_log }
+        Self {
+            only_top_call: config.only_top_call.unwrap_or_default(),
+            with_log: config.with_log.unwrap_or_default(),
+        }
     }
 }
 
-/// Hashable mirror of alloy's [`PreStateConfig`].
+/// Hashable, canonical mirror of alloy's [`PreStateConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PreStateConfigKey {
-    diff_mode: Option<bool>,
-    disable_code: Option<bool>,
-    disable_storage: Option<bool>,
+    diff_mode: bool,
+    disable_code: bool,
+    disable_storage: bool,
 }
 
 impl From<PreStateConfig> for PreStateConfigKey {
     fn from(config: PreStateConfig) -> Self {
         Self {
-            diff_mode: config.diff_mode,
-            disable_code: config.disable_code,
-            disable_storage: config.disable_storage,
+            diff_mode: config.is_diff_mode(),
+            disable_code: !config.code_enabled(),
+            disable_storage: !config.storage_enabled(),
         }
     }
 }
 
-/// Hashable mirror of alloy's [`FlatCallConfig`].
+/// Hashable, canonical mirror of alloy's [`FlatCallConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FlatCallConfigKey {
-    convert_parity_errors: Option<bool>,
-    include_precompiles: Option<bool>,
+    convert_parity_errors: bool,
+    include_precompiles: bool,
 }
 
 impl From<FlatCallConfig> for FlatCallConfigKey {
     fn from(config: FlatCallConfig) -> Self {
         Self {
-            convert_parity_errors: config.convert_parity_errors,
-            include_precompiles: config.include_precompiles,
+            convert_parity_errors: config.convert_parity_errors.unwrap_or_default(),
+            include_precompiles: config.include_precompiles.unwrap_or_default(),
         }
     }
 }
@@ -227,8 +233,8 @@ impl RequestShape {
 
         match &opts.tracer {
             None => {
-                let pure_default = opts.tracer_config.is_null() &&
-                    opts.config == GethDefaultTracingOptions::default();
+                let pure_default =
+                    opts.tracer_config.is_null() && is_default_struct_logger_config(&opts.config);
                 if pure_default {
                     Self::Cacheable(ResponseVariant::Default)
                 } else {
@@ -346,6 +352,18 @@ impl RequestShape {
             _ => None,
         }
     }
+}
+
+/// Returns `true` when `config` matches the effective defaults of
+/// [`GethDefaultTracingOptions::default()`]: memory and return-data capture disabled, stack and
+/// storage capture enabled, debug disabled, and unlimited step count.
+fn is_default_struct_logger_config(config: &GethDefaultTracingOptions) -> bool {
+    !config.is_memory_enabled() &&
+        config.is_stack_enabled() &&
+        config.is_storage_enabled() &&
+        !config.is_return_data_enabled() &&
+        !config.debug.unwrap_or(false) &&
+        config.limit.unwrap_or(0) == 0
 }
 
 /// Cache key: resource type + block hash + response variant.
@@ -526,6 +544,25 @@ impl ResponseCache {
         result
     }
 
+    /// Re-checks the cache for a request that already recorded an initial miss.
+    ///
+    /// Records a hit if a concurrent flight populated the entry in the meantime, without
+    /// double-counting a miss when the entry is still absent.
+    pub fn recheck(
+        &self,
+        resource: CachedResource,
+        block_hash: B256,
+        variant: ResponseVariant,
+    ) -> Option<RawJson> {
+        let key = ResponseCacheKey::new(resource, block_hash, variant);
+        let result = self.inner.cache.get(&key);
+        if result.is_some() {
+            self.inner.hits.fetch_add(1, Ordering::Relaxed);
+            self.metrics_for_resource(resource).record_hit();
+        }
+        result
+    }
+
     /// Inserts a response computed for the exact block hash, sharing the reply's
     /// already-serialized bytes (an `Arc` clone — nothing is re-serialized or copied).
     ///
@@ -668,16 +705,56 @@ mod tests {
         let bare = GethDebugTracingOptions::default();
         assert_eq!(variant_of(&bare), ResponseVariant::Default);
 
-        // Struct-logger flags change struct-logger output, so any non-default config must
-        // bypass the cache instead of colliding with the bare-default entry.
-        let with_flags = GethDebugTracingOptions {
-            config: GethDefaultTracingOptions { disable_storage: Some(true), ..Default::default() },
-            ..Default::default()
-        };
-        assert!(matches!(
-            RequestShape::classify(&with_flags),
-            RequestShape::Bypass("struct_logger_config")
-        ));
+        // Explicit flags matching the default struct-logger behavior collapse onto `Default`.
+        for equivalent in [
+            GethDefaultTracingOptions { enable_memory: Some(false), ..Default::default() },
+            GethDefaultTracingOptions { disable_memory: Some(true), ..Default::default() },
+            GethDefaultTracingOptions { disable_stack: Some(false), ..Default::default() },
+            GethDefaultTracingOptions { disable_storage: Some(false), ..Default::default() },
+            GethDefaultTracingOptions { enable_return_data: Some(false), ..Default::default() },
+            GethDefaultTracingOptions { disable_return_data: Some(true), ..Default::default() },
+            GethDefaultTracingOptions { debug: Some(false), ..Default::default() },
+            GethDefaultTracingOptions { limit: Some(0), ..Default::default() },
+            GethDefaultTracingOptions {
+                enable_memory: Some(false),
+                disable_memory: Some(false),
+                disable_stack: Some(false),
+                disable_storage: Some(false),
+                enable_return_data: Some(false),
+                disable_return_data: Some(false),
+                debug: Some(false),
+                limit: Some(0),
+            },
+        ] {
+            let opts = GethDebugTracingOptions { config: equivalent, ..Default::default() };
+            assert_eq!(
+                variant_of(&opts),
+                ResponseVariant::Default,
+                "explicit default flags must collapse to Default: {equivalent:?}"
+            );
+        }
+
+        // Non-default struct-logger flags change output, so each must bypass the cache instead of
+        // colliding with the bare-default entry.
+        for non_default in [
+            GethDefaultTracingOptions { enable_memory: Some(true), ..Default::default() },
+            GethDefaultTracingOptions { disable_memory: Some(false), ..Default::default() },
+            GethDefaultTracingOptions { disable_stack: Some(true), ..Default::default() },
+            GethDefaultTracingOptions { disable_storage: Some(true), ..Default::default() },
+            GethDefaultTracingOptions { enable_return_data: Some(true), ..Default::default() },
+            GethDefaultTracingOptions { disable_return_data: Some(false), ..Default::default() },
+            GethDefaultTracingOptions { debug: Some(true), ..Default::default() },
+            GethDefaultTracingOptions { limit: Some(10), ..Default::default() },
+        ] {
+            let opts = GethDebugTracingOptions { config: non_default, ..Default::default() };
+            assert!(
+                matches!(
+                    RequestShape::classify(&opts),
+                    RequestShape::Bypass("struct_logger_config")
+                ),
+                "non-default struct-logger config must bypass: {non_default:?}"
+            );
+        }
 
         let with_tracer_config = GethDebugTracingOptions {
             tracer_config: GethDebugTracerConfig(json!({"some": "config"})),
@@ -744,6 +821,36 @@ mod tests {
         // Explicit null equals bare.
         let null_config = with_config(call, serde_json::Value::Null);
         assert_eq!(variant_of(&null_config), variant_of(&builtin_opts(call)));
+
+        // Explicit `false` defaults collapse onto omitted fields for every config-reading builtin.
+        assert_eq!(
+            variant_of(&with_config(call, json!({"onlyTopCall": false, "withLog": false}))),
+            variant_of(&builtin_opts(call)),
+        );
+        let prestate = GethDebugBuiltInTracerType::PreStateTracer;
+        assert_eq!(
+            variant_of(&with_config(
+                prestate,
+                json!({"diffMode": false, "disableCode": false, "disableStorage": false})
+            )),
+            variant_of(&builtin_opts(prestate)),
+        );
+        assert_ne!(
+            variant_of(&with_config(prestate, json!({"diffMode": true}))),
+            variant_of(&builtin_opts(prestate)),
+        );
+        let flat = GethDebugBuiltInTracerType::FlatCallTracer;
+        assert_eq!(
+            variant_of(&with_config(
+                flat,
+                json!({"convertParityErrors": false, "includePrecompiles": false})
+            )),
+            variant_of(&builtin_opts(flat)),
+        );
+        assert_ne!(
+            variant_of(&with_config(flat, json!({"includePrecompiles": true}))),
+            variant_of(&builtin_opts(flat)),
+        );
 
         // Semantically different configs stay distinct.
         let top_only = with_config(call, json!({"onlyTopCall": true}));

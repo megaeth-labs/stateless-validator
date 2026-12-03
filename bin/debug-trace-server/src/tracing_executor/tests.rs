@@ -371,10 +371,12 @@ fn single_transaction_trace_is_byte_identical_to_its_block_trace_frame() {
                 let TraceResult::Success { result, .. } = entry else {
                     panic!("block {number} tx {index}: block trace failed: {entry:?}");
                 };
+                let tx_hash = block.transactions.as_transactions().unwrap()[index].inner.tx_hash();
                 let single = trace_transaction(
                     &chain_spec,
                     block,
                     index,
+                    tx_hash,
                     &witness,
                     &contracts,
                     opts.clone(),
@@ -395,10 +397,12 @@ fn single_transaction_trace_is_byte_identical_to_its_block_trace_frame() {
             parity_trace_block(&chain_spec, block, &witness, &contracts, default_ctx())
                 .unwrap_or_else(|e| panic!("block {number}: parity_trace_block: {e:?}"));
         for index in 0..block.transactions.len() {
+            let tx_hash = block.transactions.as_transactions().unwrap()[index].inner.tx_hash();
             let single = parity_trace_transaction(
                 &chain_spec,
                 block,
                 index,
+                tx_hash,
                 &witness,
                 &contracts,
                 default_ctx(),
@@ -468,11 +472,20 @@ fn malformed_tracer_config_and_js_tracers_are_rejected_not_defaulted() {
         ),
         (js, "Unsupported tracer"),
     ];
+    let first_tx_hash = block.transactions.as_transactions().unwrap()[0].inner.tx_hash();
     for (opts, needle) in rejected {
         let block_err =
             trace_block(&chain_spec, &block, &witness, &contracts, opts.clone(), default_ctx());
-        let tx_err =
-            trace_transaction(&chain_spec, &block, 0, &witness, &contracts, opts, default_ctx());
+        let tx_err = trace_transaction(
+            &chain_spec,
+            &block,
+            0,
+            first_tx_hash,
+            &witness,
+            &contracts,
+            opts,
+            default_ctx(),
+        );
         for err in [block_err.map(drop), tx_err.map(drop)] {
             assert!(
                 matches!(&err, Err(TraceError::Request(msg)) if msg.contains(needle)),
@@ -548,21 +561,35 @@ impl Synthetic {
         let Self { chain_spec, data: BlockData { block, witness, contracts } } = self;
         let ctx = TraceExecutionContext::new(limits);
         let target = block.transactions.len() - 1;
+        let target_hash = block.transactions.as_transactions().unwrap()[target].inner.tx_hash();
         match entry.clone() {
             Entry::Block(opts) => {
                 trace_block(chain_spec, block, witness, contracts, opts, ctx).map(drop)
             }
-            Entry::Tx(opts) => {
-                trace_transaction(chain_spec, block, target, witness, contracts, opts, ctx)
-                    .map(drop)
-            }
+            Entry::Tx(opts) => trace_transaction(
+                chain_spec,
+                block,
+                target,
+                target_hash,
+                witness,
+                contracts,
+                opts,
+                ctx,
+            )
+            .map(drop),
             Entry::ParityBlock => {
                 parity_trace_block(chain_spec, block, witness, contracts, ctx).map(drop)
             }
-            Entry::ParityTx => {
-                parity_trace_transaction(chain_spec, block, target, witness, contracts, ctx)
-                    .map(drop)
-            }
+            Entry::ParityTx => parity_trace_transaction(
+                chain_spec,
+                block,
+                target,
+                target_hash,
+                witness,
+                contracts,
+                ctx,
+            )
+            .map(drop),
         }
     }
 }
@@ -691,10 +718,13 @@ async fn dropping_future_cancels_trace_but_permits_stay_held_until_worker_exit()
                 let _ = entered_tx.send(());
                 let Synthetic { chain_spec, data } = &*worker_block;
                 let target = data.block.transactions.len() - 1;
+                let target_hash =
+                    data.block.transactions.as_transactions().unwrap()[target].inner.tx_hash();
                 let traced = trace_transaction(
                     chain_spec,
                     &data.block,
                     target,
+                    target_hash,
                     &data.witness,
                     &data.contracts,
                     call_tracer(),
@@ -749,4 +779,192 @@ async fn worker_panic_returns_trace_error_panic() {
     tokio::time::timeout(Duration::from_secs(5), pool.wait_idle())
         .await
         .expect("panicked worker must release its permit");
+}
+
+/// Both `trace_transaction` and `parity_trace_transaction` refuse to trace when the transaction
+/// at `tx_index` does not match `expected_tx_hash`.
+#[test]
+fn single_tx_tracers_reject_mismatched_tx_hash() {
+    let chain_spec =
+        ChainSpec::from_genesis(TestFixtures::synthetic_shared().load_genesis().expect("genesis"));
+    let BlockData { block, witness, contracts } = fixture_block_data();
+    let wrong_hash = B256::from([0xee; 32]);
+
+    let geth_err = trace_transaction(
+        &chain_spec,
+        &block,
+        0,
+        wrong_hash,
+        &witness,
+        &contracts,
+        call_tracer(),
+        default_ctx(),
+    )
+    .expect_err("mismatched hash must be rejected");
+    assert!(matches!(geth_err, TraceError::Request(ref msg) if msg.contains("hash mismatch")));
+
+    let parity_err = parity_trace_transaction(
+        &chain_spec,
+        &block,
+        0,
+        wrong_hash,
+        &witness,
+        &contracts,
+        default_ctx(),
+    )
+    .expect_err("mismatched hash must be rejected");
+    assert!(matches!(parity_err, TraceError::Request(ref msg) if msg.contains("hash mismatch")));
+}
+
+/// Streaming block traces into `BoundedJsonArrayWriter` matches `serde_json::to_string(&vec)`
+/// byte-for-byte for every supported block tracer, and exceeding `max_response_size` aborts
+/// mid-block before replaying subsequent transactions.
+#[test]
+fn streaming_block_traces_match_vec_and_abort_mid_block_on_size_limit() {
+    use crate::raw_json::{BoundedJsonArrayWriter, RawJsonError};
+
+    let chain_spec =
+        ChainSpec::from_genesis(TestFixtures::synthetic_shared().load_genesis().expect("genesis"));
+    let BlockData { block, witness, contracts } = fixture_block_data();
+
+    let mux_opts = GethDebugTracingOptions {
+        tracer: Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::MuxTracer)),
+        tracer_config: GethDebugTracerConfig(serde_json::json!({
+            "callTracer": {},
+            "4byteTracer": null,
+        })),
+        ..Default::default()
+    };
+    let all_geth_opts = [
+        GethDebugTracingOptions::default(),
+        builtin(GethDebugBuiltInTracerType::CallTracer),
+        builtin(GethDebugBuiltInTracerType::PreStateTracer),
+        builtin(GethDebugBuiltInTracerType::FlatCallTracer),
+        builtin(GethDebugBuiltInTracerType::FourByteTracer),
+        builtin(GethDebugBuiltInTracerType::NoopTracer),
+        mux_opts,
+    ];
+
+    for opts in all_geth_opts {
+        let is_mux = matches!(
+            opts.tracer,
+            Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::MuxTracer))
+        );
+        let collected =
+            trace_block(&chain_spec, &block, &witness, &contracts, opts.clone(), default_ctx())
+                .expect("collect block trace");
+        let expected_json = serde_json::to_string(&collected).expect("serialize collected");
+
+        let mut writer =
+            BoundedJsonArrayWriter::new(expected_json.len(), || Ok::<(), TraceAbort>(()))
+                .expect("open array writer");
+        trace_block_with_sink(
+            &chain_spec,
+            &block,
+            &witness,
+            &contracts,
+            opts,
+            default_ctx(),
+            |entry| {
+                writer.push(&entry).map_err(|e| TraceError::Request(e.to_string()))?;
+                Ok(())
+            },
+        )
+        .expect("stream block trace");
+        let streamed = writer.finish().expect("finish array writer");
+        if is_mux {
+            // `MuxFrame` stores sub-tracers in a `HashMap`, so key iteration order varies across
+            // runs while JSON structure and values stay identical.
+            let got: serde_json::Value = serde_json::from_str(streamed.as_str()).unwrap();
+            let want: serde_json::Value = serde_json::from_str(&expected_json).unwrap();
+            assert_eq!(got, want);
+        } else {
+            assert_eq!(streamed.as_str(), expected_json);
+        }
+    }
+
+    // Parity block trace streaming matches Vec output byte-for-byte too.
+    let collected_parity =
+        parity_trace_block(&chain_spec, &block, &witness, &contracts, default_ctx())
+            .expect("collect parity block trace");
+    let expected_parity = serde_json::to_string(&collected_parity).expect("serialize parity");
+    let mut parity_writer =
+        BoundedJsonArrayWriter::new(expected_parity.len(), || Ok::<(), TraceAbort>(()))
+            .expect("open parity writer");
+    parity_trace_block_with_sink(
+        &chain_spec,
+        &block,
+        &witness,
+        &contracts,
+        default_ctx(),
+        |trace| {
+            parity_writer.push(&trace).map_err(|e| TraceError::Request(e.to_string()))?;
+            Ok(())
+        },
+    )
+    .expect("stream parity block trace");
+    assert_eq!(parity_writer.finish().expect("finish parity").as_str(), expected_parity);
+
+    // Mid-block size-limit abort stops replaying remaining transactions immediately.
+    let multi = Synthetic::replicated(wide_calls_bytecode(4), 6);
+    let total_txs = multi.data.block.transactions.len();
+    assert!(total_txs >= 6);
+    let full = trace_block(
+        &multi.chain_spec,
+        &multi.data.block,
+        &multi.data.witness,
+        &multi.data.contracts,
+        call_tracer(),
+        default_ctx(),
+    )
+    .expect("full multi-tx trace");
+    let full_len = serde_json::to_string(&full).unwrap().len();
+    // Allow room for only roughly the first two transactions.
+    let tight_limit = full_len / 3;
+    let mut emitted = 0usize;
+    let mut writer =
+        BoundedJsonArrayWriter::new(tight_limit, || Ok::<(), TraceAbort>(())).expect("open writer");
+    let err = trace_block_with_sink(
+        &multi.chain_spec,
+        &multi.data.block,
+        &multi.data.witness,
+        &multi.data.contracts,
+        call_tracer(),
+        default_ctx(),
+        |entry| {
+            writer.push(&entry).map_err(|e| match e {
+                RawJsonError::TooLarge { limit } => TraceError::Request(format!("limit {limit}")),
+                RawJsonError::Aborted(a) => TraceError::Aborted(a),
+                RawJsonError::Serialize(s) => TraceError::Request(s.to_string()),
+            })?;
+            emitted += 1;
+            Ok(())
+        },
+    )
+    .expect_err("tight limit must abort mid-block");
+    assert!(matches!(err, TraceError::Request(ref msg) if msg.contains(&tight_limit.to_string())));
+    assert!(
+        emitted < total_txs,
+        "must abort before tracing all transactions (emitted {emitted}/{total_txs})"
+    );
+}
+
+/// `add_accessed_unchanged_accounts` checks the execution context and aborts when cancelled.
+#[test]
+fn add_accessed_unchanged_accounts_respects_cancellation() {
+    use alloy_rpc_types_trace::geth::pre_state::DiffMode;
+    use revm::{database::EmptyDB, state::Account};
+
+    let ctx = default_ctx();
+    ctx.cancel.cancel();
+    let mut state = EvmState::default();
+    state.insert(Address::with_last_byte(1), Account::default());
+    let err = add_accessed_unchanged_accounts(
+        PreStateFrame::Diff(DiffMode::default()),
+        &state,
+        &EmptyDB::default(),
+        &ctx,
+    )
+    .expect_err("cancelled context must abort prestate diff augmentation");
+    assert_eq!(err, TraceAbort::Cancelled);
 }

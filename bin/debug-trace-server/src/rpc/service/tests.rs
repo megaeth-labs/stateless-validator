@@ -239,12 +239,13 @@ fn test_context(
 fn oversized_response_is_discarded() {
     let body = serde_json::json!({ "trace": "x".repeat(4096) });
     let serialized = RawJson::try_new(&body).expect("serialize").byte_len();
+    let ctx = TraceExecutionContext::new(crate::tracing_executor::TraceLimits::default());
 
-    let ok = serialize_bounded(&body, METHOD_DEBUG_TRACE_TRANSACTION, serialized)
+    let ok = serialize_bounded(&body, METHOD_DEBUG_TRACE_TRANSACTION, serialized, &ctx)
         .expect("exactly at the limit is allowed");
     assert_eq!(ok.byte_len(), serialized);
 
-    let err = serialize_bounded(&body, METHOD_DEBUG_TRACE_TRANSACTION, serialized - 1)
+    let err = serialize_bounded(&body, METHOD_DEBUG_TRACE_TRANSACTION, serialized - 1, &ctx)
         .expect_err("one byte over is refused");
     assert!(matches!(err, TraceError::Request(_)), "oversized must be request-attributable");
     let msg = err.to_string();
@@ -378,7 +379,7 @@ fn heavy_shapes_pay_the_heavy_sub_cap() {
     // A struct-logger request with non-default flags bypasses the cache, so its size is
     // bounded by nothing we can see up front.
     let flagged = GethDebugTracingOptions {
-        config: GethDefaultTracingOptions { disable_storage: Some(false), ..Default::default() },
+        config: GethDefaultTracingOptions { disable_storage: Some(true), ..Default::default() },
         ..Default::default()
     };
     assert_eq!(weight_of(&flagged), TraceWeight::Heavy);
@@ -840,4 +841,368 @@ async fn coalesced_tx_trace_callers_keep_their_own_timeouts() {
     let short = short.expect_err("the short caller must stop waiting at its own timeout");
     assert!(short.message().contains("timed out after 50ms"), "got: {}", short.message());
     long.expect("the short caller's timeout must not end the shared trace");
+}
+
+/// Returns a fixture block containing at least two transactions (alongside its witness and
+/// contracts) so transaction-index verification tests can distinguish indices cleanly.
+fn multi_tx_fixture_block_data() -> BlockData {
+    use stateless_core::light_witness::{LightWitness, LightWitnessExecutor};
+    use stateless_test_utils::fixtures::TestFixtures;
+
+    let fixtures = TestFixtures::synthetic_shared();
+    let (_, hash) = fixtures
+        .paired_blocks()
+        .into_iter()
+        .find(|(_, hash)| fixtures.blocks[hash].transactions.len() >= 2)
+        .expect("fixtures must contain a block with at least two transactions");
+    let block = fixtures.blocks[&hash].clone();
+    let witness = LightWitnessExecutor::from(LightWitness::from(&fixtures.salt_witnesses[&hash]));
+    let contracts = fixtures.contracts.iter().map(|(h, c)| (*h, c.clone())).collect();
+    BlockData { block, witness, contracts }
+}
+
+/// Builds an `RpcContext` with `data` pre-cached and a custom mock `eth_getTransactionByHash`
+/// returning `mock_tx` for every lookup.
+async fn custom_tx_lookup_context(
+    data: BlockData,
+    mock_tx: op_alloy_rpc_types::Transaction,
+    response_cache: Option<ResponseCache>,
+) -> (RpcContext, jsonrpsee::server::ServerHandle) {
+    use stateless_common::{RpcClient, RpcClientConfig};
+    use stateless_test_utils::mock_rpc::serve;
+
+    use crate::data_provider::{
+        DEFAULT_WITNESS_TIMEOUT_SECS, WitnessFetchConfig, test_support::noop_contract_cache,
+    };
+
+    let (handle, url) = serve(mock_tx, |module| {
+        module
+            .register_method("eth_getTransactionByHash", |_params, tx, _| {
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(tx.clone())
+            })
+            .unwrap();
+    })
+    .await;
+
+    let (mut ctx, _, block_cache) =
+        cached_block_context(fixture_chain_spec(), data, TraceLimits::default(), response_cache);
+    let rpc_client = Arc::new(
+        RpcClient::new_with_config(&[&url], &[&url], RpcClientConfig::trace_server(), None)
+            .unwrap(),
+    );
+    ctx.data_provider = Arc::new(DataProvider::new(
+        rpc_client,
+        None,
+        Some(block_cache),
+        noop_contract_cache(),
+        WitnessFetchConfig::with_defaults(DEFAULT_WITNESS_TIMEOUT_SECS),
+        Duration::from_secs(5),
+        1024,
+    ));
+    (ctx, handle)
+}
+
+/// When upstream reports a wrong `tx_index` within the right block, both `debug_traceTransaction`
+/// and Parity `trace_transaction` verify the transaction hash, recover the real index, and trace
+/// the requested transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shifted_tx_index_recovers_and_traces_requested_transaction() {
+    let data = multi_tx_fixture_block_data();
+    let BlockTransactions::Full(ref txs) = data.block.transactions else {
+        panic!("expected full transactions");
+    };
+    let tx0_hash = txs[0].inner.tx_hash();
+    let tx1_hash = txs[1].inner.tx_hash();
+    assert_ne!(tx0_hash, tx1_hash);
+
+    // Reference traces for the real index-1 transaction.
+    let expected_geth = trace_transaction(
+        &fixture_chain_spec(),
+        &data.block,
+        1,
+        tx1_hash,
+        &data.witness,
+        &data.contracts,
+        call_tracer(),
+        TraceExecutionContext::new(TraceLimits::default()),
+    )
+    .expect("reference geth trace");
+    let expected_parity = parity_trace_transaction(
+        &fixture_chain_spec(),
+        &data.block,
+        1,
+        tx1_hash,
+        &data.witness,
+        &data.contracts,
+        TraceExecutionContext::new(TraceLimits::default()),
+    )
+    .expect("reference parity trace");
+
+    // Upstream returns tx1's block hash but points `transaction_index` at index 0.
+    let mut shifted_tx = txs[1].clone();
+    shifted_tx.transaction_index = Some(0);
+    let response_cache = ResponseCache::new(ResponseCacheConfig::new(1_000_000, 100));
+    let (ctx, _server) =
+        custom_tx_lookup_context(data, shifted_tx, Some(response_cache.clone())).await;
+
+    let geth_res = ctx
+        .trace_transaction(tx1_hash, Some(call_tracer()))
+        .await
+        .expect("shifted index in same block must recover");
+    assert_eq!(geth_res.as_str(), serde_json::to_string(&expected_geth).unwrap());
+    assert_eq!(response_cache.len(), 1);
+
+    let parity_res = ctx
+        .trace_parity_transaction(tx1_hash)
+        .await
+        .expect("parity trace must also recover shifted index");
+    assert_eq!(parity_res.as_str(), serde_json::to_string(&expected_parity).unwrap());
+}
+
+/// When upstream returns a `(block_hash, tx_index)` for a block that does not contain the
+/// requested transaction, both `debug_traceTransaction` and Parity `trace_transaction` fail with
+/// an internal error without tracing or populating `ResponseCache`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mismatched_block_tx_location_errors_without_caching() {
+    let data = fixture_block_data();
+    let BlockTransactions::Full(ref txs) = data.block.transactions else {
+        panic!("expected full transactions");
+    };
+    let mut wrong_loc_tx = txs[0].clone();
+    wrong_loc_tx.transaction_index = Some(0);
+    let missing_tx_hash = B256::from([0xdd; 32]);
+
+    let response_cache = ResponseCache::new(ResponseCacheConfig::new(1_000_000, 100));
+    let (ctx, _server) =
+        custom_tx_lookup_context(data, wrong_loc_tx, Some(response_cache.clone())).await;
+
+    let geth_err = ctx
+        .trace_transaction(missing_tx_hash, Some(call_tracer()))
+        .await
+        .expect_err("absent tx hash in fetched block must fail");
+    assert_eq!(geth_err.code(), ERROR_CODE_INTERNAL);
+    assert_eq!(response_cache.len(), 0, "mismatched location must not populate ResponseCache");
+
+    let parity_err = ctx
+        .trace_parity_transaction(missing_tx_hash)
+        .await
+        .expect_err("parity trace must return internal error on mismatched block entry");
+    assert_eq!(parity_err.code(), ERROR_CODE_INTERNAL);
+}
+
+/// A post-await cache hit inside `shared_tx_trace` returns the cached `RawJson` directly and
+/// never dispatches duplicate work onto `TracePool`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_tx_trace_rechecks_response_cache_before_executing() {
+    let response_cache = ResponseCache::new(ResponseCacheConfig::new(1_000_000, 100));
+    let block_hash = B256::from([0x22; 32]);
+    let tx_hash = B256::from([0x33; 32]);
+    let variant = RequestShape::classify(&call_tracer()).cache_variant().unwrap();
+    let cached_body = RawJson::try_new(&serde_json::json!({"cached": "tx"})).unwrap();
+    response_cache.insert(
+        CachedResource::DebugTraceTransaction(tx_hash),
+        block_hash,
+        variant,
+        &cached_body,
+    );
+
+    let ctx = test_context(None, Some(response_cache), ChainSpec::default());
+    let key = TxTraceFlightKey { block_hash, tx_hash, variant };
+    let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&executed);
+    let reply = ctx
+        .shared_tx_trace(key, None, Instant::now(), None, move |_ctx| {
+            flag.store(true, Ordering::SeqCst);
+            panic!("job must not execute when response cache already holds the entry");
+        })
+        .await
+        .expect("post-await cache hit must succeed");
+    assert!(reply.shares_bytes_with(&cached_body));
+    assert!(!executed.load(Ordering::SeqCst), "TracePool job must be skipped on cache hit");
+}
+
+/// Serialization deadline expiry and cancellation surface as `TraceError::Aborted` rather than
+/// being conflated with `TraceError::Request` (oversized response).
+#[test]
+fn serialization_runtime_abort_maps_to_trace_abort() {
+    let payload: Vec<serde_json::Value> =
+        (0..20).map(|i| serde_json::json!({"i": i, "data": "z".repeat(8 * 1024)})).collect();
+
+    // Cancelled single-item serialization.
+    let ctx = TraceExecutionContext::new(TraceLimits::default());
+    ctx.cancel.cancel();
+    let err = serialize_bounded(&payload, METHOD_DEBUG_TRACE_TRANSACTION, usize::MAX, &ctx)
+        .expect_err("cancelled context must abort serialization");
+    assert!(matches!(err, TraceError::Aborted(TraceAbort::Cancelled)), "got: {err:?}");
+
+    // Expired deadline during streaming block serialization.
+    let data = fixture_block_data();
+    let timeout = Duration::from_millis(1);
+    let expired_ctx = TraceExecutionContext {
+        limits: TraceLimits { timeout, ..TraceLimits::default() },
+        deadline: Instant::now() - Duration::from_secs(1),
+        cancel: tokio_util::sync::CancellationToken::new(),
+    };
+    let err = compute_streaming_block_trace(
+        &data,
+        METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
+        usize::MAX,
+        expired_ctx,
+        |_ctx, emit| {
+            for item in &payload {
+                emit(item.clone())?;
+            }
+            Ok(())
+        },
+    )
+    .expect_err("expired deadline must abort streaming serialization");
+    assert!(
+        matches!(err, TraceError::Aborted(TraceAbort::Timeout { timeout: t }) if t == timeout),
+        "got: {err:?}"
+    );
+}
+
+/// A short client `timeout` bounds slow pre-trace lookups (`eth_getTransactionByHash`) and slow
+/// shared block fetches, returning `TraceTimeout` promptly and releasing admission permits
+/// cleanly while concurrent normal-timeout callers on the same in-flight fetch still succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_timeout_bounds_pre_trace_prelude_without_disrupting_shared_fetch() {
+    use std::sync::atomic::AtomicUsize;
+
+    use stateless_common::{RpcClient, RpcClientConfig};
+    use stateless_db::ContractCache;
+    use stateless_test_utils::mock_rpc::serve;
+
+    use crate::data_provider::{
+        DEFAULT_WITNESS_TIMEOUT_SECS, NoopContractStore, WitnessFetchConfig,
+        test_support::{delayed_witness_rpc, fixture_wire},
+    };
+
+    // 1. Slow `eth_getTransactionByHash` respects client's short timeout on
+    //    `debug_traceTransaction`.
+    let (slow_tx_server, slow_tx_url) = serve((), |module| {
+        module
+            .register_async_method("eth_getTransactionByHash", |_params, _ctx, _| async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(serde_json::Value::Null)
+            })
+            .unwrap();
+    })
+    .await;
+    let slow_tx_client = Arc::new(
+        RpcClient::new_with_config(
+            &[&slow_tx_url],
+            &[&slow_tx_url],
+            RpcClientConfig::trace_server(),
+            None,
+        )
+        .unwrap(),
+    );
+    let mut tx_ctx = test_context(None, None, fixture_chain_spec());
+    tx_ctx.data_provider = Arc::new(DataProvider::new(
+        slow_tx_client,
+        None,
+        None,
+        Arc::new(ContractCache::new(Arc::new(NoopContractStore))),
+        WitnessFetchConfig::with_defaults(DEFAULT_WITNESS_TIMEOUT_SECS),
+        Duration::from_secs(5),
+        1024,
+    ));
+    let short_opts = GethDebugTracingOptions { timeout: Some("50ms".to_string()), ..call_tracer() };
+    let started = Instant::now();
+    let err = tx_ctx
+        .trace_transaction(B256::from([0x44; 32]), Some(short_opts.clone()))
+        .await
+        .expect_err("short timeout must abort slow tx lookup");
+    assert_eq!(err.code(), ERROR_CODE_INTERNAL);
+    assert!(err.message().contains("timed out after 50ms"), "got: {}", err.message());
+    assert!(started.elapsed() < Duration::from_secs(1), "elapsed {:?}", started.elapsed());
+    drop(slow_tx_server);
+
+    // 2. Slow shared block fetch: short-timeout caller fails with `TraceTimeout` (not `-32013`),
+    //    drops its admission permit, and concurrent normal-timeout caller succeeds on the same
+    //    in-flight witness fetch.
+    let (_num, block_hash, wire, _lw) = fixture_wire();
+    let fixture = fixture_block_data();
+    let block_for_rpc = fixture.block.clone();
+    let header_for_rpc = fixture.block.header.clone();
+    let (block_server, block_url) = serve((block_for_rpc, header_for_rpc), |module| {
+        module
+            .register_method("eth_getHeaderByHash", |_p, (_, header), _| {
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(header.clone())
+            })
+            .unwrap();
+        module
+            .register_method("eth_getBlockByHash", |_p, (block, _), _| {
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(block.clone())
+            })
+            .unwrap();
+    })
+    .await;
+    let (witness_server, witness_url, witness_hits) =
+        delayed_witness_rpc(Duration::from_millis(250), wire).await;
+
+    let contract_cache = Arc::new(ContractCache::new(Arc::new(NoopContractStore)));
+    let contract_pairs: Vec<_> = fixture.contracts.into_iter().collect();
+    contract_cache.insert(&contract_pairs).expect("seed contract cache");
+
+    let rpc_client = Arc::new(
+        RpcClient::new_with_config(
+            &[&block_url],
+            &[&witness_url],
+            RpcClientConfig::trace_server(),
+            None,
+        )
+        .unwrap(),
+    );
+    let provider = Arc::new(DataProvider::new(
+        rpc_client,
+        None,
+        None,
+        contract_cache,
+        WitnessFetchConfig::with_defaults(DEFAULT_WITNESS_TIMEOUT_SECS),
+        Duration::from_secs(5),
+        1024,
+    ));
+    let limiter = AdmissionLimiter::new(2, 8, 2);
+    let trace_pool = TracePool::new(2, TraceLimits::default()).unwrap();
+    let ctx = RpcContext::new(
+        provider,
+        Arc::new(fixture_chain_spec()),
+        None,
+        Some(Arc::clone(&limiter)),
+        trace_pool,
+        usize::MAX,
+    );
+
+    let short_elapsed = Arc::new(AtomicUsize::new(0));
+    let short_elapsed_ref = Arc::clone(&short_elapsed);
+    let (short_res, normal_res) = tokio::join!(
+        async {
+            let t0 = Instant::now();
+            let res = ctx.trace_block_by_hash(block_hash, Some(short_opts)).await;
+            short_elapsed_ref.store(t0.elapsed().as_millis() as usize, Ordering::Relaxed);
+            res
+        },
+        ctx.trace_block_by_hash(block_hash, Some(call_tracer())),
+    );
+
+    let short_err = short_res.expect_err("short-timeout caller must fail promptly");
+    assert_eq!(short_err.code(), ERROR_CODE_INTERNAL, "must be TraceTimeout, not -32013");
+    assert!(short_err.message().contains("timed out after 50ms"), "got: {}", short_err.message());
+    assert!(
+        short_elapsed.load(Ordering::Relaxed) < 1000,
+        "short-timeout caller waited too long: {}ms",
+        short_elapsed.load(Ordering::Relaxed)
+    );
+    normal_res.expect("concurrent normal-timeout caller must succeed on shared block fetch");
+    assert_eq!(
+        witness_hits.load(Ordering::Relaxed),
+        1,
+        "both callers must share one in-flight witness fetch"
+    );
+    assert_eq!(limiter.executing(), 0, "all admission permits must be released cleanly");
+
+    drop(block_server);
+    drop(witness_server);
 }
