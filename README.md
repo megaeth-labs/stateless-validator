@@ -161,13 +161,13 @@ Entries hold the reply's raw JSON bytes, serialized exactly once from the trace 
 By-number requests resolve their canonical hash before the lookup (local index, then an in-memory memo, then upstream `eth_getHeaderByNumber`), so a reorged height resolves to the new hash and misses cleanly.
 Tag requests (`latest`/`finalized`/`safe`) bind number → hash in their single upstream header fetch, and every resolved (number, hash) pair — tag, canonical-hash resolution, or transaction lookup — is handed to the fetch pipeline, which then skips its own number-discovery header round trip (only raw by-hash requests still pay it).
 The handed number is cross-checked against the served block's own header on every tier, so a drifted (number, hash) pair fails typed instead of serving a witness routed by the wrong height (a cold fetch also cancels the doomed witness fetch).
-Cacheable shapes are the five built-in tracers (`callTracer`, `prestateTracer`, `4byteTracer`, `noopTracer`, `flatCallTracer`, keyed by their parsed, typed `tracerConfig` — equivalent configs collapse onto one entry) and the bare default struct-logger request (no tracer, no `tracerConfig`, default flags).
-JS tracers, `muxTracer`, and struct-logger requests with non-default flags bypass the cache and are recomputed on every request; the unimplemented `erc7562Tracer` is rejected with `-32602` before any block data is fetched.
-A type-malformed `tracerConfig` on a config-reading builtin (`callTracer`/`prestateTracer`/`flatCallTracer`) is rejected with `-32602 invalid params` instead of being silently traced with default settings.
+Cacheable shapes are the five built-in tracers (`callTracer`, `prestateTracer`, `4byteTracer`, `noopTracer`, `flatCallTracer`, keyed by their parsed, typed `tracerConfig` — equivalent configs collapse onto one entry) and the bare default struct-logger request (no tracer, no `tracerConfig`, default flags), for both block-level methods and `debug_traceTransaction` (which also coalesces concurrent identical requests via cancellation-safe single-flight).
+Valid `muxTracer` requests and struct-logger requests with non-default flags bypass the cache and are recomputed on every request; custom JS tracers (including JS sub-tracers inside `muxTracer`), nested `muxTracer`, and the unimplemented `erc7562Tracer` are rejected with `-32602` before any block data is fetched.
+An invalid `tracerConfig` on a config-reading builtin (`callTracer`/`prestateTracer`/`flatCallTracer`/`muxTracer`) is rejected with `-32602 invalid params` instead of being silently traced with default settings.
 Disable the cache with `--response-cache-disabled`; `--response-cache-estimated-items` must be at least 1 (the old `=0` disable convention is rejected at startup).
 
 **Concurrent batch execution:**
-Entries of an inbound JSON-RPC batch request execute concurrently as independent runtime tasks, so a batch answers near its slowest entry instead of the sum of its entries — including CPU-bound entries, since EVM tracing runs synchronously inline and merely interleaved futures would serialize behind it (jsonrpsee's built-in batch path is strictly sequential).
+Entries of an inbound JSON-RPC batch request execute concurrently as independent runtime tasks, so a batch answers near its slowest entry instead of the sum of its entries — with EVM tracing offloaded to the dedicated blocking trace worker pool so CPU-bound entries parallelize without blocking the async runtime (jsonrpsee's built-in batch path is strictly sequential).
 Each entry still goes through the regular per-request pipeline — response cache, single-flight, witness routing, and per-method metrics apply unchanged — and responses may arrive in any order, matched by `id` as JSON-RPC 2.0 permits.
 `--batch-item-concurrency` (default 16) bounds how many entries of one batch run at once, so a single huge batch cannot monopolize downstream resources against concurrently served requests; set it to 1 to restore sequential execution.
 The `debug_trace_batch_size` histogram records entries per inbound batch, and CPU burned inside spawned entries is folded back into `x-execution-time-ns` and the request CPU metric, so batch requests do not under-report their cost.
@@ -185,18 +185,26 @@ Entries of a JSON-RPC batch admit individually, so one large batch is metered li
 Sizing is not a core count — roughly 2% of a trace request is CPU, the rest is waiting on the upstream node and R2 — so derive `--admission-max-concurrent` from measured service time (`throughput x mean_handler_seconds`), and read `--admission-max-queue` as latency: queue depth over service rate is how long a request waits, so at 1000 blocks/s a 1000-deep queue is one second.
 The defaults sit above the highest occupancy this server has been measured serving cleanly, so they bound a previously unbounded process without throttling a known-good workload; tighten them once `debug_trace_admission_in_flight` and `debug_trace_admission_permit_wait_seconds` show what production actually does.
 Memory-hungry tracers additionally pass `--admission-heavy-max-concurrent`, a much smaller budget: one such response has been measured near a gigabyte.
-That set is `prestateTracer`, JS tracers, `muxTracer`, and **every struct-logger request** — both the bare default (a `debug_trace*` call with no `tracer`) and one with non-default flags, since the flags change the size of that output rather than its kind, and a struct logger emits a record per executed opcode.
+That set is `prestateTracer`, `muxTracer`, and **every struct-logger request** — both the bare default (a `debug_trace*` call with no `tracer`) and one with non-default flags, since the flags change the size of that output rather than its kind, and a struct logger emits a record per executed opcode.
 Note the consequence: an opts-less `debug_traceBlockByNumber` is a heavy request, so a client that sends no tracer is limited to `--admission-heavy-max-concurrent` at a time; raise that flag if such traffic is a normal part of your workload.
 Heavy requests also get their own share of the admitted budget — they may queue in the same proportion to their execution budget as the process as a whole — so a flood of them is refused at that share rather than filling the class-blind admitted budget and shedding ordinary traffic that has idle permits waiting.
 Startup logs both `heavy_max_concurrent x max_response_size` and `max_concurrent x max_response_size` — the first bounds the shapes that can actually reach the response cap, the second is the theoretical ceiling if every admitted request returned a maximal body — so they can be checked against the host's memory limit.
-Neither covers a tracer's *intermediate* allocations, which nothing here bounds; a per-transaction-count gate would be needed for that and is not implemented.
+Intermediate trace growth and runtime are bounded separately by the trace execution limits below (`--trace-max-call-frames`, `--trace-max-logs`, `--trace-max-struct-log-bytes`, `--trace-timeout-secs`).
 Watch `debug_trace_rpc_errors_total{reason="overloaded"}` for shedding, `debug_trace_admission_in_flight` / `debug_trace_admission_executing` for occupancy (queue depth is their difference), and the `debug_trace_admission_max_*` gauges for what is actually in effect, since the limits are changeable at runtime.
 Disable the whole mechanism with `--admission-disabled`.
 
 **Response size limits:**
-`--max-response-size` (default 256MB) caps one serialized reply and `--max-batch-response-size` (default 1GB) caps a whole assembled batch response; both bodies are discarded rather than returned, and an over-limit single response is counted on `debug_trace_response_oversized_total{method}`.
+`--max-response-size` (default 256MB) caps one serialized reply and `--max-batch-response-size` (default 1GB) caps a whole assembled batch response; an over-limit single response is counted on `debug_trace_response_oversized_total{method}`.
 They bound different things: a batch retains every completed entry's body until the batch finishes, so its memory is the sum of its entries rather than the largest of them, and left unbounded that accumulation — not any single response — is what has previously exhausted this process.
-The single-response check runs where this server serializes the reply, so an over-limit body is dropped before it can be copied again into the JSON-RPC envelope; the framework's own cap is the backstop.
+Single-response serialization runs through a bounded counting writer (`BoundedJsonWriter`, plus streaming `BoundedJsonArrayWriter` for block-level traces) that drops each transaction's trace struct immediately after serializing it, checks execution deadlines and cancellation every 64 KiB, and aborts immediately once the serialized bytes would exceed `--max-response-size`, avoiding materializing an oversized JSON string or full-block trace vector before discarding it; the framework's own cap is the backstop.
+
+**Trace execution pool and bounds:**
+Synchronous EVM trace replay and JSON serialization execute on a dedicated blocking worker pool (`--trace-max-concurrent`, defaulting to host CPU parallelism, capped at 4096) rather than on Tokio's async worker threads, keeping cached responses, `/metrics`, RPC accept loops, and chain sync responsive while trace workers are busy.
+Both the pool's worker permit and any held admission execution permit move into the blocking task until it actually returns; dropping a caller future trips cooperative cancellation immediately, and for single-flight `debug_traceTransaction` requests cancellation fires only when the final waiter disconnects.
+Every tracer runs inside a `GuardInspector` enforcing per-transaction call-frame (`--trace-max-call-frames`, default 20,000) and log (`--trace-max-logs`, default 100,000) caps alongside per-request struct-log compact-JSON lower-bound byte (`--trace-max-struct-log-bytes`, default 64MB, clamped to `--max-response-size`) and wall-clock timeout (`--trace-timeout-secs`, default 60s, capped at 86,400s) bounds.
+The wall-clock deadline is measured from request start (including block fetch and worker queue wait); a per-request `timeout` in `GethDebugTracingOptions` is validated up front (`-32602` on invalid input) and clamped to `--trace-timeout-secs`.
+When `--admission-max-concurrent` exceeds `--trace-max-concurrent`, admitted requests beyond the worker count queue on the trace pool while retaining their admission permit and fetched `BlockData` until a worker frees up or `--trace-timeout-secs` elapses (logged at startup).
+Bounded aborts are reported on `debug_trace_rpc_errors_total` with `reason="trace_timeout"` or `reason="trace_limit_exceeded"` without evicting healthy block data from the block-data cache.
 
 **Runtime retuning:**
 `--admin-addr` (e.g. `127.0.0.1:8546`, off unless set) starts a second RPC listener serving `admin_getConcurrencyLimit` and `admin_setConcurrencyLimit`, which change the admission limits without a restart:
@@ -234,7 +242,7 @@ Size-based pruning never removes bodies above `tip - --size-prune-min-retain` (d
 Because redb files never shrink on their own, a file that crosses `--db-max-size` ratchets body retention down to that floor and keeps it there until `--db-max-size` is raised or the database is rebuilt.
 
 **Block-data cache:**
-A bounded in-memory `BlockData` cache keyed by block hash sits between the response cache and the local DB / RPC tiers, so requests that miss the response cache — other tracer variants of a block, and especially `debug_traceTransaction` calls for different transactions of the same block, which are never response-cached — reuse one witness fetch and contract resolution.
+A bounded in-memory `BlockData` cache keyed by block hash sits between the response cache and the local DB / RPC tiers, so requests that miss the response cache — other tracer variants of a block, and `debug_traceTransaction` calls for distinct transactions in the same block — reuse one witness fetch and contract resolution.
 Block-number lookups still resolve number → hash against the DB or upstream first, so canonicality is never cached and reorgs need no invalidation here; when a trace fails for a data-attributable reason (the witness cannot replay the block), the entry is dropped so the next request refetches instead of replaying the poisoned data, and each such eviction is counted (`block_data_evictions_total`).
 Size it with `--block-data-cache-max-size` (default `1GB`; `0` disables); the cache uses a fixed 4 shards, so the largest cacheable entry is `max_bytes / 4` on every host (~256 MB at the default), and an insert the cache does not retain is counted (`cache_admission_rejects_total`) and logged rather than masquerading as a miss.
 The byte budget is an estimate of retained payload, not exact RSS: map/allocator overhead is under-counted, and contract bytecode is charged here *and* in the contract cache (the same refcounted allocations), so evicting an entry can free less than its accounted weight.
@@ -282,6 +290,13 @@ The round's last hop, and every hop of a single-provider chain, takes the remain
 - `--admission-disabled`: Kill switch restoring unbounded concurrent work.
 - `--max-response-size` / `--max-batch-response-size`: Caps on one reply body and on a whole assembled batch response (defaults: 256MB / 1GB).
 - `--admin-addr`: Loopback-only listener for `admin_*` retuning (off unless set).
+
+**Trace execution knobs** (each also settable via its `DEBUG_TRACE_SERVER_*` env var):
+- `--trace-max-concurrent`: Blocking trace worker threads (defaults to host CPU parallelism; 1..=4096).
+- `--trace-timeout-secs`: Per-request wall-clock trace timeout in seconds from request start (default: 60; 1..=86400).
+- `--trace-max-call-frames`: Maximum call/create frames recorded per transaction (default: 20000).
+- `--trace-max-logs`: Maximum EVM log entries recorded per transaction (default: 100000).
+- `--trace-max-struct-log-bytes`: Lower-bound compact-JSON byte budget for the default struct logger per request (default: 64MB; clamped to `--max-response-size`).
 
 `--admission-max-concurrent` + `--admission-max-queue` must be at least `--batch-item-concurrency`, and `--max-batch-response-size` at least `--max-response-size`; both are checked at startup and named in the error.
 

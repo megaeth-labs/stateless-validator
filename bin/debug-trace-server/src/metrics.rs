@@ -169,6 +169,11 @@ pub enum ErrorReason {
     InvalidParams,
     /// The tracer ran and failed, or its output could not be serialized.
     TraceFailed,
+    /// Per-request trace execution exceeded its configured wall-clock timeout.
+    TraceTimeout,
+    /// Trace execution exceeded a configured resource limit (call frames, logs, or struct-log
+    /// bytes).
+    TraceLimitExceeded,
     /// Transport decode, DB, or another internal fault.
     Internal,
     /// Answered by the framework before the handler ran (unknown method, malformed
@@ -196,6 +201,8 @@ impl ErrorReason {
             Self::NotFound => "not_found",
             Self::InvalidParams => "invalid_params",
             Self::TraceFailed => "trace_failed",
+            Self::TraceTimeout => "trace_timeout",
+            Self::TraceLimitExceeded => "trace_limit_exceeded",
             Self::Internal => "internal",
             Self::Rejected => "rejected",
             Self::Overloaded => "overloaded",
@@ -210,6 +217,8 @@ impl ErrorReason {
         Self::NotFound,
         Self::InvalidParams,
         Self::TraceFailed,
+        Self::TraceTimeout,
+        Self::TraceLimitExceeded,
         Self::Internal,
         Self::Rejected,
         Self::Overloaded,
@@ -1317,28 +1326,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_strip_timed_prefix_with_prefix() {
-        assert_eq!(
-            strip_timed_prefix("timed_debug_traceBlockByNumber"),
-            "debug_traceBlockByNumber"
-        );
-        assert_eq!(strip_timed_prefix("timed_trace_block"), "trace_block");
-    }
-
-    #[test]
-    fn test_strip_timed_prefix_without_prefix() {
+    fn strip_timed_prefix_and_resolve_method() {
         assert_eq!(strip_timed_prefix("debug_traceBlockByNumber"), "debug_traceBlockByNumber");
         assert_eq!(strip_timed_prefix("unknown_method"), "unknown_method");
-    }
-
-    #[test]
-    fn test_resolve_method_known() {
         assert_eq!(resolve_method("debug_traceBlockByNumber"), "debug_traceBlockByNumber");
         assert_eq!(resolve_method("trace_block"), "trace_block");
-    }
-
-    #[test]
-    fn test_resolve_method_unknown() {
         assert_eq!(resolve_method("nonexistent"), "unknown");
     }
 
@@ -1381,15 +1373,9 @@ mod tests {
     }
 
     #[test]
-    fn test_timed_aliases_consistency() {
-        for &(alias, _original) in TIMED_METHOD_ALIASES {
-            assert!(alias.starts_with(TIMED_PREFIX));
-        }
-    }
-
-    #[test]
     fn test_timed_aliases_match_originals() {
         for &(alias, original) in TIMED_METHOD_ALIASES {
+            assert!(alias.starts_with(TIMED_PREFIX));
             assert_eq!(strip_timed_prefix(alias), original);
         }
     }

@@ -248,17 +248,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn get_reports_limits_and_occupancy() {
-        let api = api(4, 32, 2);
-        let info = api.get_concurrency_limit().await.expect("get");
-        assert_eq!(info.max_concurrent, 4);
-        assert_eq!(info.max_queue_size, 32);
-        assert_eq!(info.heavy_max_concurrent, 2);
-        assert_eq!(info.queued_requests, 0);
-        assert_eq!(info.executing_requests, 0);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn set_applies_only_the_fields_given() {
         let api = api(4, 32, 2);
         let info = api.set_concurrency_limit(Some(9), None, None).await.expect("set");
@@ -334,6 +323,9 @@ mod tests {
         .await;
         assert_eq!(got["result"]["maxConcurrent"], serde_json::json!(4));
         assert_eq!(got["result"]["maxQueueSize"], serde_json::json!(32));
+        assert_eq!(got["result"]["heavyMaxConcurrent"], serde_json::json!(2));
+        assert_eq!(got["result"]["queuedRequests"], serde_json::json!(0));
+        assert_eq!(got["result"]["executingRequests"], serde_json::json!(0));
 
         let set = post_raw(
             addr,

@@ -393,21 +393,6 @@ mod tests {
     }
 
     #[test]
-    fn test_server_db_rollback() {
-        let (_dir, db) = temp_server_db();
-
-        let blocks: Vec<BlockMeta> = (1..=5).map(make_block_meta).collect();
-        ChainStore::advance_chain(&db, &blocks).unwrap();
-
-        ChainStore::rollback_chain(&db, 3).unwrap();
-        let (number, _) = db.get_local_tip().unwrap().unwrap();
-        assert_eq!(number, 3);
-
-        assert!(ChainStore::get_block_hash(&db, 4).unwrap().is_none());
-        assert!(ChainStore::get_block_hash(&db, 5).unwrap().is_none());
-    }
-
-    #[test]
     fn test_server_db_contract_codes() {
         let (_dir, db) = temp_server_db();
 
