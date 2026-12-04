@@ -214,15 +214,15 @@ fn parse_scaled_nanos(num: &str, unit_nanos: u128) -> Option<u128> {
     if let Some(frac) = frac_str &&
         !frac.is_empty()
     {
-        // Scale fractional digits without floating-point inaccuracy (up to 9 digits).
-        let mut scale: u128 = 1;
-        let mut frac_val: u128 = 0;
-        for ch in frac.chars().take(9) {
+        // Exact floor of `0.<frac> * unit_nanos` for arbitrary fractional length without
+        // floating-point inaccuracy or intermediate overflow: right-to-left base-10 carry keeps
+        // `extra < unit_nanos` at every step, preserving sub-nanosecond-safe resolution for hours
+        // (up to 13+ digits) and minutes (up to 11+ digits).
+        let mut extra: u128 = 0;
+        for ch in frac.chars().rev() {
             let digit = ch.to_digit(10)? as u128;
-            frac_val = frac_val.checked_mul(10)?.checked_add(digit)?;
-            scale = scale.checked_mul(10)?;
+            extra = digit.checked_mul(unit_nanos)?.checked_add(extra)? / 10;
         }
-        let extra = frac_val.checked_mul(unit_nanos)? / scale;
         nanos = nanos.checked_add(extra)?;
     }
 
@@ -420,19 +420,20 @@ impl<I> GuardInspector<I> {
         self.active = true;
     }
 
-    /// Returns a shared reference to the wrapped inspector.
-    pub(super) fn inner(&self) -> &I {
-        &self.inner
+    /// Runs a frame-building closure with shared access to the wrapped inspector and this guard's
+    /// runtime bounds context, keeping `inner` and `ctx` encapsulated inside the guard.
+    pub(super) fn build_with<T>(&self, build: impl FnOnce(&I, &TraceExecutionContext) -> T) -> T {
+        build(&self.inner, &self.ctx)
     }
 
-    /// Returns the execution context (limits, deadline, cancellation token) enforced by this guard.
-    pub(super) fn ctx(&self) -> &TraceExecutionContext {
-        &self.ctx
-    }
-
-    /// Returns a mutable reference to the wrapped inspector.
-    pub(super) fn inner_mut(&mut self) -> &mut I {
-        &mut self.inner
+    /// Runs a frame-building closure with mutable access to the wrapped inspector (e.g. to set
+    /// transaction gas limits before extracting frames) and shared access to the runtime bounds
+    /// context.
+    pub(super) fn build_with_mut<T>(
+        &mut self,
+        build: impl FnOnce(&mut I, &TraceExecutionContext) -> T,
+    ) -> T {
+        build(&mut self.inner, &self.ctx)
     }
 
     /// Replaces the inner inspector between transactions in a block trace, resetting the
@@ -696,11 +697,22 @@ mod tests {
         assert_eq!(parse_trace_timeout("250us").unwrap(), Duration::from_micros(250));
         assert_eq!(parse_trace_timeout("250µs").unwrap(), Duration::from_micros(250));
         assert_eq!(parse_trace_timeout("2h").unwrap(), Duration::from_secs(7200));
+        assert_eq!(parse_trace_timeout("0.0000000001h").unwrap(), Duration::from_nanos(360));
+        assert_eq!(parse_trace_timeout("0.0000000001m").unwrap(), Duration::from_nanos(6));
+        assert_eq!(parse_trace_timeout("0.000000000001h").unwrap(), Duration::from_nanos(3));
+        assert_eq!(parse_trace_timeout("0.00000000000028h").unwrap(), Duration::from_nanos(1));
+        assert_eq!(
+            parse_trace_timeout("0.00000000000027777777777777777778h").unwrap(),
+            Duration::from_nanos(1)
+        );
+        assert_eq!(parse_trace_timeout("1s0.5ns").unwrap(), Duration::from_secs(1));
 
         for (invalid, expected_substr) in [
             ("", "must not be empty"),
             ("   ", "must not be empty"),
             ("0s", "must be positive"),
+            ("0.5ns", "must be positive"),
+            ("0.0000000000002h", "must be positive"),
             ("-5s", "must be positive"),
             ("10", "invalid timeout unit"),
             ("5d", "invalid timeout unit"),

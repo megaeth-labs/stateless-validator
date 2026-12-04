@@ -30,9 +30,16 @@ const TRACE_WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// unbounded OS thread pool.
 pub const MAX_TRACE_CONCURRENT: u64 = 4_096;
 
-/// Default concurrent trace workers when `--trace-max-concurrent` is unset: one per host CPU.
+/// Clamps a raw trace worker count to `[1, MAX_TRACE_CONCURRENT]`.
+pub fn clamp_trace_max_concurrent(raw: usize) -> usize {
+    let max = usize::try_from(MAX_TRACE_CONCURRENT).unwrap_or(usize::MAX);
+    raw.clamp(1, max)
+}
+
+/// Default concurrent trace workers when `--trace-max-concurrent` is unset: one per host CPU,
+/// capped at [`MAX_TRACE_CONCURRENT`].
 pub fn default_trace_max_concurrent() -> usize {
-    std::thread::available_parallelism().map(usize::from).unwrap_or(4)
+    clamp_trace_max_concurrent(std::thread::available_parallelism().map(usize::from).unwrap_or(4))
 }
 
 /// Extracts a readable message from a caught panic payload.
@@ -162,7 +169,7 @@ impl TracePool {
         };
 
         let limits = TraceLimits { timeout, ..self.limits };
-        let exec_ctx = TraceExecutionContext { limits, deadline, cancel };
+        let exec_ctx = TraceExecutionContext { limits, deadline, cancel: cancel.clone() };
         let span = tracing::Span::current();
         let (tx, rx) = oneshot::channel();
         self.pool.spawn(move || {
@@ -187,9 +194,21 @@ impl TracePool {
             let _ = tx.send((result, cpu_ns));
         });
 
-        rx.await.unwrap_or_else(|_| {
+        let (result, cpu_ns) = rx.await.unwrap_or_else(|_| {
             (Err(TraceError::Panic("trace worker terminated unexpectedly".to_string())), 0)
-        })
+        });
+        // Re-check cancellation and deadline on the async side after receiving `Ok` so
+        // scheduling delay between worker completion and resumption never returns a timed-out
+        // result or writes it into the response cache.
+        if result.is_ok() {
+            if cancel.is_cancelled() {
+                return (Err(TraceError::Aborted(TraceAbort::Cancelled)), cpu_ns);
+            }
+            if Instant::now() >= deadline {
+                return (Err(TraceError::Aborted(TraceAbort::Timeout { timeout })), cpu_ns);
+            }
+        }
+        (result, cpu_ns)
     }
 
     async fn acquire_permit(

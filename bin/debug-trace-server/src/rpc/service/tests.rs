@@ -990,7 +990,7 @@ async fn mismatched_block_tx_location_errors_without_caching() {
     assert_eq!(parity_err.code(), ERROR_CODE_INTERNAL);
 }
 
-/// A post-await cache hit inside `shared_tx_trace` returns the cached `RawJson` directly and
+/// A post-await cache hit inside `shared_trace` returns the cached `RawJson` directly and
 /// never dispatches duplicate work onto `TracePool`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_tx_trace_rechecks_response_cache_before_executing() {
@@ -1007,14 +1007,22 @@ async fn shared_tx_trace_rechecks_response_cache_before_executing() {
     );
 
     let ctx = test_context(None, Some(response_cache), ChainSpec::default());
-    let key = TxTraceFlightKey { block_hash, tx_hash, variant };
+    let key =
+        TraceFlightKey::new(CachedResource::DebugTraceTransaction(tx_hash), block_hash, variant);
     let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = Arc::clone(&executed);
     let reply = ctx
-        .shared_tx_trace(key, None, Instant::now(), None, move |_ctx| {
-            flag.store(true, Ordering::SeqCst);
-            panic!("job must not execute when response cache already holds the entry");
-        })
+        .shared_trace(
+            METHOD_DEBUG_TRACE_TRANSACTION,
+            key,
+            None,
+            Instant::now(),
+            None,
+            move |_ctx| {
+                flag.store(true, Ordering::SeqCst);
+                panic!("job must not execute when response cache already holds the entry");
+            },
+        )
         .await
         .expect("post-await cache hit must succeed");
     assert!(reply.shares_bytes_with(&cached_body));
@@ -1205,4 +1213,315 @@ async fn client_timeout_bounds_pre_trace_prelude_without_disrupting_shared_fetch
 
     drop(block_server);
     drop(witness_server);
+}
+
+/// Helper spinning up a mock block + delayed witness server wired to an `RpcContext` with
+/// optional `BlockDataCache`, for single-flight block fetch lifecycle tests.
+async fn delayed_block_fetch_context(
+    witness_delay: Duration,
+    block_data_cache: Option<Arc<BlockDataCache>>,
+) -> (
+    RpcContext,
+    B256,
+    Arc<std::sync::atomic::AtomicUsize>,
+    jsonrpsee::server::ServerHandle,
+    jsonrpsee::server::ServerHandle,
+) {
+    use stateless_common::{RpcClient, RpcClientConfig};
+    use stateless_db::ContractCache;
+    use stateless_test_utils::mock_rpc::serve;
+
+    use crate::data_provider::{
+        DEFAULT_WITNESS_TIMEOUT_SECS, NoopContractStore, WitnessFetchConfig,
+        test_support::{delayed_witness_rpc, fixture_wire},
+    };
+
+    let (_num, block_hash, wire, _lw) = fixture_wire();
+    let fixture = fixture_block_data();
+    let block_for_rpc = fixture.block.clone();
+    let header_for_rpc = fixture.block.header.clone();
+    let (block_server, block_url) = serve((block_for_rpc, header_for_rpc), |module| {
+        module
+            .register_method("eth_getHeaderByHash", |_p, (_, header), _| {
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(header.clone())
+            })
+            .unwrap();
+        module
+            .register_method("eth_getBlockByHash", |_p, (block, _), _| {
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(block.clone())
+            })
+            .unwrap();
+    })
+    .await;
+    let (witness_server, witness_url, witness_hits) =
+        delayed_witness_rpc(witness_delay, wire).await;
+
+    let contract_cache = Arc::new(ContractCache::new(Arc::new(NoopContractStore)));
+    let contract_pairs: Vec<_> = fixture.contracts.into_iter().collect();
+    contract_cache.insert(&contract_pairs).expect("seed contract cache");
+
+    let rpc_client = Arc::new(
+        RpcClient::new_with_config(
+            &[&block_url],
+            &[&witness_url],
+            RpcClientConfig::trace_server(),
+            None,
+        )
+        .unwrap(),
+    );
+    let provider = Arc::new(DataProvider::new(
+        rpc_client,
+        None,
+        block_data_cache,
+        contract_cache,
+        WitnessFetchConfig::with_defaults(DEFAULT_WITNESS_TIMEOUT_SECS),
+        Duration::from_secs(5),
+        1024,
+    ));
+    let trace_pool = TracePool::new(2, TraceLimits::default()).unwrap();
+    let ctx = RpcContext::new(
+        provider,
+        Arc::new(fixture_chain_spec()),
+        None,
+        None,
+        trace_pool,
+        usize::MAX,
+    );
+    (ctx, block_hash, witness_hits, block_server, witness_server)
+}
+
+/// A sole caller whose short `timeout` expires mid-fetch detaches the in-flight block download
+/// into `BlockDataCache` so a follow-up retry hits the cache and calls the witness RPC only once
+/// across both attempts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sole_short_timeout_caller_detaches_fetch_so_retry_hits_block_data_cache() {
+    let block_cache = Arc::new(BlockDataCache::new(64 * 1024 * 1024));
+    let (ctx, block_hash, witness_hits, _block_server, _witness_server) =
+        delayed_block_fetch_context(Duration::from_millis(250), Some(Arc::clone(&block_cache)))
+            .await;
+
+    let short_opts = GethDebugTracingOptions { timeout: Some("50ms".to_string()), ..call_tracer() };
+    let err = ctx
+        .trace_block_by_hash(block_hash, Some(short_opts))
+        .await
+        .expect_err("sole short-timeout caller must time out promptly");
+    assert!(err.message().contains("timed out after 50ms"), "got: {}", err.message());
+    assert_eq!(witness_hits.load(Ordering::Relaxed), 1);
+
+    // Wait for the detached fetch to finish into `BlockDataCache`, then retry.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while block_cache.stats().entry_count == 0 {
+        assert!(Instant::now() < deadline, "detached fetch did not populate block_data_cache");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    ctx.trace_block_by_hash(block_hash, Some(call_tracer()))
+        .await
+        .expect("follow-up retry must succeed from warmed block_data_cache");
+    assert_eq!(block_cache.stats().hits, 1, "retry must hit block_data_cache");
+    assert_eq!(
+        witness_hits.load(Ordering::Relaxed),
+        1,
+        "witness RPC must be called only once across both attempts"
+    );
+}
+
+/// When the primary caller exits on a short timeout while another waiter is still active, the
+/// `in_flight` map entry stays intact so a third caller arriving *after* the primary left still
+/// coalesces onto the same witness download instead of starting a duplicate fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn short_timeout_primary_does_not_evict_in_flight_entry_for_later_callers() {
+    // Disable `block_data_cache` so this strictly exercises multi-waiter `in_flight` retention.
+    let (ctx, block_hash, witness_hits, _block_server, _witness_server) =
+        delayed_block_fetch_context(Duration::from_millis(300), None).await;
+
+    let short_opts = GethDebugTracingOptions { timeout: Some("50ms".to_string()), ..call_tracer() };
+    let (c1, c2, c3) = tokio::join!(
+        ctx.trace_block_by_hash(block_hash, Some(short_opts)),
+        async {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            ctx.trace_block_by_hash(block_hash, Some(call_tracer())).await
+        },
+        async {
+            // Arrives after Caller 1 has timed out at 50ms, while Caller 2's fetch is still live.
+            tokio::time::sleep(Duration::from_millis(110)).await;
+            ctx.trace_block_by_hash(block_hash, Some(call_tracer())).await
+        },
+    );
+
+    let err = c1.expect_err("short-timeout primary must time out");
+    assert!(err.message().contains("timed out after 50ms"), "got: {}", err.message());
+    c2.expect("second waiter must succeed");
+    c3.expect("third waiter arriving after primary left must succeed");
+    assert_eq!(
+        witness_hits.load(Ordering::Relaxed),
+        1,
+        "all three callers must coalesce onto one witness fetch without re-downloading"
+    );
+}
+
+/// Rejecting a streaming block trace for exceeding `max_response_size` still records EVM
+/// execution duration and tx-count metrics (matching `compute_trace`).
+#[test]
+fn streaming_block_size_limit_rejection_records_evm_execution_metrics() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let data = fixture_block_data();
+    let payload = serde_json::json!({"trace": "x".repeat(4096)});
+    let ctx = TraceExecutionContext::new(TraceLimits::default());
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let err = ::metrics::with_local_recorder(&recorder, || {
+        compute_streaming_block_trace(
+            &data,
+            METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
+            32,
+            ctx,
+            |_ctx, emit| emit(payload),
+        )
+    })
+    .expect_err("tight size cap must reject oversized streaming block trace");
+    assert!(matches!(err, TraceError::Request(_)), "got: {err:?}");
+
+    let snapshot = snapshotter.snapshot().into_vec();
+    let mut recorded_duration = false;
+    let mut recorded_tx_count = false;
+    for (key, _, _, value) in snapshot {
+        if let DebugValue::Histogram(samples) = value &&
+            !samples.is_empty()
+        {
+            match key.key().name() {
+                "debug_trace.evm_execution_seconds" => recorded_duration = true,
+                "debug_trace.evm_block_tx_count" => recorded_tx_count = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(recorded_duration, "evm_execution_seconds must be recorded on size-limit rejection");
+    assert!(recorded_tx_count, "evm_block_tx_count must be recorded on size-limit rejection");
+}
+
+/// `debug_traceBlockByHash` runs its cache-hit path under caller timeout control so an
+/// already-expired effective deadline returns `TraceTimeout` rather than bypassing timeout
+/// enforcement and serving a cache hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn by_hash_cache_hit_respects_expired_caller_timeout() {
+    let hash = B256::from([0x99; 32]);
+    let body = RawJson::try_new(&serde_json::json!([{"cached": true}])).expect("serialize");
+    let cache = ResponseCache::new(ResponseCacheConfig::new(1_000_000, 100));
+    cache.insert(CachedResource::DebugTraceBlock, hash, ResponseVariant::Default, &body);
+
+    let mut ctx = test_context(None, Some(cache.clone()), ChainSpec::default());
+    // Zero effective timeout makes `Instant::now() >= waiter_deadline` deterministically true.
+    ctx.trace_pool =
+        TracePool::new(1, TraceLimits { timeout: Duration::ZERO, ..TraceLimits::default() })
+            .unwrap();
+
+    let err = ctx
+        .trace_block_by_hash(hash, None)
+        .await
+        .expect_err("expired caller deadline must reject even on a populated response cache");
+    assert_eq!(err.code(), ERROR_CODE_INTERNAL);
+    assert!(err.message().contains("timed out"), "got: {}", err.message());
+    assert_eq!(cache.stats().hits, 0, "expired request must not record a served cache hit");
+}
+
+/// Overlapping identical block traces coalesce through `TraceSingleFlight` and share the
+/// rendered `RawJson` directly even when `ResponseCache` is disabled or too small to retain the
+/// response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_block_traces_deduplicate_without_response_cache() {
+    use std::sync::atomic::AtomicUsize;
+
+    for cache in [None, Some(ResponseCache::new(ResponseCacheConfig::new(32, 4)))] {
+        let block_hash = B256::from([0x7a; 32]);
+        let variant = RequestShape::classify(&call_tracer()).cache_variant().unwrap();
+        let key = TraceFlightKey::new(CachedResource::DebugTraceBlock, block_hash, variant);
+
+        let mut ctx = test_context(None, cache.clone(), ChainSpec::default());
+        ctx.trace_pool = TracePool::new(2, TraceLimits::default()).unwrap();
+
+        let executions = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let exec1 = Arc::clone(&executions);
+        let exec2 = Arc::clone(&executions);
+
+        let f1 = ctx.shared_trace(
+            METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
+            key,
+            None,
+            Instant::now(),
+            None,
+            move |_ctx| {
+                exec1.fetch_add(1, Ordering::SeqCst);
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Ok(RawJson::try_new(&serde_json::json!([{"payload": "x".repeat(256)}])).unwrap())
+            },
+        );
+        let ctx2 = ctx.clone();
+        let f2 = async move {
+            entered_rx.await.expect("initiator entered blocking worker");
+            let handle = tokio::spawn(async move {
+                ctx2.shared_trace(
+                    METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER,
+                    key,
+                    None,
+                    Instant::now(),
+                    None,
+                    move |_ctx| {
+                        exec2.fetch_add(1, Ordering::SeqCst);
+                        panic!("second overlapping request must coalesce, not re-render");
+                    },
+                )
+                .await
+            });
+            // Let the second caller attach before releasing the blocking worker.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = release_tx.send(());
+            handle.await.unwrap()
+        };
+
+        let (r1, r2) = tokio::join!(f1, f2);
+        let r1 = r1.expect("first caller succeeds");
+        let r2 = r2.expect("coalesced caller succeeds");
+        assert_eq!(executions.load(Ordering::SeqCst), 1, "trace must render only once");
+        assert!(r1.shares_bytes_with(&r2), "both callers must share the exact RawJson bytes");
+        if let Some(cache) = &cache {
+            assert_eq!(cache.len(), 0, "oversized entry could not be retained in tiny cache");
+        }
+    }
+}
+
+/// If a blocking job's deadline elapses before its result returns, `TracePool` / `shared_trace`
+/// must return `TraceTimeout` and must NOT populate `ResponseCache`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_finish_deadline_expiration_prevents_cache_write() {
+    let response_cache = ResponseCache::new(ResponseCacheConfig::new(1_000_000, 100));
+    let mut ctx = test_context(None, Some(response_cache.clone()), ChainSpec::default());
+    ctx.trace_pool = TracePool::new(
+        1,
+        TraceLimits { timeout: Duration::from_millis(40), ..TraceLimits::default() },
+    )
+    .unwrap();
+
+    let key = TraceFlightKey::new(
+        CachedResource::DebugTraceBlock,
+        B256::from([0x8b; 32]),
+        ResponseVariant::Default,
+    );
+    let err = ctx
+        .shared_trace(METHOD_DEBUG_TRACE_BLOCK_BY_HASH, key, None, Instant::now(), None, |_ctx| {
+            // Simulate a job that crosses its deadline right at completion (e.g. during finish).
+            std::thread::sleep(Duration::from_millis(80));
+            Ok(RawJson::try_new(&serde_json::json!([{"late": true}])).unwrap())
+        })
+        .await
+        .expect_err("result completing past deadline must be rejected as timeout");
+    assert!(err.message().contains("timed out"), "got: {}", err.message());
+    // Wait for the blocking worker to exit so any erroneous insert_cache would have run.
+    ctx.trace_pool.wait_idle().await;
+    assert_eq!(response_cache.len(), 0, "expired result must never be written into ResponseCache");
 }

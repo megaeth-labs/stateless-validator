@@ -23,7 +23,7 @@ fn type_bounds_and_timeout_constants() {
     _assert_clone::<Arc<RpcClient>>();
     _assert_clone::<Option<Arc<dyn BlockStore>>>();
     // `Shared` is `Clone` by design — that's the whole reason we use it here.
-    _assert_clone::<BlockDataFuture>();
+    _assert_clone::<BlockDataOutcome>();
 
     assert_eq!(DEFAULT_WITNESS_TIMEOUT_SECS, 8);
     assert_eq!(Duration::from_secs(DEFAULT_WITNESS_TIMEOUT_SECS).as_millis(), 8000);
@@ -1399,6 +1399,68 @@ async fn in_flight_entry_cleaned_up_on_task_cancellation() {
         provider.in_flight.is_empty(),
         "InFlightGuard must remove the entry on cancellation; map={:?}",
         provider.in_flight.len(),
+    );
+}
+
+/// When `block_data_cache` is enabled, orphaned fetches after last-waiter cancellation detach to
+/// warm the cache — but strictly up to `MAX_DETACHED_BLOCK_FETCHES`, preventing a flood of
+/// short-timeout requests for distinct hashes from spawning unbounded background downloads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detached_fetch_budget_caps_orphaned_downloads() {
+    use crate::block_data_cache::BlockDataCache;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}/");
+
+    let rpc_client = Arc::new(
+        RpcClient::new_with_config(&[&url], &[&url], RpcClientConfig::trace_server(), None)
+            .unwrap(),
+    );
+    let provider = Arc::new(DataProvider::new(
+        rpc_client,
+        None,
+        Some(Arc::new(BlockDataCache::new(64 * 1024 * 1024))),
+        test_support::noop_contract_cache(),
+        WitnessFetchConfig::with_defaults(DEFAULT_WITNESS_TIMEOUT_SECS),
+        Duration::from_secs(60),
+        1024,
+    ));
+
+    let total = MAX_DETACHED_BLOCK_FETCHES + 10;
+    let mut handles = Vec::with_capacity(total);
+    for i in 0..total {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let hash = B256::from(bytes);
+        let p = Arc::clone(&provider);
+        handles.push(tokio::spawn(async move {
+            p.get_block_data_by_hash(hash, p.fetch_deadline()).await
+        }));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while provider.in_flight.len() < total {
+        assert!(Instant::now() < deadline, "fetches did not register in in_flight");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Abort every waiter: at most `MAX_DETACHED_BLOCK_FETCHES` may remain detached; the rest
+    // must be cancelled and evicted from `in_flight` immediately.
+    for h in handles {
+        h.abort();
+        let _ = h.await;
+    }
+
+    assert_eq!(
+        provider.in_flight.len(),
+        MAX_DETACHED_BLOCK_FETCHES,
+        "detached orphaned fetches must be capped at MAX_DETACHED_BLOCK_FETCHES"
+    );
+    assert_eq!(
+        provider.detached_fetches.available_permits(),
+        0,
+        "detached semaphore permits must reflect live detached fetches"
     );
 }
 

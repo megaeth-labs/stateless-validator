@@ -92,10 +92,14 @@ where
         self.into_raw_json()
     }
 
-    fn into_raw_json(self) -> Result<RawJson, RawJsonError<A>> {
+    fn into_raw_json(mut self) -> Result<RawJson, RawJsonError<A>> {
         let json = String::from_utf8(self.buf)
             .map_err(|e| serde_json::Error::io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
+        (self.check)().map_err(RawJsonError::Aborted)?;
         let raw = RawValue::from_string(json)?;
+        // Re-check after `RawValue::from_string`'s full-buffer JSON validation pass so a
+        // deadline that elapsed during validation never returns `Ok` or populates a cache.
+        (self.check)().map_err(RawJsonError::Aborted)?;
         Ok(RawJson(Arc::new(raw)))
     }
 }
@@ -393,5 +397,48 @@ mod tests {
             "array writer must stop before processing all elements (pushed {pushed}/{})",
             large_items.len()
         );
+    }
+
+    /// `finish` and `finish_with_byte` must re-check the runtime guard *after* UTF-8 validation
+    /// and `RawValue::from_string` so a deadline expiring during those full-buffer scans never
+    /// returns `Ok(RawJson)`.
+    #[test]
+    fn finish_rechecks_runtime_after_utf8_and_raw_value_validation() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct TimedOut;
+
+        // Small payload (< 64 KiB) so `write` never triggers a periodic check; the only checks
+        // come from `finish` (1: before utf8, 2: after utf8, 3: after RawValue::from_string).
+        let payload = json!({"ok": true});
+
+        for fail_on_call in [1usize, 2, 3] {
+            let calls = Cell::new(0usize);
+            let err = RawJson::try_new_bounded_with_check(&payload, 4096, || {
+                let n = calls.get() + 1;
+                calls.set(n);
+                if n == fail_on_call { Err(TimedOut) } else { Ok(()) }
+            })
+            .expect_err("expiration before/during/after finish validation must abort");
+            assert!(matches!(err, RawJsonError::Aborted(TimedOut)), "call {fail_on_call}: {err:?}");
+            assert_eq!(calls.get(), fail_on_call);
+
+            // Same guarantee on the streaming array writer's `finish()`.
+            let arr_calls = Cell::new(0usize);
+            let mut writer = BoundedJsonArrayWriter::new(4096, || {
+                let n = arr_calls.get() + 1;
+                arr_calls.set(n);
+                if n == fail_on_call { Err(TimedOut) } else { Ok(()) }
+            })
+            .expect("open array writer");
+            writer.push(&payload).expect("small element fits without periodic check");
+            let err = writer
+                .finish()
+                .expect_err("array finish must re-check after utf8 and RawValue validation");
+            assert!(
+                matches!(err, RawJsonError::Aborted(TimedOut)),
+                "array call {fail_on_call}: {err:?}"
+            );
+            assert_eq!(arr_calls.get(), fail_on_call);
+        }
     }
 }

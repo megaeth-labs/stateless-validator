@@ -7,10 +7,13 @@ use alloy_primitives::{Address, B256, Bytes, Sealed, TxKind, U256, map::HashMap}
 use alloy_rpc_types_eth::BlockTransactions;
 use alloy_rpc_types_trace::geth::{
     GethDebugBuiltInTracerType, GethDebugTracerConfig, GethDebugTracerType,
-    GethDebugTracingOptions, GethDefaultTracingOptions, TraceResult,
+    GethDebugTracingOptions, GethDefaultTracingOptions, PreStateFrame, TraceResult,
 };
 use op_alloy_consensus::{OpTxEnvelope, TxDeposit};
-use revm::state::Bytecode;
+use revm::{
+    DatabaseRef,
+    state::{Bytecode, EvmState},
+};
 use stateless_core::{
     chain_spec::ChainSpec,
     light_witness::{LightWitness, LightWitnessExecutor},
@@ -955,6 +958,8 @@ fn add_accessed_unchanged_accounts_respects_cancellation() {
     use alloy_rpc_types_trace::geth::pre_state::DiffMode;
     use revm::{database::EmptyDB, state::Account};
 
+    use super::builder::add_accessed_unchanged_accounts;
+
     let ctx = default_ctx();
     ctx.cancel.cancel();
     let mut state = EvmState::default();
@@ -967,4 +972,201 @@ fn add_accessed_unchanged_accounts_respects_cancellation() {
     )
     .expect_err("cancelled context must abort prestate diff augmentation");
     assert_eq!(err, TraceAbort::Cancelled);
+}
+
+/// Builds a synthetic `CallTraceNode` arena with one root and `siblings` direct children (plus
+/// an optional selfdestruct on the root) to exercise wide sibling call trees deterministically.
+fn wide_sibling_arena(
+    siblings: usize,
+    root_selfdestruct: bool,
+) -> Vec<revm_inspectors::tracing::types::CallTraceNode> {
+    use revm_inspectors::tracing::types::{CallKind, CallTrace, CallTraceNode};
+
+    let mut nodes = Vec::with_capacity(siblings + 1);
+    nodes.push(CallTraceNode {
+        parent: None,
+        children: (1..=siblings).collect(),
+        idx: 0,
+        trace: CallTrace {
+            depth: 0,
+            success: true,
+            kind: CallKind::Call,
+            caller: Address::with_last_byte(0x01),
+            address: Address::with_last_byte(0x02),
+            selfdestruct_address: root_selfdestruct.then_some(Address::with_last_byte(0x02)),
+            selfdestruct_refund_target: root_selfdestruct.then_some(Address::with_last_byte(0x03)),
+            selfdestruct_transferred_value: root_selfdestruct.then_some(U256::from(1)),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    for i in 1..=siblings {
+        nodes.push(CallTraceNode {
+            parent: Some(0),
+            children: Vec::new(),
+            idx: i,
+            trace: CallTrace {
+                depth: 1,
+                success: true,
+                kind: CallKind::StaticCall,
+                caller: Address::with_last_byte(0x02),
+                address: Address::with_last_byte(0x04),
+                gas_used: i as u64,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    nodes
+}
+
+/// Our linear-time `build_call_frame` and `build_parity_traces` handle 20,000 sibling calls in
+/// linear time (no `Vec::insert(0)` or `children.position(..)` quadratic blowup) while preserving
+/// exact child and trailing-selfdestruct ordering.
+#[test]
+fn wide_sibling_call_and_parity_builders_run_in_linear_time_and_preserve_order() {
+    use alloy_rpc_types_trace::geth::CallConfig;
+
+    // 1. Small tree equivalence against upstream `revm-inspectors` builders (including selfdestruct
+    //    placement at the end of children).
+    let small = wide_sibling_arena(32, true);
+    let call_cfg = CallConfig { only_top_call: Some(false), with_log: Some(true) };
+    let expected_call = revm_inspectors::tracing::GethTraceBuilder::new_borrowed(&small)
+        .geth_call_traces(call_cfg, 50_000);
+    let actual_call =
+        builder::build_call_frame(&small, call_cfg, 50_000, &default_ctx()).expect("call frame");
+    assert_eq!(actual_call, expected_call);
+
+    let info = TransactionInfo::default();
+    let expected_parity = revm_inspectors::tracing::ParityTraceBuilder::new(
+        small.clone(),
+        None,
+        TracingInspectorConfig::default_parity(),
+    )
+    .into_localized_transaction_traces(info);
+    let actual_parity =
+        builder::build_parity_traces(&small, info, &default_ctx()).expect("parity traces");
+    assert_eq!(actual_parity, expected_parity);
+
+    // 2. 20,000 siblings (at DEFAULT_TRACE_MAX_CALL_FRAMES) must build promptly in O(n).
+    let wide = wide_sibling_arena(20_000, true);
+    let t0 = Instant::now();
+    let frame = builder::build_call_frame(&wide, call_cfg, 1_000_000, &default_ctx())
+        .expect("wide call frame");
+    let call_elapsed = t0.elapsed();
+    assert_eq!(frame.calls.len(), 20_001);
+    assert_eq!(frame.calls[0].gas_used, U256::from(1));
+    assert_eq!(frame.calls[19_999].gas_used, U256::from(20_000));
+    assert_eq!(frame.calls[20_000].typ, "SELFDESTRUCT");
+    assert!(
+        call_elapsed < Duration::from_secs(2),
+        "build_call_frame took {call_elapsed:?} on 20,000 siblings (quadratic regression?)"
+    );
+
+    let t1 = Instant::now();
+    let parity =
+        builder::build_parity_traces(&wide, info, &default_ctx()).expect("wide parity traces");
+    let parity_elapsed = t1.elapsed();
+    assert_eq!(parity.len(), 20_002);
+    assert_eq!(parity[1].trace.trace_address, vec![0]);
+    assert_eq!(parity[20_000].trace.trace_address, vec![19_999]);
+    assert_eq!(parity[20_001].trace.trace_address, vec![20_000]);
+    assert!(
+        parity_elapsed < Duration::from_secs(2),
+        "build_parity_traces took {parity_elapsed:?} on 20,000 siblings (quadratic regression?)"
+    );
+}
+
+/// Every frame builder (`call`, `prestate` pre & diff, `default` struct logger, `flat`/parity,
+/// and `mux`) honors expired deadlines and cancellation tokens during frame construction.
+#[test]
+fn frame_builders_abort_on_expired_deadline_and_cancellation() {
+    use alloy_rpc_types_trace::geth::{CallConfig, PreStateConfig, mux::MuxConfig};
+    use revm::{
+        context_interface::result::{ExecutionResult, Output, ResultAndState, SuccessReason},
+        database::EmptyDB,
+        state::Account,
+    };
+
+    let nodes = wide_sibling_arena(512, false);
+    let mut state = EvmState::default();
+    for i in 0..512u32 {
+        let mut bytes = [0u8; 20];
+        bytes[16..20].copy_from_slice(&i.to_be_bytes());
+        let mut acc = Account::default();
+        acc.mark_touch();
+        state.insert(Address::from(bytes), acc);
+    }
+
+    let cancelled_ctx = default_ctx();
+    cancelled_ctx.cancel.cancel();
+    let expired_ctx = TraceExecutionContext {
+        limits: TraceLimits { timeout: Duration::from_millis(1), ..TraceLimits::default() },
+        deadline: Instant::now() - Duration::from_secs(1),
+        cancel: tokio_util::sync::CancellationToken::new(),
+    };
+
+    for (ctx, expected_cancelled) in [(&cancelled_ctx, true), (&expired_ctx, false)] {
+        let assert_abort = |res: Result<(), TraceAbort>, label: &str| {
+            let err = res.expect_err(&format!("{label} must abort"));
+            if expected_cancelled {
+                assert_eq!(err, TraceAbort::Cancelled, "{label}");
+            } else {
+                assert!(matches!(err, TraceAbort::Timeout { .. }), "{label}: {err:?}");
+            }
+        };
+
+        assert_abort(
+            builder::build_call_frame(&nodes, CallConfig::default(), 21_000, ctx).map(|_| ()),
+            "call",
+        );
+        assert_abort(
+            builder::build_default_frame(
+                &nodes,
+                21_000,
+                Bytes::new(),
+                &GethDefaultTracingOptions::default(),
+                ctx,
+            )
+            .map(|_| ()),
+            "default",
+        );
+        for diff_mode in [false, true] {
+            let cfg = PreStateConfig { diff_mode: Some(diff_mode), ..Default::default() };
+            let err = builder::build_prestate_frame(&state, &cfg, &EmptyDB::default(), true, ctx)
+                .expect_err("prestate must abort");
+            match err {
+                TraceError::Aborted(abort) => assert_abort(Err(abort), "prestate"),
+                other => panic!("expected TraceError::Aborted, got {other:?}"),
+            }
+        }
+        let err = builder::build_parity_traces(&nodes, TransactionInfo::default(), ctx)
+            .expect_err("parity must abort");
+        match err {
+            TraceError::Aborted(abort) => assert_abort(Err(abort), "parity"),
+            other => panic!("expected TraceError::Aborted, got {other:?}"),
+        }
+
+        let mux_cfg: MuxConfig =
+            serde_json::from_value(serde_json::json!({"callTracer": {}, "prestateTracer": {}}))
+                .unwrap();
+        let mux = builder::GuardedMuxInspector::try_from_config(mux_cfg).unwrap();
+        let res_and_state: ResultAndState<revm::context_interface::result::HaltReason> =
+            ResultAndState {
+                result: ExecutionResult::Success {
+                    reason: SuccessReason::Stop,
+                    gas: Default::default(),
+                    logs: Vec::new(),
+                    output: Output::Call(Bytes::new()),
+                },
+                state: state.clone(),
+            };
+        let err = mux
+            .build_mux_frame(&res_and_state, &EmptyDB::default(), TransactionInfo::default(), ctx)
+            .expect_err("mux must abort");
+        match err {
+            TraceError::Aborted(abort) => assert_abort(Err(abort), "mux"),
+            other => panic!("expected TraceError::Aborted, got {other:?}"),
+        }
+    }
 }

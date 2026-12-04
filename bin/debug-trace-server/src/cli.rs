@@ -17,7 +17,7 @@ use crate::{
     tracing_executor::{
         DEFAULT_TRACE_MAX_CALL_FRAMES, DEFAULT_TRACE_MAX_LOGS, DEFAULT_TRACE_MAX_STRUCT_LOG_BYTES,
         DEFAULT_TRACE_TIMEOUT_SECS, MAX_TRACE_CONCURRENT, MAX_TRACE_TIMEOUT_SECS, TraceLimits,
-        default_trace_max_concurrent,
+        clamp_trace_max_concurrent, default_trace_max_concurrent,
     },
 };
 
@@ -578,10 +578,10 @@ fn parse_size(s: &str) -> Result<u64, String> {
 }
 
 /// Effective blocking trace worker count: explicit `--trace-max-concurrent`, or host CPU
-/// parallelism when unset.
+/// parallelism when unset, always bounded to `[1, MAX_TRACE_CONCURRENT]`.
 pub(crate) fn trace_max_concurrent(args: &Args) -> usize {
     args.trace_max_concurrent
-        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+        .map(|n| clamp_trace_max_concurrent(usize::try_from(n).unwrap_or(usize::MAX)))
         .unwrap_or_else(default_trace_max_concurrent)
 }
 
@@ -1658,5 +1658,17 @@ mod tests {
         assert_eq!(args.trace_max_logs, 5678);
         let args = from_env("DEBUG_TRACE_SERVER_TRACE_MAX_STRUCT_LOG_BYTES", "32MB");
         assert_eq!(args.trace_max_struct_log_bytes, 32 * 1024 * 1024);
+
+        // Default and explicit worker counts are always clamped to `[1, MAX_TRACE_CONCURRENT]`.
+        assert!((1..=MAX_TRACE_CONCURRENT as usize).contains(&default_trace_max_concurrent()));
+        assert_eq!(clamp_trace_max_concurrent(0), 1);
+        assert_eq!(clamp_trace_max_concurrent(16), 16);
+        assert_eq!(clamp_trace_max_concurrent(4096), 4096);
+        assert_eq!(clamp_trace_max_concurrent(4097), MAX_TRACE_CONCURRENT as usize);
+        assert_eq!(clamp_trace_max_concurrent(usize::MAX), MAX_TRACE_CONCURRENT as usize);
+        assert_eq!(
+            trace_max_concurrent(&parse_args(&["--trace-max-concurrent", "4096"])),
+            MAX_TRACE_CONCURRENT as usize
+        );
     }
 }

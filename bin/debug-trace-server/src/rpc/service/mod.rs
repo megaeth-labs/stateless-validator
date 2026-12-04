@@ -21,7 +21,7 @@ use tracing::{trace, warn};
 
 use super::{
     admission::{AdmissionError, AdmissionLimiter, ExecutionPermit},
-    single_flight::{SharedTraceError, TxTraceFlightKey, TxTraceSingleFlight},
+    single_flight::{SharedTraceError, TraceFlightKey, TraceSingleFlight},
 };
 use crate::{
     data_provider::{
@@ -180,8 +180,8 @@ pub struct RpcContext {
     admission: Option<Arc<AdmissionLimiter>>,
     /// Dedicated blocking worker pool for bounded EVM trace execution.
     trace_pool: TracePool,
-    /// Cancellation-safe single-flight map for `debug_traceTransaction`.
-    tx_single_flight: TxTraceSingleFlight,
+    /// Cancellation-safe single-flight map for cacheable block and transaction traces.
+    trace_single_flight: TraceSingleFlight,
     /// Cap on a single serialized reply body (`--max-response-size`).
     max_response_size: usize,
 }
@@ -203,7 +203,7 @@ impl RpcContext {
             watch_dog: RpcWatchDog::new(),
             admission,
             trace_pool,
-            tx_single_flight: TxTraceSingleFlight::default(),
+            trace_single_flight: TraceSingleFlight::default(),
             max_response_size,
         }
     }
@@ -296,6 +296,9 @@ impl RpcContext {
     {
         let effective_timeout = self.trace_pool.effective_timeout(requested_timeout);
         let waiter_deadline = safe_deadline(start, effective_timeout);
+        if Instant::now() >= waiter_deadline {
+            return Err(self.trace_timeout_err(method, effective_timeout));
+        }
         if waiter_deadline >= fetch_deadline {
             return fut.await;
         }
@@ -446,10 +449,16 @@ impl RpcContext {
 
     /// Runs a block-level trace on [`TracePool`], streaming each element directly into a
     /// [`BoundedJsonArrayWriter`] so memory stays bounded by one element plus
-    /// `--max-response-size` and oversized responses abort mid-block.
+    /// `--max-response-size` and oversized responses abort mid-block. Cacheable shapes
+    /// (`variant: Some(..)`) coalesce through [`TraceSingleFlight`] so overlapping identical
+    /// requests share the rendered `RawJson` directly even when `ResponseCache` is disabled,
+    /// evicted, or smaller than the entry.
+    #[allow(clippy::too_many_arguments)]
     async fn run_streaming_block_trace<T: serde::Serialize>(
         &self,
         method: &'static str,
+        resource: CachedResource,
+        variant: Option<ResponseVariant>,
         data: Arc<BlockData>,
         permit: Option<ExecutionPermit>,
         start: Instant,
@@ -475,25 +484,33 @@ impl RpcContext {
                 |ctx, emit| trace(&chain_spec, &data, ctx, emit),
             )
         };
-        self.trace_pool
-            .run(permit, start, requested_timeout, job)
-            .await
-            .map_err(|e| self.trace_failure_to_rpc_err(method, &block_hash, e))
+        match variant {
+            Some(variant) => {
+                let key = TraceFlightKey::new(resource, block_hash, variant);
+                self.shared_trace(method, key, permit, start, requested_timeout, job).await
+            }
+            None => self
+                .trace_pool
+                .run(permit, start, requested_timeout, job)
+                .await
+                .map_err(|e| self.trace_failure_to_rpc_err(method, &block_hash, e)),
+        }
     }
 
-    /// Runs a cacheable `debug_traceTransaction` job through [`TxTraceSingleFlight`], so
-    /// concurrent callers share one execution that is cancelled only when the final waiter
-    /// drops. The shared execution runs under the server's ceiling, while each caller waits
-    /// only as long as its own effective timeout; the result populates the response cache.
-    async fn shared_tx_trace(
+    /// Runs a cacheable trace job through [`TraceSingleFlight`], so concurrent callers share
+    /// one execution that is cancelled only when the final waiter drops and receive the
+    /// rendered [`RawJson`] directly even when `ResponseCache` cannot retain it. The shared
+    /// execution runs under the server's ceiling, while each caller waits only as long as its
+    /// own effective timeout; the result populates the response cache once on success.
+    async fn shared_trace(
         &self,
-        key: TxTraceFlightKey,
+        method: &'static str,
+        key: TraceFlightKey,
         permit: Option<ExecutionPermit>,
         start: Instant,
         requested_timeout: Option<Duration>,
         job: impl FnOnce(TraceExecutionContext) -> Result<RawJson, TraceError> + Send + 'static,
     ) -> RpcResult<RawJson> {
-        let method = METHOD_DEBUG_TRACE_TRANSACTION;
         let timeout = self.trace_pool.effective_timeout(requested_timeout);
         let waiter_deadline = safe_deadline(start, timeout);
         let timed_out = || self.trace_timeout_err(method, timeout);
@@ -503,19 +520,18 @@ impl RpcContext {
 
         let pool = self.trace_pool.clone();
         let cache = self.response_cache.clone();
-        let flight = self.tx_single_flight.execute(key, move |cancel| async move {
-            let resource = CachedResource::DebugTraceTransaction(key.tx_hash);
+        let flight = self.trace_single_flight.execute(key, move |cancel| async move {
             // Re-check the response cache after awaiting permit/block fetch and outside any
             // single-flight map lock so a caller arriving right after an earlier flight wrote
             // the cache and exited skips duplicate EVM execution.
             if let Some(cached) =
-                cache.as_ref().and_then(|c| c.recheck(resource, key.block_hash, key.variant))
+                cache.as_ref().and_then(|c| c.recheck(key.resource, key.block_hash, key.variant))
             {
                 return (Ok(cached), 0);
             }
             let (res, cpu_ns) = pool.run_cancellable(cancel, permit, start, None, job).await;
             if let Ok(json) = &res {
-                insert_cache(&cache, resource, key.block_hash, Some(key.variant), method, json);
+                insert_cache(&cache, key.resource, key.block_hash, Some(key.variant), method, json);
             }
             (res.map_err(SharedTraceError::from), cpu_ns)
         });
@@ -730,22 +746,33 @@ fn compute_streaming_block_trace<T: serde::Serialize>(
         BoundedJsonArrayWriter::new(max_response_size, move || check_ctx.check_runtime())
             .map_err(|err| map_raw_json_error(err, method_name))?;
     let mut serialize_elapsed = Duration::ZERO;
+    let mut hit_size_limit = false;
 
-    run(exec_ctx, &mut |elem| {
+    let run_res = run(exec_ctx, &mut |elem| {
         let ser_start = Instant::now();
-        let res = writer.push(&elem).map_err(|err| map_raw_json_error(err, method_name));
+        let res = writer.push(&elem).map_err(|err| {
+            if matches!(err, RawJsonError::TooLarge { .. }) {
+                hit_size_limit = true;
+            }
+            map_raw_json_error(err, method_name)
+        });
         serialize_elapsed += ser_start.elapsed();
         res
-    })?;
+    });
+
+    // Record EVM execution duration on both normal completion and size-limit rejection (matching
+    // `compute_trace`, which records before bounded serialization).
+    let trace_elapsed = start.elapsed().saturating_sub(serialize_elapsed);
+    let tx_count = data.block.transactions.len();
+    if run_res.is_ok() || hit_size_limit {
+        EvmExecutionMetrics::new_for_method(method_name)
+            .record(trace_elapsed.as_secs_f64(), tx_count);
+    }
+    run_res?;
 
     let ser_start = Instant::now();
     let json = writer.finish().map_err(|err| map_raw_json_error(err, method_name))?;
     serialize_elapsed += ser_start.elapsed();
-
-    let total_elapsed = start.elapsed();
-    let trace_elapsed = total_elapsed.saturating_sub(serialize_elapsed);
-    let tx_count = data.block.transactions.len();
-    EvmExecutionMetrics::new_for_method(method_name).record(trace_elapsed.as_secs_f64(), tx_count);
 
     let response_size = json.byte_len();
     ResponseSizeMetrics::new_for_method(method_name).record(response_size);
@@ -916,11 +943,12 @@ impl DebugTraceRpcServer for RpcContext {
             BlockLookup::Fetched(data, permit) => (data, permit),
         };
 
-        let block_hash = data.block.header.hash;
         let block_num = data.block.header.number;
         let result = self
             .run_streaming_block_trace(
                 METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER,
+                CachedResource::DebugTraceBlock,
+                variant,
                 data,
                 permit,
                 start,
@@ -939,14 +967,6 @@ impl DebugTraceRpcServer for RpcContext {
             )
             .await?;
 
-        insert_cache(
-            &self.response_cache,
-            CachedResource::DebugTraceBlock,
-            block_hash,
-            variant,
-            METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER,
-            &result,
-        );
         record_request_completion(METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER, block_num, start);
 
         Ok(result)
@@ -965,29 +985,31 @@ impl DebugTraceRpcServer for RpcContext {
         let (variant, weight, requested_timeout) =
             classify_and_gate(METHOD_DEBUG_TRACE_BLOCK_BY_HASH, &opts)?;
 
-        // Check cache — the requested hash IS the key; no resolution step.
-        if let Some(cached) = check_cache(
-            &self.response_cache,
-            CachedResource::DebugTraceBlock,
-            block_hash,
-            variant,
-            METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
-            start,
-        ) {
-            return Ok(cached);
-        }
-
         // Minted once and used for both the permit wait and the fetch, so the queue is carved
-        // out of the request's budget rather than added on top of it; the permit is moved into
+        // out of the request's budget rather than added on top of it; the cache lookup sits
+        // inside `await_within_trace_deadline` just like `by-number` and `trace_transaction` so
+        // an already-expired caller timeout still aborts cleanly, and the permit is moved into
         // the blocking trace task and released only when execution exits.
         let deadline = self.data_provider.fetch_deadline();
-        let (data, permit) = self
+        let (data, permit) = match self
             .await_within_trace_deadline(
                 METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
                 start,
                 requested_timeout,
                 deadline,
                 async {
+                    // Check cache — the requested hash IS the key; no resolution step.
+                    if let Some(cached) = check_cache(
+                        &self.response_cache,
+                        CachedResource::DebugTraceBlock,
+                        block_hash,
+                        variant,
+                        METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
+                        start,
+                    ) {
+                        return Ok(BlockLookup::Cached(cached));
+                    }
+
                     let permit = self
                         .acquire_execution(METHOD_DEBUG_TRACE_BLOCK_BY_HASH, weight, deadline)
                         .await?;
@@ -996,14 +1018,22 @@ impl DebugTraceRpcServer for RpcContext {
                         .get_block_data_by_hash(block_hash, deadline)
                         .await
                         .map_err(|e| data_provider_failure(METHOD_DEBUG_TRACE_BLOCK_BY_HASH, &e))?;
-                    Ok((data, permit))
+                    Ok(BlockLookup::Fetched(data, permit))
                 },
             )
-            .await?;
+            .await?
+        {
+            BlockLookup::Cached(cached) => return Ok(cached),
+            BlockLookup::Fetched(data, permit) => (data, permit),
+        };
         let block_num = data.block.header.number;
+        // An entry for a non-canonical hash is still the correct answer for that hash —
+        // exactly what geth serves — and is unreachable by-number.
         let result = self
             .run_streaming_block_trace(
                 METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
+                CachedResource::DebugTraceBlock,
+                variant,
                 data,
                 permit,
                 start,
@@ -1022,16 +1052,6 @@ impl DebugTraceRpcServer for RpcContext {
             )
             .await?;
 
-        // An entry for a non-canonical hash is still the correct answer for that hash —
-        // exactly what geth serves — and is unreachable by-number.
-        insert_cache(
-            &self.response_cache,
-            CachedResource::DebugTraceBlock,
-            block_hash,
-            variant,
-            METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
-            &result,
-        );
         record_request_completion(METHOD_DEBUG_TRACE_BLOCK_BY_HASH, block_num, start);
 
         Ok(result)
@@ -1113,9 +1133,21 @@ impl DebugTraceRpcServer for RpcContext {
         };
         let json = match variant {
             Some(variant) => {
-                let key = TxTraceFlightKey { block_hash, tx_hash, variant };
+                let key = TraceFlightKey::new(
+                    CachedResource::DebugTraceTransaction(tx_hash),
+                    block_hash,
+                    variant,
+                );
                 let job = self.trace_job(METHOD_DEBUG_TRACE_TRANSACTION, data, trace);
-                self.shared_tx_trace(key, permit, start, requested_timeout, job).await?
+                self.shared_trace(
+                    METHOD_DEBUG_TRACE_TRANSACTION,
+                    key,
+                    permit,
+                    start,
+                    requested_timeout,
+                    job,
+                )
+                .await?
             }
             None => {
                 self.run_trace(
@@ -1209,11 +1241,12 @@ impl TraceRpcServer for RpcContext {
             BlockLookup::Fetched(data, permit) => (data, permit),
         };
 
-        let block_hash = data.block.header.hash;
         let block_num = data.block.header.number;
         let result = self
             .run_streaming_block_trace(
                 METHOD_TRACE_BLOCK,
+                CachedResource::TraceBlock,
+                Some(ResponseVariant::Default),
                 data,
                 permit,
                 start,
@@ -1231,14 +1264,6 @@ impl TraceRpcServer for RpcContext {
             )
             .await?;
 
-        insert_cache(
-            &self.response_cache,
-            CachedResource::TraceBlock,
-            block_hash,
-            Some(ResponseVariant::Default),
-            METHOD_TRACE_BLOCK,
-            &result,
-        );
         record_request_completion(METHOD_TRACE_BLOCK, block_num, start);
 
         Ok(result)

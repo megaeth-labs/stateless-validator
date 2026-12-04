@@ -23,6 +23,7 @@
 //! ## Parity-style (trace_* methods)
 //! - `LocalizedTransactionTrace` - Flat call traces with block/tx context
 
+mod builder;
 mod guard;
 mod pool;
 #[cfg(test)]
@@ -37,7 +38,7 @@ use alloy_rpc_types_trace::{
         FourByteFrame, GethDebugBuiltInTracerType, GethDebugTracerConfig, GethDebugTracerType,
         GethDebugTracingOptions, GethDefaultTracingOptions, GethTrace, NoopFrame, TraceResult,
         call::{CallConfig, FlatCallConfig},
-        pre_state::{AccountState, PreStateConfig, PreStateFrame},
+        pre_state::PreStateConfig,
     },
     parity::LocalizedTransactionTrace,
 };
@@ -45,13 +46,11 @@ use eyre::Result;
 use op_alloy_network::TransactionResponse;
 use op_alloy_rpc_types::Transaction as OpTransaction;
 use revm::{
-    DatabaseCommit, DatabaseRef,
+    DatabaseCommit,
     database::{CacheDB, State},
-    state::{Bytecode, EvmState},
+    state::Bytecode,
 };
-use revm_inspectors::tracing::{
-    FourByteInspector, MuxInspector, TracingInspector, TracingInspectorConfig,
-};
+use revm_inspectors::tracing::{FourByteInspector, TracingInspector, TracingInspectorConfig};
 use stateless_core::{
     chain_spec::ChainSpec,
     evm_database::{WitnessDatabase, WitnessExternalEnv},
@@ -60,14 +59,22 @@ use stateless_core::{
 };
 use tracing::{instrument, trace, warn};
 
-use self::guard::GuardInspector;
+use self::{
+    builder::{
+        GuardedMuxInspector, build_call_frame, build_default_frame, build_parity_traces,
+        build_parity_traces_with_sink, build_prestate_frame,
+    },
+    guard::GuardInspector,
+};
 pub use self::{
     guard::{
         DEFAULT_TRACE_MAX_CALL_FRAMES, DEFAULT_TRACE_MAX_LOGS, DEFAULT_TRACE_MAX_STRUCT_LOG_BYTES,
         DEFAULT_TRACE_TIMEOUT_SECS, MAX_TRACE_TIMEOUT_SECS, TraceAbort, TraceExecutionContext,
         TraceLimits, parse_trace_timeout, safe_deadline,
     },
-    pool::{MAX_TRACE_CONCURRENT, TracePool, default_trace_max_concurrent},
+    pool::{
+        MAX_TRACE_CONCURRENT, TracePool, clamp_trace_max_concurrent, default_trace_max_concurrent,
+    },
 };
 
 /// Returns distinct contract code hashes referenced by the witness, sorted for stable ordering.
@@ -198,12 +205,12 @@ fn tx_replay_failure(
 }
 
 /// Parses the mux `tracerConfig` and builds its inspector.
-fn mux_inspector(tracer_config: &GethDebugTracerConfig) -> Result<MuxInspector, TraceError> {
+fn mux_inspector(tracer_config: &GethDebugTracerConfig) -> Result<GuardedMuxInspector, TraceError> {
     let config = tracer_config
         .clone()
         .into_mux_config()
         .map_err(|e| request_error("invalid muxTracer tracerConfig", e))?;
-    MuxInspector::try_from_config(config)
+    GuardedMuxInspector::try_from_config(config)
         .map_err(|e| request_error("invalid muxTracer tracerConfig", e))
 }
 
@@ -288,64 +295,57 @@ macro_rules! extract_trace_frame {
         let frame_res: Result<GethTrace, TraceError> = match $tracer {
             TracerKind::Call(call_config) => {
                 let gas_used = result_and_state.result.tx_gas_used();
-                let inspector = $executor.inspector_mut().inner_mut();
-                inspector.set_transaction_gas_limit($tx_gas_limit);
-                Ok(GethTrace::from(
-                    inspector.geth_builder().geth_call_traces(*call_config, gas_used),
-                ))
+                $executor
+                    .inspector_mut()
+                    .build_with_mut(|inspector, ctx| {
+                        inspector.set_transaction_gas_limit($tx_gas_limit);
+                        build_call_frame(inspector.traces().nodes(), *call_config, gas_used, ctx)
+                    })
+                    .map(GethTrace::from)
+                    .map_err(TraceError::from)
             }
             TracerKind::PreState(prestate_config) => {
-                $executor.inspector_mut().inner_mut().set_transaction_gas_limit($tx_gas_limit);
-                let frame_result = {
-                    let db = $executor.evm.db();
-                    let inspector = $executor.inspector().inner();
-                    inspector.geth_builder().geth_prestate_traces(
-                        result_and_state,
-                        prestate_config,
-                        db,
-                    )
-                };
-                match frame_result {
-                    Ok(frame) => {
-                        let final_frame = if prestate_config.is_diff_mode() {
-                            let db = $executor.evm.db();
-                            let ctx = $executor.inspector().ctx();
-                            add_accessed_unchanged_accounts(
-                                frame,
-                                &result_and_state.state,
-                                db,
-                                ctx,
-                            )?
-                        } else {
-                            frame
-                        };
-                        Ok(GethTrace::from(final_frame))
-                    }
-                    Err(e) => Err(frame_build_error("PreState trace failed", e).into()),
-                }
+                $executor.inspector_mut().build_with_mut(|inspector, _| {
+                    inspector.set_transaction_gas_limit($tx_gas_limit)
+                });
+                let db = $executor.evm.db();
+                $executor
+                    .inspector()
+                    .build_with(|_, ctx| {
+                        build_prestate_frame(
+                            &result_and_state.state,
+                            prestate_config,
+                            db,
+                            true,
+                            ctx,
+                        )
+                    })
+                    .map(GethTrace::from)
             }
-            TracerKind::FlatCall(_) => {
-                // Take the inner inspector via `replace_inner` so per-tx counters and storage
-                // tracking reset while request-level deadline, cancellation, and struct-log
-                // byte budgets carry across block transactions.
-                let frame: alloy_rpc_types_trace::geth::call::FlatCallFrame = $executor
-                    .inspector_mut()
-                    .replace_inner($tracer.create_inspector())
-                    .with_transaction_gas_limit($tx_gas_limit)
-                    .into_parity_builder()
-                    .into_localized_transaction_traces($info);
-                Ok(GethTrace::from(frame))
-            }
+            TracerKind::FlatCall(_) => $executor
+                .inspector_mut()
+                .build_with_mut(|inspector, ctx| {
+                    inspector.set_transaction_gas_limit($tx_gas_limit);
+                    build_parity_traces(inspector.traces().nodes(), $info, ctx)
+                })
+                .map(GethTrace::from),
             TracerKind::Default(opts) => {
                 let gas_used = result_and_state.result.tx_gas_used();
                 let return_value = result_and_state.result.output().cloned().unwrap_or_default();
-                let inspector = $executor.inspector_mut().inner_mut();
-                inspector.set_transaction_gas_limit($tx_gas_limit);
-                Ok(GethTrace::from(inspector.geth_builder().geth_traces(
-                    gas_used,
-                    return_value,
-                    opts.config,
-                )))
+                $executor
+                    .inspector_mut()
+                    .build_with_mut(|inspector, ctx| {
+                        inspector.set_transaction_gas_limit($tx_gas_limit);
+                        build_default_frame(
+                            inspector.traces().nodes(),
+                            gas_used,
+                            return_value,
+                            &opts.config,
+                            ctx,
+                        )
+                    })
+                    .map(GethTrace::from)
+                    .map_err(TraceError::from)
             }
         };
         frame_res
@@ -403,10 +403,7 @@ fn trace_block_with_tracing_inspector(
 
         on_result(TraceResult::Success { result: trace_result, tx_hash: Some(tx_hash) })?;
 
-        // FlatCall already swapped in a fresh inner inspector via `replace_inner`.
-        if !matches!(tracer, TracerKind::FlatCall(_)) {
-            let _ = executor.inspector_mut().replace_inner(tracer.create_inspector());
-        }
+        let _ = executor.inspector_mut().replace_inner(tracer.create_inspector());
         executor.evm.db_mut().commit(result_and_state.state);
     }
     Ok(())
@@ -507,7 +504,11 @@ where
                         trace!(tx_index = index, tx_hash = %tx_hash, "Tracing transaction");
 
                         let outcome = run_guarded_tx!(executor, recovered_tx, index, tx_hash);
-                        let frame = FourByteFrame::from(executor.inspector().inner());
+                        let frame = executor.inspector().build_with(|inspector, ctx| {
+                            let frame = FourByteFrame::from(inspector);
+                            ctx.check_runtime()?;
+                            Ok::<_, TraceAbort>(frame)
+                        })?;
                         let _ =
                             executor.inspector_mut().replace_inner(FourByteInspector::default());
                         executor.evm.db_mut().commit(outcome.inner.result_and_state.state);
@@ -536,24 +537,19 @@ where
 
                         let mux_result = {
                             let db = executor.evm.db();
-                            let inspector = executor.inspector().inner();
-                            inspector.try_into_mux_frame(&result_and_state, db, info)
+                            executor.inspector().build_with(|inspector, ctx| {
+                                inspector.build_mux_frame(&result_and_state, db, info, ctx)
+                            })
                         };
 
                         let _ = executor.inspector_mut().replace_inner(template.clone());
                         executor.evm.db_mut().commit(result_and_state.state);
 
-                        match mux_result {
-                            Ok(frame) => {
-                                on_result(TraceResult::Success {
-                                    result: frame.into(),
-                                    tx_hash: Some(tx_hash),
-                                })?;
-                            }
-                            Err(e) => {
-                                return Err(frame_build_error("MuxFrame creation failed", e).into());
-                            }
-                        }
+                        let frame = mux_result?;
+                        on_result(TraceResult::Success {
+                            result: frame.into(),
+                            tx_hash: Some(tx_hash),
+                        })?;
                     }
                 }
             },
@@ -653,7 +649,11 @@ pub fn trace_transaction(
                     replay_preceding_txs(&mut executor, &env, tx_index)?;
 
                     let _ = run_guarded_tx!(executor, recovered_target, tx_index, tx_hash);
-                    let frame = FourByteFrame::from(executor.inspector().inner());
+                    let frame = executor.inspector().build_with(|inspector, ctx| {
+                        let frame = FourByteFrame::from(inspector);
+                        ctx.check_runtime()?;
+                        Ok::<_, TraceAbort>(frame)
+                    })?;
                     Ok(frame.into())
                 }
 
@@ -668,11 +668,12 @@ pub fn trace_transaction(
                     let result_and_state = outcome.inner.result_and_state;
 
                     let db = executor.evm.db();
-                    let inspector = executor.inspector().inner();
-                    inspector
-                        .try_into_mux_frame(&result_and_state, db, info)
-                        .map(|frame| frame.into())
-                        .map_err(|e| frame_build_error("MuxFrame creation failed", e).into())
+                    executor
+                        .inspector()
+                        .build_with(|inspector, ctx| {
+                            inspector.build_mux_frame(&result_and_state, db, info, ctx)
+                        })
+                        .map(GethTrace::from)
                 }
             },
 
@@ -733,14 +734,12 @@ where
 
         let outcome = run_guarded_tx!(executor, recovered_tx, index, tx_hash);
         let state_changes = outcome.inner.result_and_state.state;
-        let traces = executor
+        executor.inspector().build_with(|inspector, ctx| {
+            build_parity_traces_with_sink(inspector.traces().nodes(), info, ctx, &mut on_trace)
+        })?;
+        let _ = executor
             .inspector_mut()
-            .replace_inner(TracingInspector::new(TracingInspectorConfig::default_parity()))
-            .into_parity_builder()
-            .into_localized_transaction_traces(info);
-        for trace in traces {
-            on_trace(trace)?;
-        }
+            .replace_inner(TracingInspector::new(TracingInspectorConfig::default_parity()));
 
         executor.evm.db_mut().commit(state_changes);
     }
@@ -801,50 +800,7 @@ pub fn parity_trace_transaction(
     let info = tx_info_at(block, target_tx, tx_index);
 
     let _outcome = run_guarded_tx!(executor, recovered_tx, tx_index, tx_hash);
-    let traces = executor
-        .inspector_mut()
-        .replace_inner(TracingInspector::new(TracingInspectorConfig::default_parity()))
-        .into_parity_builder()
-        .into_localized_transaction_traces(info);
-    Ok(traces)
-}
-
-/// Adds accounts that were accessed but not modified to the prestate diff trace, checking
-/// `ctx` periodically so large state touch sets observe deadline expiry and cancellation.
-fn add_accessed_unchanged_accounts<DB: DatabaseRef>(
-    frame: PreStateFrame,
-    state_changes: &EvmState,
-    db: &DB,
-    ctx: &TraceExecutionContext,
-) -> Result<PreStateFrame, TraceAbort> {
-    const CHECK_INTERVAL_MASK: usize = 0xFF;
-    match frame {
-        PreStateFrame::Diff(mut diff) => {
-            for (idx, (addr, account)) in state_changes.iter().enumerate() {
-                if idx & CHECK_INTERVAL_MASK == 0 {
-                    ctx.check_runtime()?;
-                }
-                if diff.pre.contains_key(addr) || diff.post.contains_key(addr) {
-                    continue;
-                }
-
-                if !account.is_touched() {
-                    continue;
-                }
-
-                if let Ok(Some(account_info)) = db.basic_ref(*addr) {
-                    let code = account_info.code.as_ref().map(|c| c.original_bytes());
-                    let pre_state = AccountState::from_account_info(
-                        account_info.nonce,
-                        account_info.balance,
-                        code,
-                    );
-                    diff.pre.insert(*addr, pre_state);
-                    diff.post.insert(*addr, AccountState::default());
-                }
-            }
-            Ok(PreStateFrame::Diff(diff))
-        }
-        other => Ok(other),
-    }
+    executor
+        .inspector()
+        .build_with(|inspector, ctx| build_parity_traces(inspector.traces().nodes(), info, ctx))
 }

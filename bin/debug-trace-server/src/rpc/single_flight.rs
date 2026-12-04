@@ -1,9 +1,11 @@
-//! Cancellation-safe single-flight coalescing for transaction trace execution.
+//! Cancellation-safe single-flight coalescing for cacheable trace execution.
 //!
-//! Multiple concurrent `debug_traceTransaction` calls for the same `(block_hash, tx_hash, variant)`
-//! share a single blocking EVM replay and JSON serialization. Each active caller increments the
-//! flight's waiter count; dropping a caller future decrements it and trips the shared cancellation
-//! flag only when the final waiter drops before completion.
+//! Multiple concurrent `debug_traceBlock*`, `trace_block`, or `debug_traceTransaction` calls for
+//! the same `(resource, block_hash, variant)` share a single blocking EVM replay and JSON
+//! serialization, handing every coalesced waiter the resulting `RawJson` (`Arc<Box<RawValue>>`)
+//! directly — even when `ResponseCache` is disabled, evicted, or smaller than the entry. Each
+//! active caller increments the flight's waiter count; dropping a caller future decrements it and
+//! trips the shared cancellation flag only when the final waiter drops before completion.
 
 use std::{
     future::Future,
@@ -13,7 +15,6 @@ use std::{
     },
 };
 
-use alloy_primitives::B256;
 use dashmap::{DashMap, mapref::entry::Entry};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -21,17 +22,12 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     metrics::SingleFlightMetrics,
     raw_json::RawJson,
-    response_cache::ResponseVariant,
+    response_cache::ResponseCacheKey,
     tracing_executor::{TraceAbort, TraceError},
 };
 
-/// Single-flight key for cacheable `debug_traceTransaction` requests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct TxTraceFlightKey {
-    pub(crate) block_hash: B256,
-    pub(crate) tx_hash: B256,
-    pub(crate) variant: ResponseVariant,
-}
+/// Single-flight key for cacheable block and transaction trace requests.
+pub(crate) type TraceFlightKey = ResponseCacheKey;
 
 /// Cloneable projection of [`TraceError`] shared across coalesced waiters.
 #[derive(Debug, Clone)]
@@ -63,10 +59,10 @@ impl From<TraceAbort> for SharedTraceError {
     }
 }
 
-/// Shared outcome broadcast to every waiter attached to an in-flight transaction trace.
-pub(crate) type TxTraceOutcome = Result<RawJson, SharedTraceError>;
+/// Shared outcome broadcast to every waiter attached to an in-flight trace.
+pub(crate) type TraceOutcome = Result<RawJson, SharedTraceError>;
 
-type FlightMap = DashMap<TxTraceFlightKey, Arc<InFlightTrace>>;
+type FlightMap = DashMap<TraceFlightKey, Arc<InFlightTrace>>;
 
 /// Mutable lifecycle state for one in-flight trace execution.
 struct FlightState {
@@ -80,7 +76,7 @@ struct InFlightTrace {
     /// Worker CPU nanoseconds not yet claimed by any returning waiter; stored before the
     /// `watch` result is published and swapped to `0` by the first live waiter to wake.
     cpu_unclaimed: AtomicU64,
-    result_rx: watch::Receiver<Option<TxTraceOutcome>>,
+    result_rx: watch::Receiver<Option<TraceOutcome>>,
     #[cfg(test)]
     waiter_changed: tokio::sync::Notify,
 }
@@ -88,7 +84,7 @@ struct InFlightTrace {
 impl InFlightTrace {
     /// Creates a flight with its initiator as the sole waiter, plus the sender that publishes
     /// its outcome.
-    fn start() -> (Arc<Self>, watch::Sender<Option<TxTraceOutcome>>) {
+    fn start() -> (Arc<Self>, watch::Sender<Option<TraceOutcome>>) {
         let (tx, rx) = watch::channel(None);
         let flight = Arc::new(Self {
             state: Mutex::new(FlightState {
@@ -132,7 +128,7 @@ impl InFlightTrace {
 /// unwind) marks the flight done. Either way a finished or cancelled flight leaves the map.
 struct FlightGuard {
     map: Arc<FlightMap>,
-    key: TxTraceFlightKey,
+    key: TraceFlightKey,
     flight: Arc<InFlightTrace>,
     runner: bool,
 }
@@ -164,10 +160,10 @@ impl Drop for FlightGuard {
     }
 }
 
-/// Result returned to a caller from [`TxTraceSingleFlight::execute`].
+/// Result returned to a caller from [`TraceSingleFlight::execute`].
 pub(crate) struct FlightReply {
     /// Computed trace JSON or shared error.
-    pub(crate) outcome: TxTraceOutcome,
+    pub(crate) outcome: TraceOutcome,
     /// Off-thread CPU nanoseconds reported by the blocking worker, claimed once by whichever
     /// live waiter wakes first (on both success and failure).
     pub(crate) cpu_ns: u64,
@@ -176,22 +172,22 @@ pub(crate) struct FlightReply {
     pub(crate) coalesced: bool,
 }
 
-/// Process-wide single-flight map for `debug_traceTransaction`.
+/// Process-wide single-flight map for cacheable block and transaction trace executions.
 #[derive(Clone, Default)]
-pub(crate) struct TxTraceSingleFlight {
+pub(crate) struct TraceSingleFlight {
     in_flight: Arc<FlightMap>,
 }
 
-impl TxTraceSingleFlight {
+impl TraceSingleFlight {
     /// Joins an active in-flight trace for `key` or spawns a new shared execution via `start`.
     ///
     /// `start` is invoked only for the initiator and receives a shared [`CancellationToken`].
     /// The returned future is spawned onto Tokio so disconnecting the initiator never drops
     /// the shared work while other waiters remain attached.
-    pub(crate) async fn execute<F, Fut>(&self, key: TxTraceFlightKey, start: F) -> FlightReply
+    pub(crate) async fn execute<F, Fut>(&self, key: TraceFlightKey, start: F) -> FlightReply
     where
         F: FnOnce(CancellationToken) -> Fut,
-        Fut: Future<Output = (TxTraceOutcome, u64)> + Send + 'static,
+        Fut: Future<Output = (TraceOutcome, u64)> + Send + 'static,
     {
         let (flight, publish) = match self.in_flight.entry(key) {
             Entry::Occupied(entry) if entry.get().try_join() => (Arc::clone(entry.get()), None),
@@ -251,7 +247,7 @@ impl TxTraceSingleFlight {
     /// Waits deterministically until the in-flight entry for `key` reaches `expected` waiters;
     /// the entry must exist, so a flight removed early fails the test instead of hanging it.
     #[cfg(test)]
-    async fn wait_for_waiters(&self, key: &TxTraceFlightKey, expected: usize) {
+    async fn wait_for_waiters(&self, key: &TraceFlightKey, expected: usize) {
         let flight = self.in_flight.get(key).map(|entry| Arc::clone(entry.value()));
         let flight = flight.expect("flight must still be in flight");
         loop {
@@ -270,31 +266,33 @@ impl TxTraceSingleFlight {
 
 #[cfg(test)]
 mod tests {
+    use alloy_primitives::B256;
     use tokio::{sync::oneshot, task::JoinHandle};
 
     use super::*;
+    use crate::response_cache::{CachedResource, ResponseVariant};
 
-    fn test_key(byte: u8) -> TxTraceFlightKey {
-        TxTraceFlightKey {
-            block_hash: B256::from([byte; 32]),
-            tx_hash: B256::from([byte.wrapping_add(1); 32]),
-            variant: ResponseVariant::Default,
-        }
+    fn test_key(byte: u8) -> TraceFlightKey {
+        TraceFlightKey::new(
+            CachedResource::DebugTraceTransaction(B256::from([byte.wrapping_add(1); 32])),
+            B256::from([byte; 32]),
+            ResponseVariant::Default,
+        )
     }
 
-    fn json(value: serde_json::Value) -> TxTraceOutcome {
+    fn json(value: serde_json::Value) -> TraceOutcome {
         Ok(RawJson::try_new(&value).unwrap())
     }
 
     /// Spawns the initiating caller for `key` running `trace`, returning once the flight
     /// exists, together with the flight's shared cancellation token.
     async fn spawn_initiator<Fut>(
-        sf: &TxTraceSingleFlight,
-        key: TxTraceFlightKey,
+        sf: &TraceSingleFlight,
+        key: TraceFlightKey,
         trace: impl FnOnce(CancellationToken) -> Fut + Send + 'static,
     ) -> (JoinHandle<FlightReply>, CancellationToken)
     where
-        Fut: Future<Output = (TxTraceOutcome, u64)> + Send + 'static,
+        Fut: Future<Output = (TraceOutcome, u64)> + Send + 'static,
     {
         let (token_tx, token_rx) = oneshot::channel();
         let sf = sf.clone();
@@ -311,8 +309,8 @@ mod tests {
     /// Spawns a caller that must coalesce onto the running flight for `key`, returning once
     /// the flight counts `waiters` attached callers.
     async fn spawn_joiner(
-        sf: &TxTraceSingleFlight,
-        key: TxTraceFlightKey,
+        sf: &TraceSingleFlight,
+        key: TraceFlightKey,
         waiters: usize,
     ) -> JoinHandle<FlightReply> {
         let joiner = sf.clone();
@@ -327,7 +325,7 @@ mod tests {
     /// worker's CPU time exactly once across the coalesced group.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_callers_coalesce_onto_one_execution() {
-        let sf = TxTraceSingleFlight::default();
+        let sf = TraceSingleFlight::default();
         let key = test_key(1);
         let (gate_tx, gate_rx) = oneshot::channel::<()>();
         let (t1, _) = spawn_initiator(&sf, key, move |_| async move {
@@ -350,7 +348,7 @@ mod tests {
     /// execution; the remaining waiter receives both the completed trace and its CPU time.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropping_initiator_does_not_cancel_while_second_waiter_is_active() {
-        let sf = TxTraceSingleFlight::default();
+        let sf = TraceSingleFlight::default();
         let key = test_key(2);
         let (gate_tx, gate_rx) = oneshot::channel::<()>();
         let (t1, _) = spawn_initiator(&sf, key, move |cancel| async move {
@@ -376,7 +374,7 @@ mod tests {
     /// subsequent request starts fresh; dropping any earlier waiter does not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropping_last_waiter_cancels_shared_execution() {
-        let sf = TxTraceSingleFlight::default();
+        let sf = TraceSingleFlight::default();
         let key = test_key(3);
         let (t1, cancel) = spawn_initiator(&sf, key, |cancel| async move {
             cancel.cancelled().await;
@@ -401,7 +399,7 @@ mod tests {
     /// error paths do not lose off-thread CPU attribution.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn error_outcome_still_returns_worker_cpu() {
-        let sf = TxTraceSingleFlight::default();
+        let sf = TraceSingleFlight::default();
         let abort = TraceAbort::CallFrameLimit { limit: 10 };
         let expected = abort.clone();
         let reply = sf
