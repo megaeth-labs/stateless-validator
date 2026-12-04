@@ -407,31 +407,39 @@ impl RpcContext {
         }
     }
 
-    /// Packages `trace` over `data` as a blocking-pool job that also records EVM metrics,
-    /// re-checks cancellation and the deadline, and serializes under `--max-response-size`.
-    fn trace_job<T: serde::Serialize>(
+    /// Dispatches a blocking trace job either through [`Self::shared_trace`] (when cacheable) or
+    /// directly onto [`TracePool`] for a single caller.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_trace_job(
         &self,
         method: &'static str,
-        data: Arc<BlockData>,
-        trace: impl FnOnce(&ChainSpec, &BlockData, TraceExecutionContext) -> Result<T, TraceError>
-        + Send
-        + 'static,
-    ) -> impl FnOnce(TraceExecutionContext) -> Result<RawJson, TraceError> + Send + 'static {
-        let chain_spec = Arc::clone(&self.chain_spec);
-        let max_response_size = self.max_response_size;
-        move |exec_ctx| {
-            compute_trace(&data, method, max_response_size, exec_ctx, |ctx| {
-                trace(&chain_spec, &data, ctx)
-            })
+        block_hash: B256,
+        flight_key: Option<TraceFlightKey>,
+        permit: Option<ExecutionPermit>,
+        start: Instant,
+        requested_timeout: Option<Duration>,
+        job: impl FnOnce(TraceExecutionContext) -> Result<RawJson, TraceError> + Send + 'static,
+    ) -> RpcResult<RawJson> {
+        match flight_key {
+            Some(key) => {
+                self.shared_trace(method, key, permit, start, requested_timeout, job).await
+            }
+            None => self
+                .trace_pool
+                .run(permit, start, requested_timeout, job)
+                .await
+                .map_err(|e| self.trace_failure_to_rpc_err(method, &block_hash, e)),
         }
     }
 
-    /// Runs `trace` over `data` on [`TracePool`] for a single caller; `permit` stays owned by
-    /// the blocking task until it exits.
-    async fn run_trace<T: serde::Serialize>(
+    /// Runs a single-transaction trace over `data` on [`TracePool`], coalescing through
+    /// [`TraceSingleFlight`] when `flight_key` is `Some`.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_tx_trace<T: serde::Serialize>(
         &self,
         method: &'static str,
         data: Arc<BlockData>,
+        flight_key: Option<TraceFlightKey>,
         permit: Option<ExecutionPermit>,
         start: Instant,
         requested_timeout: Option<Duration>,
@@ -440,11 +448,23 @@ impl RpcContext {
         + 'static,
     ) -> RpcResult<RawJson> {
         let block_hash = data.block.header.hash;
-        let job = self.trace_job(method, data, trace);
-        self.trace_pool
-            .run(permit, start, requested_timeout, job)
-            .await
-            .map_err(|e| self.trace_failure_to_rpc_err(method, &block_hash, e))
+        let chain_spec = Arc::clone(&self.chain_spec);
+        let max_response_size = self.max_response_size;
+        let job = move |exec_ctx| {
+            compute_tx_trace(method, max_response_size, exec_ctx, |ctx| {
+                trace(&chain_spec, &data, ctx)
+            })
+        };
+        self.dispatch_trace_job(
+            method,
+            block_hash,
+            flight_key,
+            permit,
+            start,
+            requested_timeout,
+            job,
+        )
+        .await
     }
 
     /// Runs a block-level trace on [`TracePool`], streaming each element directly into a
@@ -484,17 +504,17 @@ impl RpcContext {
                 |ctx, emit| trace(&chain_spec, &data, ctx, emit),
             )
         };
-        match variant {
-            Some(variant) => {
-                let key = TraceFlightKey::new(resource, block_hash, variant);
-                self.shared_trace(method, key, permit, start, requested_timeout, job).await
-            }
-            None => self
-                .trace_pool
-                .run(permit, start, requested_timeout, job)
-                .await
-                .map_err(|e| self.trace_failure_to_rpc_err(method, &block_hash, e)),
-        }
+        let flight_key = variant.map(|v| TraceFlightKey::new(resource, block_hash, v));
+        self.dispatch_trace_job(
+            method,
+            block_hash,
+            flight_key,
+            permit,
+            start,
+            requested_timeout,
+            job,
+        )
+        .await
     }
 
     /// Runs a cacheable trace job through [`TraceSingleFlight`], so concurrent callers share
@@ -679,15 +699,10 @@ fn data_provider_failure(
 }
 
 // Trace Computation Helpers
-/// Runs a trace executor closure on a blocking worker and wraps the scaffolding shared by
-/// every handler: EVM timing + metrics, a runtime (cancel/deadline) check before
-/// serialization, the single bounded JSON serialization (straight from the trace output
-/// into [`RawJson`] bytes — the tree is never rebuilt as a `serde_json::Value`), the
-/// response-size metric, and the block-level slow-stage warning. Returns the typed [`TraceError`]
-/// so the caller can key cache hygiene off its data-vs-request discriminant before rendering
-/// an RPC error.
-fn compute_trace<T: serde::Serialize>(
-    data: &BlockData,
+/// Runs a single-transaction trace closure on a blocking worker, recording EVM timing + metrics,
+/// re-checking cancellation and deadline before serialization, and serializing straight into
+/// [`RawJson`] under `--max-response-size`.
+fn compute_tx_trace<T: serde::Serialize>(
     method_name: &'static str,
     max_response_size: usize,
     exec_ctx: TraceExecutionContext,
@@ -695,35 +710,11 @@ fn compute_trace<T: serde::Serialize>(
 ) -> Result<RawJson, TraceError> {
     let start = Instant::now();
     let results = run(exec_ctx.clone())?;
-
-    let trace_ms = start.elapsed().as_millis();
-    let single_tx =
-        matches!(method_name, METHOD_DEBUG_TRACE_TRANSACTION | METHOD_TRACE_TRANSACTION);
-    let tx_count = if single_tx { 1 } else { data.block.transactions.len() };
-    EvmExecutionMetrics::new_for_method(method_name)
-        .record(start.elapsed().as_secs_f64(), tx_count);
+    EvmExecutionMetrics::new_for_method(method_name).record(start.elapsed().as_secs_f64(), 1);
 
     exec_ctx.check_runtime()?;
     let json = serialize_bounded(&results, method_name, max_response_size, &exec_ctx)?;
-
-    let serialize_ms = start.elapsed().as_millis() - trace_ms;
-    let response_size = json.byte_len();
-    ResponseSizeMetrics::new_for_method(method_name).record(response_size);
-
-    if !single_tx &&
-        (trace_ms >= SLOW_STAGE_THRESHOLD_MS || serialize_ms >= SLOW_STAGE_THRESHOLD_MS)
-    {
-        warn!(
-            method = method_name,
-            block_number = data.block.header.number,
-            tx_count,
-            trace_ms = trace_ms as u64,
-            serialize_ms = serialize_ms as u64,
-            response_size_kb = response_size / 1024,
-            "block trace slow stages detected"
-        );
-    }
-
+    ResponseSizeMetrics::new_for_method(method_name).record(json.byte_len());
     Ok(json)
 }
 
@@ -895,15 +886,21 @@ fn serialize_bounded<T: serde::Serialize>(
 }
 
 /// Records metrics and logs for a completed request.
-fn record_request_completion(method_name: &'static str, block_num: u64, start: Instant) {
-    let total_ms = start.elapsed().as_secs_f64() * 1000.0;
-    metrics::record_rpc_request(method_name, total_ms / 1000.0);
+fn record_request_completion(
+    method_name: &'static str,
+    block_num: u64,
+    tx_hash: Option<B256>,
+    start: Instant,
+) {
+    let elapsed = start.elapsed();
+    metrics::record_rpc_request(method_name, elapsed.as_secs_f64());
 
-    if start.elapsed() > SLOW_REQUEST_THRESHOLD {
+    if elapsed > SLOW_REQUEST_THRESHOLD {
         warn!(
             method = method_name,
+            tx_hash = ?tx_hash,
             block_number = block_num,
-            elapsed_ms = total_ms as u64,
+            elapsed_ms = elapsed.as_millis() as u64,
             threshold_ms = SLOW_REQUEST_THRESHOLD.as_millis() as u64,
             "RPC request exceeded threshold"
         );
@@ -967,7 +964,7 @@ impl DebugTraceRpcServer for RpcContext {
             )
             .await?;
 
-        record_request_completion(METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER, block_num, start);
+        record_request_completion(METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER, block_num, None, start);
 
         Ok(result)
     }
@@ -1052,7 +1049,7 @@ impl DebugTraceRpcServer for RpcContext {
             )
             .await?;
 
-        record_request_completion(METHOD_DEBUG_TRACE_BLOCK_BY_HASH, block_num, start);
+        record_request_completion(METHOD_DEBUG_TRACE_BLOCK_BY_HASH, block_num, None, start);
 
         Ok(result)
     }
@@ -1119,62 +1116,33 @@ impl DebugTraceRpcServer for RpcContext {
         };
         let block_num = data.block.header.number;
         let block_hash = data.block.header.hash;
-        let trace = move |spec: &ChainSpec, data: &BlockData, ctx| {
-            trace_transaction(
-                spec,
-                &data.block,
-                tx_index,
-                tx_hash,
-                &data.witness,
-                &data.contracts,
-                opts,
-                ctx,
+        let flight_key = variant.map(|v| {
+            TraceFlightKey::new(CachedResource::DebugTraceTransaction(tx_hash), block_hash, v)
+        });
+        let json = self
+            .run_tx_trace(
+                METHOD_DEBUG_TRACE_TRANSACTION,
+                data,
+                flight_key,
+                permit,
+                start,
+                requested_timeout,
+                move |spec, data, ctx| {
+                    trace_transaction(
+                        spec,
+                        &data.block,
+                        tx_index,
+                        tx_hash,
+                        &data.witness,
+                        &data.contracts,
+                        opts,
+                        ctx,
+                    )
+                },
             )
-        };
-        let json = match variant {
-            Some(variant) => {
-                let key = TraceFlightKey::new(
-                    CachedResource::DebugTraceTransaction(tx_hash),
-                    block_hash,
-                    variant,
-                );
-                let job = self.trace_job(METHOD_DEBUG_TRACE_TRANSACTION, data, trace);
-                self.shared_trace(
-                    METHOD_DEBUG_TRACE_TRANSACTION,
-                    key,
-                    permit,
-                    start,
-                    requested_timeout,
-                    job,
-                )
-                .await?
-            }
-            None => {
-                self.run_trace(
-                    METHOD_DEBUG_TRACE_TRANSACTION,
-                    data,
-                    permit,
-                    start,
-                    requested_timeout,
-                    trace,
-                )
-                .await?
-            }
-        };
+            .await?;
 
-        let elapsed = start.elapsed();
-        metrics::record_rpc_request(METHOD_DEBUG_TRACE_TRANSACTION, elapsed.as_secs_f64());
-
-        if elapsed > SLOW_REQUEST_THRESHOLD {
-            warn!(
-                method = METHOD_DEBUG_TRACE_TRANSACTION,
-                tx_hash = %tx_hash,
-                block_number = block_num,
-                elapsed_ms = elapsed.as_millis() as u64,
-                threshold_ms = SLOW_REQUEST_THRESHOLD.as_millis() as u64,
-                "RPC request exceeded threshold"
-            );
-        }
+        record_request_completion(METHOD_DEBUG_TRACE_TRANSACTION, block_num, Some(tx_hash), start);
 
         Ok(json)
     }
@@ -1264,7 +1232,7 @@ impl TraceRpcServer for RpcContext {
             )
             .await?;
 
-        record_request_completion(METHOD_TRACE_BLOCK, block_num, start);
+        record_request_completion(METHOD_TRACE_BLOCK, block_num, None, start);
 
         Ok(result)
     }
@@ -1321,9 +1289,10 @@ impl TraceRpcServer for RpcContext {
 
         let block_num = data.block.header.number;
         let json = self
-            .run_trace(
+            .run_tx_trace(
                 METHOD_TRACE_TRANSACTION,
                 data,
+                None,
                 permit,
                 start,
                 None,
@@ -1341,19 +1310,7 @@ impl TraceRpcServer for RpcContext {
             )
             .await?;
 
-        let elapsed = start.elapsed();
-        metrics::record_rpc_request(METHOD_TRACE_TRANSACTION, elapsed.as_secs_f64());
-
-        if elapsed > SLOW_REQUEST_THRESHOLD {
-            warn!(
-                method = METHOD_TRACE_TRANSACTION,
-                tx_hash = %tx_hash,
-                block_number = block_num,
-                elapsed_ms = elapsed.as_millis() as u64,
-                threshold_ms = SLOW_REQUEST_THRESHOLD.as_millis() as u64,
-                "RPC request exceeded threshold"
-            );
-        }
+        record_request_completion(METHOD_TRACE_TRANSACTION, block_num, Some(tx_hash), start);
 
         Ok(json)
     }

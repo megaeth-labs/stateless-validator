@@ -147,17 +147,8 @@ mod tests {
         assert_eq!(decoded, *BODY);
     }
 
-    #[tokio::test]
-    async fn small_response_stays_identity() {
-        let small = Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"result":null}"#);
-        assert!(small.len() < MIN_COMPRESS_SIZE as usize);
-        let (headers, body) = run(true, Some("gzip, zstd"), small.clone()).await;
-        assert!(headers.get(CONTENT_ENCODING).is_none());
-        assert_eq!(body, small);
-    }
-
     /// `SizeAbove` compresses at `size >= MIN_COMPRESS_SIZE`: exactly the threshold
-    /// compresses, one byte less stays identity.
+    /// compresses, one byte less stays identity even when both gzip and zstd are offered.
     #[tokio::test]
     async fn threshold_boundary_is_exact() {
         let at = Bytes::from(vec![b'a'; MIN_COMPRESS_SIZE as usize]);
@@ -165,7 +156,7 @@ mod tests {
         assert_eq!(headers.get(CONTENT_ENCODING).unwrap(), "gzip");
 
         let below = Bytes::from(vec![b'a'; MIN_COMPRESS_SIZE as usize - 1]);
-        let (headers, body) = run(true, Some("gzip"), below.clone()).await;
+        let (headers, body) = run(true, Some("gzip, zstd"), below.clone()).await;
         assert!(headers.get(CONTENT_ENCODING).is_none());
         assert_eq!(body, below);
     }

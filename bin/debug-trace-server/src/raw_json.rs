@@ -45,9 +45,13 @@ impl<F, A> BoundedJsonWriter<F, A>
 where
     F: FnMut() -> Result<(), A>,
 {
-    fn new(limit: usize, reported_limit: usize, check: F) -> Self {
+    fn new(limit: usize, reported_limit: usize, opening: Option<u8>, check: F) -> Self {
+        let mut buf = Vec::new();
+        if let Some(byte) = opening {
+            buf.push(byte);
+        }
         Self {
-            buf: Vec::new(),
+            buf,
             limit,
             reported_limit,
             next_check_at: RUNTIME_CHECK_INTERVAL_BYTES,
@@ -57,42 +61,30 @@ where
         }
     }
 
-    fn classify_serde_error(&mut self, err: serde_json::Error) -> RawJsonError<A> {
+    fn classify_abort_or_limit(&mut self) -> Option<RawJsonError<A>> {
         if let Some(abort) = self.abort.take() {
-            RawJsonError::Aborted(abort)
+            Some(RawJsonError::Aborted(abort))
         } else if self.limit_exceeded {
-            RawJsonError::TooLarge { limit: self.reported_limit }
+            Some(RawJsonError::TooLarge { limit: self.reported_limit })
         } else {
-            RawJsonError::Serialize(err)
+            None
         }
+    }
+
+    fn classify_serde_error(&mut self, err: serde_json::Error) -> RawJsonError<A> {
+        self.classify_abort_or_limit().unwrap_or(RawJsonError::Serialize(err))
     }
 
     fn classify_io_error(&mut self, err: io::Error) -> RawJsonError<A> {
-        if let Some(abort) = self.abort.take() {
-            RawJsonError::Aborted(abort)
-        } else if self.limit_exceeded {
-            RawJsonError::TooLarge { limit: self.reported_limit }
-        } else {
-            RawJsonError::Serialize(serde_json::Error::io(err))
+        self.classify_abort_or_limit()
+            .unwrap_or_else(|| RawJsonError::Serialize(serde_json::Error::io(err)))
+    }
+
+    fn finish(mut self, closing: Option<u8>) -> Result<RawJson, RawJsonError<A>> {
+        (self.check)().map_err(RawJsonError::Aborted)?;
+        if let Some(byte) = closing {
+            self.buf.push(byte);
         }
-    }
-
-    fn push_byte(&mut self, byte: u8) {
-        self.buf.push(byte);
-    }
-
-    fn finish(mut self) -> Result<RawJson, RawJsonError<A>> {
-        (self.check)().map_err(RawJsonError::Aborted)?;
-        self.into_raw_json()
-    }
-
-    fn finish_with_byte(mut self, byte: u8) -> Result<RawJson, RawJsonError<A>> {
-        (self.check)().map_err(RawJsonError::Aborted)?;
-        self.buf.push(byte);
-        self.into_raw_json()
-    }
-
-    fn into_raw_json(mut self) -> Result<RawJson, RawJsonError<A>> {
         let json = String::from_utf8(self.buf)
             .map_err(|e| serde_json::Error::io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
         (self.check)().map_err(RawJsonError::Aborted)?;
@@ -154,8 +146,7 @@ where
         }
         // Reserve one byte for the closing `]` so `push` aborts immediately as soon as an
         // element leaves no room to close the array.
-        let mut writer = BoundedJsonWriter::new(max_bytes - 1, max_bytes, check);
-        writer.push_byte(b'[');
+        let writer = BoundedJsonWriter::new(max_bytes - 1, max_bytes, Some(b'['), check);
         Ok(Self { writer, elements: 0 })
     }
 
@@ -174,7 +165,7 @@ where
 
     /// Closes the JSON array with `]` and returns the validated [`RawJson`].
     pub fn finish(self) -> Result<RawJson, RawJsonError<A>> {
-        self.writer.finish_with_byte(b']')
+        self.writer.finish(Some(b']'))
     }
 }
 
@@ -220,10 +211,10 @@ impl RawJson {
         T: serde::Serialize + ?Sized,
         F: FnMut() -> Result<(), A>,
     {
-        let mut writer = BoundedJsonWriter::new(max_bytes, max_bytes, check);
+        let mut writer = BoundedJsonWriter::new(max_bytes, max_bytes, None, check);
         serde_json::to_writer(&mut writer, value)
             .map_err(|err| writer.classify_serde_error(err))?;
-        writer.finish()
+        writer.finish(None)
     }
 
     /// The serialized length in bytes.

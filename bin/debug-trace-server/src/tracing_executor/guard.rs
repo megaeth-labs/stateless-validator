@@ -420,20 +420,43 @@ impl<I> GuardInspector<I> {
         self.active = true;
     }
 
-    /// Runs a frame-building closure with shared access to the wrapped inspector and this guard's
-    /// runtime bounds context, keeping `inner` and `ctx` encapsulated inside the guard.
-    pub(super) fn build_with<T>(&self, build: impl FnOnce(&I, &TraceExecutionContext) -> T) -> T {
-        build(&self.inner, &self.ctx)
+    /// Checks runtime bounds, runs `build` with shared access to the wrapped inspector and
+    /// bounds context, and re-checks runtime bounds before returning so an expired trace never
+    /// wastes time building or returns `Ok`.
+    pub(super) fn build_with<T, E: From<TraceAbort>>(
+        &self,
+        build: impl FnOnce(&I, &TraceExecutionContext) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.ctx.check_runtime()?;
+        let out = build(&self.inner, &self.ctx)?;
+        self.ctx.check_runtime()?;
+        Ok(out)
     }
 
-    /// Runs a frame-building closure with mutable access to the wrapped inspector (e.g. to set
-    /// transaction gas limits before extracting frames) and shared access to the runtime bounds
-    /// context.
-    pub(super) fn build_with_mut<T>(
+    /// Checks runtime bounds, runs `build` with mutable access to the wrapped inspector, and
+    /// re-checks runtime bounds before returning.
+    pub(super) fn build_with_mut<T, E: From<TraceAbort>>(
         &mut self,
-        build: impl FnOnce(&mut I, &TraceExecutionContext) -> T,
-    ) -> T {
-        build(&mut self.inner, &self.ctx)
+        build: impl FnOnce(&mut I, &TraceExecutionContext) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.checkpoint()?;
+        let out = build(&mut self.inner, &self.ctx)?;
+        self.checkpoint()?;
+        Ok(out)
+    }
+
+    /// Checks runtime bounds, swaps out the wrapped inspector for `next`, runs `build` on the
+    /// taken inspector, and re-checks runtime bounds before returning.
+    pub(super) fn build_with_taken<T>(
+        &mut self,
+        next: I,
+        build: impl FnOnce(I) -> T,
+    ) -> Result<T, TraceAbort> {
+        self.checkpoint()?;
+        let taken = self.replace_inner(next);
+        let out = build(taken);
+        self.checkpoint()?;
+        Ok(out)
     }
 
     /// Replaces the inner inspector between transactions in a block trace, resetting the
@@ -735,5 +758,69 @@ mod tests {
         let now = Instant::now();
         let deadline = safe_deadline(now, Duration::MAX);
         assert!(deadline > now, "overflow fallback must remain in the future");
+    }
+
+    /// `build_with`, `build_with_mut`, and `build_with_taken` check runtime bounds both before
+    /// invoking the closure (skipping work when already expired/cancelled) and after it returns
+    /// (never returning `Ok` if bounds tripped mid-build).
+    #[test]
+    fn guard_build_methods_check_runtime_before_and_after() {
+        let cancelled = TraceExecutionContext::new(TraceLimits::default());
+        cancelled.cancel.cancel();
+        let expired = TraceExecutionContext {
+            limits: TraceLimits { timeout: Duration::from_millis(1), ..TraceLimits::default() },
+            deadline: Instant::now() - Duration::from_secs(1),
+            cancel: CancellationToken::new(),
+        };
+
+        // Pre-build rejection: closure must never execute.
+        for (ctx, is_cancel) in [(cancelled, true), (expired, false)] {
+            let mut guard = GuardInspector::new(0u32, ctx, None, true);
+            let check = |res: Result<u32, TraceAbort>| {
+                let err = res.expect_err("already-tripped guard must abort before building");
+                if is_cancel {
+                    assert_eq!(err, TraceAbort::Cancelled);
+                } else {
+                    assert!(matches!(err, TraceAbort::Timeout { .. }), "{err:?}");
+                }
+            };
+            check(guard.build_with(|_, _| panic!("build_with must not run")));
+            check(guard.build_with_mut(|_, _| panic!("build_with_mut must not run")));
+            check(guard.build_with_taken(1, |_| panic!("build_with_taken must not run")));
+        }
+
+        // Post-build rejection: tripping cancellation mid-build must still abort.
+        let ctx = TraceExecutionContext::new(TraceLimits::default());
+        let token = ctx.cancel.clone();
+        let guard = GuardInspector::new(0u32, ctx, None, true);
+        let err = guard
+            .build_with(|v, _| {
+                token.cancel();
+                Ok::<_, TraceAbort>(*v)
+            })
+            .expect_err("mid-build cancel must abort build_with");
+        assert_eq!(err, TraceAbort::Cancelled);
+
+        let ctx = TraceExecutionContext::new(TraceLimits::default());
+        let token = ctx.cancel.clone();
+        let mut guard = GuardInspector::new(0u32, ctx, None, true);
+        let err = guard
+            .build_with_mut(|v, _| {
+                token.cancel();
+                Ok::<_, TraceAbort>(*v)
+            })
+            .expect_err("mid-build cancel must abort build_with_mut");
+        assert_eq!(err, TraceAbort::Cancelled);
+
+        let ctx = TraceExecutionContext::new(TraceLimits::default());
+        let token = ctx.cancel.clone();
+        let mut guard = GuardInspector::new(0u32, ctx, None, true);
+        let err = guard
+            .build_with_taken(1, |v| {
+                token.cancel();
+                v
+            })
+            .expect_err("mid-build cancel must abort build_with_taken");
+        assert_eq!(err, TraceAbort::Cancelled);
     }
 }

@@ -909,24 +909,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn classify_all_builtins_distinct() {
-        let variants: Vec<_> = [
-            GethDebugBuiltInTracerType::CallTracer,
-            GethDebugBuiltInTracerType::PreStateTracer,
-            GethDebugBuiltInTracerType::FourByteTracer,
-            GethDebugBuiltInTracerType::NoopTracer,
-            GethDebugBuiltInTracerType::FlatCallTracer,
-        ]
-        .into_iter()
-        .map(|t| variant_of(&builtin_opts(t)))
-        .collect();
-        let unique: HashSet<_> = variants.iter().copied().collect();
-        assert_eq!(unique.len(), variants.len());
-    }
-
     /// The classification is the single source of truth: every label is registered for
-    /// metrics, and "cacheable" is exactly the complement of the bypass/invalid shapes.
+    /// metrics, every cacheable builtin produces a distinct [`ResponseVariant`], and
+    /// "cacheable" is exactly the complement of the bypass/invalid shapes.
     #[test]
     fn shape_label_matches_cacheability() {
         let bypass = ["struct_logger_config", "mux_tracer"];
@@ -952,22 +937,28 @@ mod tests {
             },
         ];
 
-        let mut seen = HashSet::new();
+        let mut seen_labels = HashSet::new();
+        let mut seen_variants = HashSet::new();
         for opts in &cases {
             let shape = RequestShape::classify(opts);
             let label = shape.label();
-            seen.insert(label);
+            seen_labels.insert(label);
             assert!(
                 crate::metrics::REQUEST_SHAPES.contains(&label),
                 "shape {label} must be pre-registered"
             );
+            let variant = shape.cache_variant();
             assert_eq!(
-                shape.cache_variant().is_some(),
+                variant.is_some(),
                 !bypass.contains(&label) && !unsupported.contains(&label),
                 "cacheability must match the shape classification for {label}"
             );
+            if let Some(v) = variant {
+                assert!(seen_variants.insert(v), "duplicate ResponseVariant for {label}");
+            }
         }
-        assert_eq!(seen.len(), cases.len(), "every case must map to a distinct label");
+        assert_eq!(seen_labels.len(), cases.len(), "every case must map to a distinct label");
+        assert_eq!(seen_variants.len(), 6, "default + 5 builtins must yield 6 distinct variants");
 
         // Malformed configs keep the tracer's own label but are neither cacheable nor bypass.
         let malformed =

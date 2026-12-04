@@ -1326,28 +1326,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_strip_timed_prefix_with_prefix() {
-        assert_eq!(
-            strip_timed_prefix("timed_debug_traceBlockByNumber"),
-            "debug_traceBlockByNumber"
-        );
-        assert_eq!(strip_timed_prefix("timed_trace_block"), "trace_block");
-    }
-
-    #[test]
-    fn test_strip_timed_prefix_without_prefix() {
+    fn strip_timed_prefix_and_resolve_method() {
         assert_eq!(strip_timed_prefix("debug_traceBlockByNumber"), "debug_traceBlockByNumber");
         assert_eq!(strip_timed_prefix("unknown_method"), "unknown_method");
-    }
-
-    #[test]
-    fn test_resolve_method_known() {
         assert_eq!(resolve_method("debug_traceBlockByNumber"), "debug_traceBlockByNumber");
         assert_eq!(resolve_method("trace_block"), "trace_block");
-    }
-
-    #[test]
-    fn test_resolve_method_unknown() {
         assert_eq!(resolve_method("nonexistent"), "unknown");
     }
 
@@ -1390,15 +1373,9 @@ mod tests {
     }
 
     #[test]
-    fn test_timed_aliases_consistency() {
-        for &(alias, _original) in TIMED_METHOD_ALIASES {
-            assert!(alias.starts_with(TIMED_PREFIX));
-        }
-    }
-
-    #[test]
     fn test_timed_aliases_match_originals() {
         for &(alias, original) in TIMED_METHOD_ALIASES {
+            assert!(alias.starts_with(TIMED_PREFIX));
             assert_eq!(strip_timed_prefix(alias), original);
         }
     }

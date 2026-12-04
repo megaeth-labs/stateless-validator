@@ -27,21 +27,6 @@ fn error_reason_labels_are_unique_and_complete() {
 }
 
 #[test]
-fn test_rpc_err() {
-    let err = rpc_err("test error".to_string());
-    assert_eq!(err.code(), -32000);
-    assert_eq!(err.message(), "test error");
-}
-
-#[test]
-fn test_rpc_err_with_long_message() {
-    let long_msg = "A".repeat(1000);
-    let err = rpc_err(long_msg.clone());
-    assert_eq!(err.code(), -32000);
-    assert_eq!(err.message(), long_msg);
-}
-
-#[test]
 fn test_slow_request_threshold() {
     assert_eq!(SLOW_REQUEST_THRESHOLD.as_secs(), 5);
 }
@@ -93,68 +78,25 @@ fn data_provider_error_to_rpc_error_code_mapping() {
     assert_eq!(err.message(), "internal error");
 }
 
-#[test]
-fn test_timed_alias_registration() {
-    // Create a module and register dummy methods matching the real method names,
-    // then register timed_ aliases the same way into_rpc_module does.
-    let mut module = jsonrpsee::server::RpcModule::new(());
-
-    // Register dummy methods for all known RPC methods
-    let methods = [
-        metrics::METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER,
-        metrics::METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
-        metrics::METHOD_DEBUG_TRACE_TRANSACTION,
-        metrics::METHOD_DEBUG_GET_CACHE_STATUS,
-        metrics::METHOD_TRACE_BLOCK,
-        metrics::METHOD_TRACE_TRANSACTION,
-    ];
-    for method in methods {
-        module
-            .register_method(method, |_, _, _| serde_json::Value::Null)
-            .expect("failed to register method");
-    }
-
-    // Register timed_ aliases
-    for &(alias, existing) in metrics::TIMED_METHOD_ALIASES {
-        module.register_alias(alias, existing).expect("failed to register alias");
-    }
-
-    let names: Vec<&str> = module.method_names().collect();
-
-    // Verify all original methods are present
-    for method in methods {
-        assert!(names.contains(&method), "Missing original method: {}", method);
-    }
-
-    // Verify all timed_ aliases are present
-    for &(alias, _) in metrics::TIMED_METHOD_ALIASES {
-        assert!(names.contains(&alias), "Missing timed alias: {}", alias);
-    }
-}
-
-/// A disabled cache (`None`) always reports a bypass, for both cacheable and
-/// non-cacheable variants.
-#[test]
-fn check_cache_disabled_returns_none() {
-    for variant in [Some(ResponseVariant::Default), None] {
-        let result = check_cache(
-            &None,
-            CachedResource::DebugTraceBlock,
-            B256::ZERO,
-            variant,
-            "test_method",
-            Instant::now(),
-        );
-        assert!(result.is_none());
-    }
-}
-
-/// A `None` variant (non-cacheable shape) bypasses the lookup entirely — no value and
-/// no hit/miss accounting, even when an entry exists under the same hash. A cacheable
-/// variant hits under the inserted hash and misses under any other — there is no
-/// number indirection left to go stale.
+/// Disabled cache (`None`) and non-cacheable shapes (`variant = None`) bypass lookup without
+/// touching hit/miss accounting; a cacheable variant hits under the inserted hash and misses
+/// under any other.
 #[test]
 fn check_cache_hit_miss_and_bypass() {
+    for variant in [Some(ResponseVariant::Default), None] {
+        assert!(
+            check_cache(
+                &None,
+                CachedResource::DebugTraceBlock,
+                B256::ZERO,
+                variant,
+                "m",
+                Instant::now()
+            )
+            .is_none()
+        );
+    }
+
     let h1 = B256::from([1u8; 32]);
     let h2 = B256::from([2u8; 32]);
     let inserted = RawJson::try_new(&serde_json::json!({"v": 1})).expect("serialize");
@@ -253,32 +195,21 @@ fn oversized_response_is_discarded() {
     assert!(msg.contains("lighter tracer"), "and what to do about it: {msg}");
 }
 
-/// An over-limit block trace is request-attributable, never data-attributable.
-///
-/// The discriminant matters: `TraceError::Data` drops the block from the block-data cache,
-/// and a client asking for too much output is no reason to evict a perfectly good block
-/// that other requests are about to want.
+/// The public module registers every method and `timed_` alias and never exposes `admin_`
+/// methods (the admin namespace lives on its own loopback listener).
 #[test]
-fn oversized_block_trace_is_request_attributable() {
-    let data = crate::data_provider::test_support::fixture_block_data();
-    let body = serde_json::json!({ "trace": "x".repeat(4096) });
-    let ctx = TraceExecutionContext::new(crate::tracing_executor::TraceLimits::default());
-    let err = compute_trace(&data, METHOD_TRACE_BLOCK, 16, ctx, |_ctx| Ok(body))
-        .expect_err("over the limit");
-    assert!(
-        matches!(err, TraceError::Request(_)),
-        "an oversized response must not evict the block that produced it"
-    );
-}
-
-/// The public module never learns an `admin_` method. This repository is public and this
-/// port faces customers; the admin namespace lives on its own loopback listener.
-#[test]
-fn public_module_registers_no_admin_methods() {
+fn public_module_registers_all_methods_and_no_admin_methods() {
     let module = test_context(None, None, ChainSpec::default())
         .into_rpc_module()
         .expect("the public module builds");
-    let admin: Vec<_> = module.method_names().filter(|name| name.starts_with("admin_")).collect();
+    let names: Vec<_> = module.method_names().collect();
+    for method in metrics::ALL_METHODS {
+        assert!(names.contains(method), "missing registered method: {method}");
+    }
+    for &(alias, _) in metrics::TIMED_METHOD_ALIASES {
+        assert!(names.contains(&alias), "missing registered timed alias: {alias}");
+    }
+    let admin: Vec<_> = names.iter().filter(|name| name.starts_with("admin_")).collect();
     assert!(admin.is_empty(), "admin methods must not reach the public port: {admin:?}");
 }
 
@@ -421,24 +352,30 @@ async fn entries_left_after_failed_trace(
 
 /// The eviction rule at `trace_failure_to_rpc_err`: a data-attributable failure (a
 /// witness that cannot replay the block) drops the cached block data, while a
-/// request-attributable one (an oversized response) must not.
-#[tokio::test]
+/// request-attributable failure (oversized response) or a bounded abort (call-frame limit)
+/// must not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trace_failure_evicts_block_data_only_for_data_errors() {
-    use stateless_test_utils::fixtures::TestFixtures;
+    use crate::server_db::test_support::empty_light_witness;
 
-    use crate::{
-        data_provider::test_support::fixture_block_data,
-        server_db::test_support::empty_light_witness,
-    };
-
-    let chain_spec = ChainSpec::from_genesis(
-        TestFixtures::synthetic_shared().load_genesis().expect("fixture genesis"),
-    );
+    let chain_spec = fixture_chain_spec();
 
     // Request-attributable: healthy cached data whose serialized trace exceeds max_response_size.
     let left =
         entries_left_after_failed_trace(chain_spec.clone(), fixture_block_data(), None, 16).await;
     assert_eq!(left, 1, "a request error must not evict");
+
+    // Bounded abort: healthy cached data hitting a tight call-frame limit must not evict.
+    let (synth_spec, wide_data) =
+        synthetic_block_with_bytecode(wide_calls_bytecode(100), 5_000_000);
+    let limits = TraceLimits { max_call_frames: 10, ..TraceLimits::default() };
+    let (ctx, wide_hash, wide_cache) = cached_block_context(synth_spec, wide_data, limits, None);
+    let err = ctx
+        .trace_block_by_hash(wide_hash, Some(call_tracer()))
+        .await
+        .expect_err("wide call tree must exceed tight call-frame limit");
+    assert!(err.message().contains("call frame limit"), "got: {}", err.message());
+    assert_eq!(wide_cache.stats().entry_count, 1, "limit abort must not evict block data");
 
     // Data-attributable: the same block cached with a witness that cannot replay it.
     let mut data = fixture_block_data();
@@ -486,58 +423,6 @@ fn insert_cache_skips_non_cacheable_variants() {
     assert_eq!(cache.as_ref().unwrap().len(), 1);
 }
 
-/// A type-malformed `tracerConfig` on a config-reading builtin maps to `-32602 invalid
-/// params` with the tracer's label and the serde error in the message; a valid config
-/// passes the gate and yields a cacheable variant.
-#[test]
-fn invalid_tracer_config_maps_to_invalid_params() {
-    let opts: GethDebugTracingOptions = serde_json::from_value(serde_json::json!({
-        "tracer": "callTracer",
-        "tracerConfig": {"onlyTopCall": "yes-please"},
-    }))
-    .unwrap();
-    let err = classify_and_gate("test_method", &opts).unwrap_err();
-    assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
-    assert!(
-        err.message().contains("invalid tracerConfig for call_tracer"),
-        "message: {}",
-        err.message(),
-    );
-
-    let opts: GethDebugTracingOptions = serde_json::from_value(serde_json::json!({
-        "tracer": "callTracer",
-        "tracerConfig": {"onlyTopCall": true},
-    }))
-    .unwrap();
-    assert!(classify_and_gate("test_method", &opts).unwrap().0.is_some());
-}
-
-#[test]
-fn unsupported_tracer_maps_to_invalid_params() {
-    let opts: GethDebugTracingOptions =
-        serde_json::from_value(serde_json::json!({"tracer": "erc7562Tracer"})).unwrap();
-    let err = classify_and_gate("test_method", &opts).unwrap_err();
-    assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
-    assert!(
-        err.message().contains("unsupported tracer: erc7562_tracer"),
-        "message: {}",
-        err.message(),
-    );
-}
-
-#[test]
-fn test_timed_alias_duplicate_rejected() {
-    // Registering the same alias twice should fail
-    let mut module = jsonrpsee::server::RpcModule::new(());
-    module.register_method(metrics::METHOD_TRACE_BLOCK, |_, _, _| serde_json::Value::Null).unwrap();
-    module.register_alias(metrics::TIMED_METHOD_TRACE_BLOCK, metrics::METHOD_TRACE_BLOCK).unwrap();
-
-    // Second registration of the same alias should error
-    let result =
-        module.register_alias(metrics::TIMED_METHOD_TRACE_BLOCK, metrics::METHOD_TRACE_BLOCK);
-    assert!(result.is_err(), "Duplicate alias registration should fail");
-}
-
 /// [`test_context`] with `data` pre-cached, traced on a single-worker [`TracePool`] under
 /// `limits`; returns the block hash and the block-data cache alongside.
 fn cached_block_context(
@@ -554,15 +439,15 @@ fn cached_block_context(
     (ctx, hash, block_cache)
 }
 
-/// [`cached_block_context`] whose upstream resolves the transaction at `tx_index` by hash,
-/// for end-to-end `debug_traceTransaction` tests; keep the returned server handle alive.
-async fn tx_trace_context(
+/// [`cached_block_context`] wired to a mock `eth_getTransactionByHash` returning `mock_tx`;
+/// keep the returned server handle alive.
+async fn mock_tx_lookup_context(
     chain_spec: ChainSpec,
     data: BlockData,
-    tx_index: usize,
+    mock_tx: op_alloy_rpc_types::Transaction,
     limits: TraceLimits,
     response_cache: Option<ResponseCache>,
-) -> (RpcContext, B256, jsonrpsee::server::ServerHandle) {
+) -> (RpcContext, jsonrpsee::server::ServerHandle) {
     use stateless_common::{RpcClient, RpcClientConfig};
     use stateless_test_utils::mock_rpc::serve;
 
@@ -570,13 +455,7 @@ async fn tx_trace_context(
         DEFAULT_WITNESS_TIMEOUT_SECS, WitnessFetchConfig, test_support::noop_contract_cache,
     };
 
-    let BlockTransactions::Full(ref txs) = data.block.transactions else {
-        panic!("expected full transactions");
-    };
-    let mut tx = txs[tx_index].clone();
-    tx.transaction_index = Some(tx_index as u64);
-    let tx_hash = tx.inner.tx_hash();
-    let (handle, url) = serve(tx, |module| {
+    let (handle, url) = serve(mock_tx, |module| {
         module
             .register_method("eth_getTransactionByHash", |_params, tx, _| {
                 Ok::<_, jsonrpsee::types::ErrorObjectOwned>(tx.clone())
@@ -599,6 +478,24 @@ async fn tx_trace_context(
         Duration::from_secs(5),
         1024,
     ));
+    (ctx, handle)
+}
+
+/// [`mock_tx_lookup_context`] resolving the transaction at `tx_index` in `data` by its real hash.
+async fn tx_trace_context(
+    chain_spec: ChainSpec,
+    data: BlockData,
+    tx_index: usize,
+    limits: TraceLimits,
+    response_cache: Option<ResponseCache>,
+) -> (RpcContext, B256, jsonrpsee::server::ServerHandle) {
+    let BlockTransactions::Full(ref txs) = data.block.transactions else {
+        panic!("expected full transactions");
+    };
+    let mut tx = txs[tx_index].clone();
+    tx.transaction_index = Some(tx_index as u64);
+    let tx_hash = tx.inner.tx_hash();
+    let (ctx, handle) = mock_tx_lookup_context(chain_spec, data, tx, limits, response_cache).await;
     (ctx, tx_hash, handle)
 }
 
@@ -664,22 +561,6 @@ async fn cached_and_async_handlers_stay_responsive_while_trace_slots_are_saturat
     tokio::time::timeout(Duration::from_secs(5), ctx.trace_pool.wait_idle())
         .await
         .expect("cancelled trace did not release its worker permit");
-}
-
-/// A bounded trace abort (e.g. call-frame limit) must NOT evict healthy block data from
-/// the block-data cache.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn trace_abort_does_not_evict_block_data_cache() {
-    let (chain_spec, data) = synthetic_block_with_bytecode(wide_calls_bytecode(100), 5_000_000);
-    let limits = TraceLimits { max_call_frames: 10, ..TraceLimits::default() };
-    let (ctx, hash, block_cache) = cached_block_context(chain_spec, data, limits, None);
-
-    let err = ctx
-        .trace_block_by_hash(hash, Some(call_tracer()))
-        .await
-        .expect_err("wide call tree must exceed tight call-frame limit");
-    assert!(err.message().contains("call frame limit"), "got: {}", err.message());
-    assert_eq!(block_cache.stats().entry_count, 1, "limit abort must not evict block data");
 }
 
 /// End-to-end `debug_traceTransaction`: the first call replays on the blocking pool and
@@ -758,19 +639,36 @@ async fn single_flight_trace_failure_preserves_off_thread_cpu_attribution() {
     );
 }
 
-/// Custom JS tracers and invalid `muxTracer` sub-tracers (JS sub-tracer keys, nested
-/// `muxTracer`, or unsupported sub-tracers) are rejected at the RPC boundary with `-32602`
-/// before any upstream fetch or blocking trace execution.
+/// Malformed builtin `tracerConfig`, unsupported tracers (`erc7562Tracer`, custom JS), and
+/// invalid `muxTracer` sub-tracers (JS keys, nested `muxTracer`, unsupported sub-tracers) are
+/// rejected at the RPC boundary with `-32602` before any upstream fetch or blocking execution.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn js_and_invalid_mux_tracers_are_rejected_before_fetch() {
+async fn invalid_and_unsupported_tracers_are_rejected_before_fetch() {
     let ctx = test_context(None, None, ChainSpec::default());
     let cases = [
-        serde_json::json!({"tracer": "{ result: function() { return {}; }, fault: function() {} }"}),
-        serde_json::json!({"tracer": "muxTracer", "tracerConfig": {"{fault: () => {}}": {}}}),
-        serde_json::json!({"tracer": "muxTracer", "tracerConfig": {"muxTracer": {"callTracer": {}}}}),
-        serde_json::json!({"tracer": "muxTracer", "tracerConfig": {"erc7562Tracer": {}}}),
+        (
+            serde_json::json!({"tracer": "callTracer", "tracerConfig": {"onlyTopCall": "yes-please"}}),
+            "invalid tracerConfig for call_tracer",
+        ),
+        (serde_json::json!({"tracer": "erc7562Tracer"}), "unsupported tracer: erc7562_tracer"),
+        (
+            serde_json::json!({"tracer": "{ result: function() { return {}; }, fault: function() {} }"}),
+            "unsupported tracer: js_tracer",
+        ),
+        (
+            serde_json::json!({"tracer": "muxTracer", "tracerConfig": {"{fault: () => {}}": {}}}),
+            "invalid tracerConfig for mux_tracer",
+        ),
+        (
+            serde_json::json!({"tracer": "muxTracer", "tracerConfig": {"muxTracer": {"callTracer": {}}}}),
+            "invalid tracerConfig for mux_tracer",
+        ),
+        (
+            serde_json::json!({"tracer": "muxTracer", "tracerConfig": {"erc7562Tracer": {}}}),
+            "invalid tracerConfig for mux_tracer",
+        ),
     ];
-    for raw in cases {
+    for (raw, expected) in cases {
         let opts: GethDebugTracingOptions = serde_json::from_value(raw.clone()).unwrap();
         // The upstream hangs, so only a pre-fetch rejection can answer within the bound.
         let started = Instant::now();
@@ -779,12 +677,7 @@ async fn js_and_invalid_mux_tracers_are_rejected_before_fetch() {
         assert!(started.elapsed() < Duration::from_secs(1), "{raw}: rejected after a fetch");
         for err in [by_hash.unwrap_err(), by_tx.unwrap_err()] {
             assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE, "{raw}");
-            assert!(
-                err.message().contains("unsupported tracer: js_tracer") ||
-                    err.message().contains("invalid tracerConfig for mux_tracer"),
-                "{raw}: {}",
-                err.message()
-            );
+            assert!(err.message().contains(expected), "{raw}: {}", err.message());
         }
     }
 }
@@ -861,47 +754,6 @@ fn multi_tx_fixture_block_data() -> BlockData {
     BlockData { block, witness, contracts }
 }
 
-/// Builds an `RpcContext` with `data` pre-cached and a custom mock `eth_getTransactionByHash`
-/// returning `mock_tx` for every lookup.
-async fn custom_tx_lookup_context(
-    data: BlockData,
-    mock_tx: op_alloy_rpc_types::Transaction,
-    response_cache: Option<ResponseCache>,
-) -> (RpcContext, jsonrpsee::server::ServerHandle) {
-    use stateless_common::{RpcClient, RpcClientConfig};
-    use stateless_test_utils::mock_rpc::serve;
-
-    use crate::data_provider::{
-        DEFAULT_WITNESS_TIMEOUT_SECS, WitnessFetchConfig, test_support::noop_contract_cache,
-    };
-
-    let (handle, url) = serve(mock_tx, |module| {
-        module
-            .register_method("eth_getTransactionByHash", |_params, tx, _| {
-                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(tx.clone())
-            })
-            .unwrap();
-    })
-    .await;
-
-    let (mut ctx, _, block_cache) =
-        cached_block_context(fixture_chain_spec(), data, TraceLimits::default(), response_cache);
-    let rpc_client = Arc::new(
-        RpcClient::new_with_config(&[&url], &[&url], RpcClientConfig::trace_server(), None)
-            .unwrap(),
-    );
-    ctx.data_provider = Arc::new(DataProvider::new(
-        rpc_client,
-        None,
-        Some(block_cache),
-        noop_contract_cache(),
-        WitnessFetchConfig::with_defaults(DEFAULT_WITNESS_TIMEOUT_SECS),
-        Duration::from_secs(5),
-        1024,
-    ));
-    (ctx, handle)
-}
-
 /// When upstream reports a wrong `tx_index` within the right block, both `debug_traceTransaction`
 /// and Parity `trace_transaction` verify the transaction hash, recover the real index, and trace
 /// the requested transaction.
@@ -942,8 +794,14 @@ async fn shifted_tx_index_recovers_and_traces_requested_transaction() {
     let mut shifted_tx = txs[1].clone();
     shifted_tx.transaction_index = Some(0);
     let response_cache = ResponseCache::new(ResponseCacheConfig::new(1_000_000, 100));
-    let (ctx, _server) =
-        custom_tx_lookup_context(data, shifted_tx, Some(response_cache.clone())).await;
+    let (ctx, _server) = mock_tx_lookup_context(
+        fixture_chain_spec(),
+        data,
+        shifted_tx,
+        TraceLimits::default(),
+        Some(response_cache.clone()),
+    )
+    .await;
 
     let geth_res = ctx
         .trace_transaction(tx1_hash, Some(call_tracer()))
@@ -973,8 +831,14 @@ async fn mismatched_block_tx_location_errors_without_caching() {
     let missing_tx_hash = B256::from([0xdd; 32]);
 
     let response_cache = ResponseCache::new(ResponseCacheConfig::new(1_000_000, 100));
-    let (ctx, _server) =
-        custom_tx_lookup_context(data, wrong_loc_tx, Some(response_cache.clone())).await;
+    let (ctx, _server) = mock_tx_lookup_context(
+        fixture_chain_spec(),
+        data,
+        wrong_loc_tx,
+        TraceLimits::default(),
+        Some(response_cache.clone()),
+    )
+    .await;
 
     let geth_err = ctx
         .trace_transaction(missing_tx_hash, Some(call_tracer()))
@@ -1070,24 +934,18 @@ fn serialization_runtime_abort_maps_to_trace_abort() {
     );
 }
 
-/// A short client `timeout` bounds slow pre-trace lookups (`eth_getTransactionByHash`) and slow
-/// shared block fetches, returning `TraceTimeout` promptly and releasing admission permits
-/// cleanly while concurrent normal-timeout callers on the same in-flight fetch still succeed.
+/// A short client `timeout` bounds slow pre-trace lookups (`eth_getTransactionByHash`),
+/// returning `TraceTimeout` promptly instead of waiting for the full upstream fetch budget.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn client_timeout_bounds_pre_trace_prelude_without_disrupting_shared_fetch() {
-    use std::sync::atomic::AtomicUsize;
-
+async fn client_timeout_bounds_slow_tx_lookup_prelude() {
     use stateless_common::{RpcClient, RpcClientConfig};
     use stateless_db::ContractCache;
     use stateless_test_utils::mock_rpc::serve;
 
     use crate::data_provider::{
         DEFAULT_WITNESS_TIMEOUT_SECS, NoopContractStore, WitnessFetchConfig,
-        test_support::{delayed_witness_rpc, fixture_wire},
     };
 
-    // 1. Slow `eth_getTransactionByHash` respects client's short timeout on
-    //    `debug_traceTransaction`.
     let (slow_tx_server, slow_tx_url) = serve((), |module| {
         module
             .register_async_method("eth_getTransactionByHash", |_params, _ctx, _| async move {
@@ -1119,100 +977,13 @@ async fn client_timeout_bounds_pre_trace_prelude_without_disrupting_shared_fetch
     let short_opts = GethDebugTracingOptions { timeout: Some("50ms".to_string()), ..call_tracer() };
     let started = Instant::now();
     let err = tx_ctx
-        .trace_transaction(B256::from([0x44; 32]), Some(short_opts.clone()))
+        .trace_transaction(B256::from([0x44; 32]), Some(short_opts))
         .await
         .expect_err("short timeout must abort slow tx lookup");
     assert_eq!(err.code(), ERROR_CODE_INTERNAL);
     assert!(err.message().contains("timed out after 50ms"), "got: {}", err.message());
     assert!(started.elapsed() < Duration::from_secs(1), "elapsed {:?}", started.elapsed());
     drop(slow_tx_server);
-
-    // 2. Slow shared block fetch: short-timeout caller fails with `TraceTimeout` (not `-32013`),
-    //    drops its admission permit, and concurrent normal-timeout caller succeeds on the same
-    //    in-flight witness fetch.
-    let (_num, block_hash, wire, _lw) = fixture_wire();
-    let fixture = fixture_block_data();
-    let block_for_rpc = fixture.block.clone();
-    let header_for_rpc = fixture.block.header.clone();
-    let (block_server, block_url) = serve((block_for_rpc, header_for_rpc), |module| {
-        module
-            .register_method("eth_getHeaderByHash", |_p, (_, header), _| {
-                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(header.clone())
-            })
-            .unwrap();
-        module
-            .register_method("eth_getBlockByHash", |_p, (block, _), _| {
-                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(block.clone())
-            })
-            .unwrap();
-    })
-    .await;
-    let (witness_server, witness_url, witness_hits) =
-        delayed_witness_rpc(Duration::from_millis(250), wire).await;
-
-    let contract_cache = Arc::new(ContractCache::new(Arc::new(NoopContractStore)));
-    let contract_pairs: Vec<_> = fixture.contracts.into_iter().collect();
-    contract_cache.insert(&contract_pairs).expect("seed contract cache");
-
-    let rpc_client = Arc::new(
-        RpcClient::new_with_config(
-            &[&block_url],
-            &[&witness_url],
-            RpcClientConfig::trace_server(),
-            None,
-        )
-        .unwrap(),
-    );
-    let provider = Arc::new(DataProvider::new(
-        rpc_client,
-        None,
-        None,
-        contract_cache,
-        WitnessFetchConfig::with_defaults(DEFAULT_WITNESS_TIMEOUT_SECS),
-        Duration::from_secs(5),
-        1024,
-    ));
-    let limiter = AdmissionLimiter::new(2, 8, 2);
-    let trace_pool = TracePool::new(2, TraceLimits::default()).unwrap();
-    let ctx = RpcContext::new(
-        provider,
-        Arc::new(fixture_chain_spec()),
-        None,
-        Some(Arc::clone(&limiter)),
-        trace_pool,
-        usize::MAX,
-    );
-
-    let short_elapsed = Arc::new(AtomicUsize::new(0));
-    let short_elapsed_ref = Arc::clone(&short_elapsed);
-    let (short_res, normal_res) = tokio::join!(
-        async {
-            let t0 = Instant::now();
-            let res = ctx.trace_block_by_hash(block_hash, Some(short_opts)).await;
-            short_elapsed_ref.store(t0.elapsed().as_millis() as usize, Ordering::Relaxed);
-            res
-        },
-        ctx.trace_block_by_hash(block_hash, Some(call_tracer())),
-    );
-
-    let short_err = short_res.expect_err("short-timeout caller must fail promptly");
-    assert_eq!(short_err.code(), ERROR_CODE_INTERNAL, "must be TraceTimeout, not -32013");
-    assert!(short_err.message().contains("timed out after 50ms"), "got: {}", short_err.message());
-    assert!(
-        short_elapsed.load(Ordering::Relaxed) < 1000,
-        "short-timeout caller waited too long: {}ms",
-        short_elapsed.load(Ordering::Relaxed)
-    );
-    normal_res.expect("concurrent normal-timeout caller must succeed on shared block fetch");
-    assert_eq!(
-        witness_hits.load(Ordering::Relaxed),
-        1,
-        "both callers must share one in-flight witness fetch"
-    );
-    assert_eq!(limiter.executing(), 0, "all admission permits must be released cleanly");
-
-    drop(block_server);
-    drop(witness_server);
 }
 
 /// Helper spinning up a mock block + delayed witness server wired to an `RpcContext` with
@@ -1326,18 +1097,24 @@ async fn sole_short_timeout_caller_detaches_fetch_so_retry_hits_block_data_cache
     );
 }
 
-/// When the primary caller exits on a short timeout while another waiter is still active, the
-/// `in_flight` map entry stays intact so a third caller arriving *after* the primary left still
+/// When the primary caller exits on a short timeout while another waiter is still active, it
+/// fails promptly with `TraceTimeout` (not `-32013`), releases its admission permit, and leaves
+/// the `in_flight` map entry intact so a third caller arriving *after* the primary left still
 /// coalesces onto the same witness download instead of starting a duplicate fetch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn short_timeout_primary_does_not_evict_in_flight_entry_for_later_callers() {
     // Disable `block_data_cache` so this strictly exercises multi-waiter `in_flight` retention.
-    let (ctx, block_hash, witness_hits, _block_server, _witness_server) =
+    let (mut ctx, block_hash, witness_hits, _block_server, _witness_server) =
         delayed_block_fetch_context(Duration::from_millis(300), None).await;
+    let limiter = AdmissionLimiter::new(3, 8, 3);
+    ctx.admission = Some(Arc::clone(&limiter));
 
     let short_opts = GethDebugTracingOptions { timeout: Some("50ms".to_string()), ..call_tracer() };
     let (c1, c2, c3) = tokio::join!(
-        ctx.trace_block_by_hash(block_hash, Some(short_opts)),
+        async {
+            let t0 = Instant::now();
+            (ctx.trace_block_by_hash(block_hash, Some(short_opts)).await, t0.elapsed())
+        },
         async {
             tokio::time::sleep(Duration::from_millis(15)).await;
             ctx.trace_block_by_hash(block_hash, Some(call_tracer())).await
@@ -1349,8 +1126,11 @@ async fn short_timeout_primary_does_not_evict_in_flight_entry_for_later_callers(
         },
     );
 
-    let err = c1.expect_err("short-timeout primary must time out");
+    let (c1_res, c1_elapsed) = c1;
+    let err = c1_res.expect_err("short-timeout primary must time out");
+    assert_eq!(err.code(), ERROR_CODE_INTERNAL, "must be TraceTimeout, not -32013");
     assert!(err.message().contains("timed out after 50ms"), "got: {}", err.message());
+    assert!(c1_elapsed < Duration::from_secs(1), "short caller waited too long: {c1_elapsed:?}");
     c2.expect("second waiter must succeed");
     c3.expect("third waiter arriving after primary left must succeed");
     assert_eq!(
@@ -1358,6 +1138,7 @@ async fn short_timeout_primary_does_not_evict_in_flight_entry_for_later_callers(
         1,
         "all three callers must coalesce onto one witness fetch without re-downloading"
     );
+    assert_eq!(limiter.executing(), 0, "all admission permits must be released cleanly");
 }
 
 /// Rejecting a streaming block trace for exceeding `max_response_size` still records EVM
