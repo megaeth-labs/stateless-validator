@@ -72,6 +72,8 @@ impl RedbStore {
     }
 
     fn open(path: impl AsRef<Path>, policy: ChainPolicy) -> StoreResult<Self> {
+        // Canonical redb entry point shared by ValidatorDB and ServerDB.
+        #[allow(clippy::disallowed_methods)]
         let database = Database::create(path).store_err()?;
         let write_txn = database.begin_write().store_err()?;
         {

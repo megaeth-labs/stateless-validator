@@ -54,6 +54,8 @@ pub fn encode_witness_payload(
     salt_witness: &SaltWitness,
     withdrawal_witness: &MptWitness,
 ) -> Result<(usize, Vec<u8>), WitnessEncodingError> {
+    // Canonical RPC witness wire-format encoder (bincode-legacy).
+    #[allow(clippy::disallowed_methods)]
     let original_data = bincode::serde::encode_to_vec(
         (salt_witness, withdrawal_witness),
         bincode::config::legacy(),
@@ -88,6 +90,8 @@ fn decode_payload_as<T: serde::de::DeserializeOwned>(
     compressed: &[u8],
 ) -> Result<T, WitnessDecodingError> {
     let decompressed = zstd::decode_all(compressed)?;
+    // Canonical RPC witness wire-format decoder (bincode-legacy).
+    #[allow(clippy::disallowed_methods)]
     let (value, _) = bincode::serde::decode_from_slice(&decompressed, bincode::config::legacy())?;
     Ok(value)
 }
@@ -148,6 +152,7 @@ mod tests {
             .expect("compression should succeed");
         let decompressed =
             zstd::decode_all(compressed.as_slice()).expect("decompression should succeed");
+        #[allow(clippy::disallowed_methods)] // Verifies exact bincode-legacy wire format.
         let (decoded, _): ((SaltWitness, MptWitness), usize) =
             bincode::serde::decode_from_slice(&decompressed, bincode::config::legacy())
                 .expect("deserialization should succeed");
@@ -250,6 +255,7 @@ mod tests {
     /// (`bincode::config::standard`, varint) are not interchangeable: bytes written by one
     /// must not decode cleanly as the other.
     #[test]
+    #[allow(clippy::disallowed_methods)] // Directly locks legacy-vs-standard incompatibility.
     fn legacy_and_standard_bincode_layouts_are_incompatible() {
         let expected = first_fixture_witness();
         let legacy_bytes = bincode::serde::encode_to_vec(&expected, bincode::config::legacy())

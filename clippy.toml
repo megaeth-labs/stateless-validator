@@ -1,0 +1,36 @@
+# Workspace-wide disallowed methods and types enforced via `[workspace.lints.clippy]`
+# (`disallowed_methods = "deny"`, `disallowed_types = "deny"`).
+#
+# Each rule encodes an architectural invariant that used to live only in prose:
+# - RPC witnesses use `bincode::config::legacy()` (via `stateless_common::witness_encoding`),
+#   while local DB storage uses `bincode::config::standard()` (via `stateless_db::serialize`).
+#   The two formats are wire-incompatible and must not be constructed ad hoc (including via
+#   `bincode::config::Configuration::default()`).
+# - Persistent redb state must go through `stateless_db::RedbStore` (`ValidatorDB` / `ServerDB`)
+#   rather than opening ad-hoc database files directly or via `redb::Builder`; offline tools
+#   with standalone stores must opt out explicitly with a rationale.
+# - `std::path::Path::exists()` masks permission and I/O errors as missing files; inspect
+#   `fs::metadata` or `File::open` `io::ErrorKind::NotFound` instead.
+# - `tokio::sync::Notify::notify_waiters()` drops signals for tasks not yet parked in
+#   `.notified().await`, causing deterministic deadlocks in concurrent code and async tests.
+
+disallowed-methods = [
+    { path = "bincode::config::legacy", reason = "Use stateless_common::witness_encoding for RPC witness wire format (bincode-legacy); never mix with local DB bincode-standard" },
+    { path = "bincode::config::standard", reason = "Use stateless_db::serialize for local DB storage (bincode-standard); never mix with RPC witness bincode-legacy" },
+    { path = "redb::Database::create", reason = "Persistent state must go through stateless_db::RedbStore (ValidatorDB / ServerDB); do not open ad-hoc redb files" },
+    { path = "redb::Database::open", reason = "Persistent state must go through stateless_db::RedbStore (ValidatorDB / ServerDB); do not open ad-hoc redb files" },
+    { path = "redb::Database::builder", reason = "Persistent state must go through stateless_db::RedbStore (ValidatorDB / ServerDB); do not open ad-hoc redb files" },
+    { path = "redb::ReadOnlyDatabase::open", reason = "Do not open ad-hoc redb files; offline tools with standalone stores must opt out explicitly" },
+    { path = "redb::Builder::new", reason = "Persistent state must go through stateless_db::RedbStore (ValidatorDB / ServerDB); do not construct ad-hoc redb builders" },
+    { path = "redb::Builder::create", reason = "Persistent state must go through stateless_db::RedbStore (ValidatorDB / ServerDB); do not open ad-hoc redb files via Builder" },
+    { path = "redb::Builder::open", reason = "Persistent state must go through stateless_db::RedbStore (ValidatorDB / ServerDB); do not open ad-hoc redb files via Builder" },
+    { path = "redb::Builder::open_read_only", reason = "Do not open ad-hoc redb files via Builder; offline tools with standalone stores must opt out explicitly" },
+    { path = "redb::Builder::create_file", reason = "Persistent state must go through stateless_db::RedbStore (ValidatorDB / ServerDB); do not open ad-hoc redb files via Builder" },
+    { path = "redb::Builder::create_with_backend", reason = "Persistent state must go through stateless_db::RedbStore (ValidatorDB / ServerDB); do not open ad-hoc redb files via Builder" },
+    { path = "std::path::Path::exists", reason = "Path::exists() masks permission and I/O errors as missing files; inspect fs::metadata or File::open io::ErrorKind::NotFound instead" },
+    { path = "tokio::sync::Notify::notify_waiters", reason = "Notify::notify_waiters() drops signals for tasks not yet parked in .notified().await, causing deadlocks; use tokio_util::sync::CancellationToken or tokio::sync::watch for broadcast signaling instead" },
+]
+
+disallowed-types = [
+    { path = "bincode::config::Configuration", reason = "Do not construct or name bincode::config::Configuration directly (e.g. via Configuration::default()); use stateless_common::witness_encoding (legacy) or stateless_db::serialize (standard)" },
+]

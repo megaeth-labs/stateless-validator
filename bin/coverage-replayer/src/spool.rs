@@ -233,6 +233,7 @@ mod tests {
 
     /// All of `tmp/` goes; elsewhere only orphaned write temps, never the data beside them.
     #[test]
+    #[allow(clippy::disallowed_methods)] // Test asserts preserved spool/code files remain on disk.
     fn clear_leftovers_takes_scratch_and_orphaned_temps_only() {
         let dir = tempfile::tempdir().unwrap();
         let dirs = DataDir::new(dir.path());

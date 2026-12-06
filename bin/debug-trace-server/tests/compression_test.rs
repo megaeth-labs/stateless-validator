@@ -21,6 +21,8 @@
 //! `Accept-Encoding` and transparently decompress — so every client below opts out via
 //! `no_gzip()`/`no_brotli()` to keep the raw-byte assertions valid.
 
+#![allow(clippy::print_stdout)] // Manual --ignored integration suite prints human-readable reports.
+
 use std::{env, io::Read, time::Duration};
 
 use reqwest::{

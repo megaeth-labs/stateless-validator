@@ -347,9 +347,12 @@ pub async fn run(
     .await?;
 
     write_atomic(&retry_path, summary.failed_list().as_bytes())?;
-    println!("{}", summary.render());
-    println!("results: {}", results_path.display());
-    println!("retry list: {}", retry_path.display());
+    #[allow(clippy::print_stdout)] // CLI end-of-run summary intentionally prints to stdout.
+    {
+        println!("{}", summary.render());
+        println!("results: {}", results_path.display());
+        println!("retry list: {}", retry_path.display());
+    }
 
     ensure!(
         summary.failed.is_empty(),

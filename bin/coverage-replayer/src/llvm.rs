@@ -315,7 +315,10 @@ fn one_candidate(mut candidates: Vec<PathBuf>, what: &str) -> Result<PathBuf> {
 /// whatever `rustc` resolves to here → `$PATH`.
 fn find_tool(name: &str, cli_override: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = cli_override {
-        ensure!(p.exists(), "{name} override does not exist: {}", p.display());
+        // Offline CLI override existence check before invoking external LLVM binary.
+        #[allow(clippy::disallowed_methods)]
+        let exists = p.exists();
+        ensure!(exists, "{name} override does not exist: {}", p.display());
         return Ok(p.to_path_buf());
     }
 

@@ -114,6 +114,8 @@ impl TestFixtures {
                     parse_block_num_and_hash(stem).unwrap_or_else(|e| panic!("{path}: {e}"));
                 match ext {
                     "salt" => {
+                        // Fixture archives store upstream bincode-legacy SALT witnesses.
+                        #[allow(clippy::disallowed_methods)]
                         let (content, _): (WitnessFileContent, usize) =
                             bincode::serde::decode_from_slice(&bytes, bincode::config::legacy())
                                 .unwrap_or_else(|e| panic!("decode SaltWitness {path}: {e}"));
@@ -148,6 +150,8 @@ impl TestFixtures {
             .mpt_witness_bytes
             .get(hash)
             .unwrap_or_else(|| panic!("no MPT witness fixture for {hash}"));
+        // Fixture archives store upstream bincode-legacy MPT witnesses.
+        #[allow(clippy::disallowed_methods)]
         let (witness, _) = bincode::serde::decode_from_slice(bytes, bincode::config::legacy())
             .unwrap_or_else(|e| panic!("decode MPT witness for {hash}: {e}"));
         witness

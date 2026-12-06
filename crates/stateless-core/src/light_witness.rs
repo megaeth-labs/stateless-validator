@@ -357,6 +357,7 @@ mod tests {
     /// field actually works end-to-end. The adapter itself is covered by
     /// salt's own tests; this test just guards the integration.
     #[test]
+    #[allow(clippy::disallowed_methods)] // Tests bincode-standard round-trip of LightWitness.
     fn round_trip_through_bincode() {
         let mut levels: FxHashMap<BucketId, u8> = HashMap::with_hasher(FxBuildHasher);
         // Levels a prover can emit: 1 for a metadata bucket (id below 65,536) and
@@ -382,6 +383,7 @@ mod tests {
     /// stream to the last byte. This is the layout-congruence lock for the
     /// mirror types in [`from_salt_witness`].
     #[test]
+    #[allow(clippy::disallowed_methods)] // Tests layout congruence against bincode-legacy wire bytes.
     fn light_decodes_from_full_witness_bytes() {
         let fixtures = stateless_test_utils::fixtures::TestFixtures::mainnet_shared();
         assert!(!fixtures.salt_witnesses.is_empty(), "no fixture witnesses");
@@ -400,6 +402,7 @@ mod tests {
 
     /// The layout mirror is bincode-config-agnostic (varint vs fixint).
     #[test]
+    #[allow(clippy::disallowed_methods)] // Tests layout congruence under bincode-standard encoding.
     fn light_decode_is_config_agnostic() {
         let fixtures = stateless_test_utils::fixtures::TestFixtures::mainnet_shared();
         let witness = fixtures.salt_witnesses.values().next().unwrap();
@@ -415,6 +418,7 @@ mod tests {
     /// whose commitments are not valid curve points fails the full decode but
     /// light-decodes fine.
     #[test]
+    #[allow(clippy::disallowed_methods)] // Encodes synthetic bincode-legacy witness with invalid curve points.
     fn light_decode_skips_ec_validation() {
         #[derive(Serialize)]
         struct RawWitness {

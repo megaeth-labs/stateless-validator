@@ -2,6 +2,8 @@
 //! code, toolchain and dependency graph, NOT this binary's orchestration code, so the
 //! store's `binary_id` survives edits to the dispatcher or new subcommands.
 
+#![allow(clippy::print_stdout)] // Cargo build scripts communicate directives over stdout.
+
 use std::{
     path::{Path, PathBuf},
     process::Command,

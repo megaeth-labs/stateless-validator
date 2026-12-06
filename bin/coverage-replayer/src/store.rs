@@ -27,6 +27,8 @@ const PATTERNS: TableDefinition<u64, &[u8]> = TableDefinition::new("patterns");
 /// [`Store::blocks`] streams a range, [`Store::block_records`] looks rows up by number.
 const BLOCKS: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks");
 
+// Offline coverage-replayer pattern store uses bincode-standard.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 const BINCODE_CONFIG: bincode::config::Configuration = bincode::config::standard();
 const SCHEMA_VERSION: u32 = 2;
 /// The oldest schema a read-only opener accepts. v2 changed only COUNTERS, which no read-only
@@ -116,6 +118,8 @@ impl Store {
     /// Opens (or creates and stamps) the store, refusing one stamped with another `binary_id`
     /// or universe: counter ids from two builds or two universes can never share it.
     pub fn open(path: &Path, binary_id: &str, universe: &str) -> Result<Self> {
+        // Offline coverage-replayer owns its standalone pattern store.
+        #[allow(clippy::disallowed_methods)]
         let db = Database::create(path)?;
 
         let txn = db.begin_write()?;
@@ -195,7 +199,12 @@ impl Store<ReadOnlyDatabase> {
     /// Needs no write access and never writes; in exchange, a store held open by a writer or
     /// left unclean by a crash is refused, not waited on or repaired.
     pub fn open_readonly(path: &Path) -> Result<(Self, String)> {
-        ensure!(path.exists(), "store {} does not exist", path.display());
+        // Offline coverage-replayer gives a clear missing-store error before read-only open.
+        #[allow(clippy::disallowed_methods)]
+        let exists = path.exists();
+        ensure!(exists, "store {} does not exist", path.display());
+        // Offline coverage-replayer owns its standalone read-only pattern store.
+        #[allow(clippy::disallowed_methods)]
         let db = ReadOnlyDatabase::open(path).map_err(|e| match e {
             redb::DatabaseError::DatabaseAlreadyOpen => eyre::eyre!(
                 "store {} is held open read-write (a running backfill?) — wait for it to \
@@ -535,6 +544,7 @@ mod tests {
 
         // Tamper: bump the stored schema version behind the API's back.
         {
+            #[allow(clippy::disallowed_methods)] // Schema tamper test inspects raw redb file.
             let db = Database::open(&path).unwrap();
             let txn = db.begin_write().unwrap();
             {
@@ -563,6 +573,7 @@ mod tests {
             store.flush().unwrap();
         }
         {
+            #[allow(clippy::disallowed_methods)] // Schema tamper test inspects raw redb file.
             let db = Database::open(&path).unwrap();
             let txn = db.begin_write().unwrap();
             txn.open_table(META)

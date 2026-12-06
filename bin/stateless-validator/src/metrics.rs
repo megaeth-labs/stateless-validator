@@ -476,3 +476,131 @@ impl R2WitnessMetrics {
         counter!(names::R2_WITNESS_FRONTIER_MISSES_TOTAL).increment(1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use metrics_util::debugging::DebuggingRecorder;
+
+    use super::*;
+
+    fn is_lowercase_snake_case(s: &str) -> bool {
+        let mut chars = s.chars();
+        matches!(chars.next(), Some('a'..='z')) &&
+            chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
+    }
+
+    /// Runtime Prometheus naming invariant: installs a `DebuggingRecorder`, exercises every
+    /// validator metric registration and recording path (`metric!` constants + `BUCKET_SPECS`),
+    /// and asserts every registered metric name matches `^[a-z][a-z0-9_]*$`.
+    #[test]
+    fn all_registered_prometheus_metric_names_are_snake_case() {
+        for bad in [
+            "",
+            "StatelessValidator_foo",
+            "stateless_validator_Bad",
+            "stateless-validator_foo",
+            "0_leading_digit",
+            "stateless_validator.dot",
+        ] {
+            assert!(
+                !is_lowercase_snake_case(bad),
+                "expected invalid metric name `{bad}` to be rejected"
+            );
+        }
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let breakdown =
+            WitnessSizeBreakdown { salt_size: 100, kvs_count: 10, salt_kvs_size: 80, mpt_size: 20 };
+
+        metrics::with_local_recorder(&recorder, || {
+            register_metric_descriptions();
+            init_rpc_method_counters();
+            init_r2_witness_counters();
+            ReportMetrics::init();
+            ReportMetrics::record(ReportOutcome::Accepted, 1);
+
+            let stats = ValidationStats {
+                state_reads: 1,
+                state_writes: 1,
+                witness_verification_time: 0.01,
+                block_replay_time: 0.02,
+                salt_update_time: 0.03,
+            };
+            ChainMetrics::on_validation_success(0.1, &stats, 1, 21_000);
+            ChainMetrics::on_worker_task_done(0, true);
+            ChainMetrics::on_worker_task_done(0, false);
+            ChainMetrics::on_contract_cache_read(1, 1);
+            ChainMetrics::set_local_height(1);
+            ChainMetrics::set_remote_height(2);
+            ChainMetrics::on_reorg(1);
+
+            ValidatorMetrics.on_rpc_attempt(
+                RpcMethod::EthGetCodeByHash,
+                "p",
+                RpcAttemptOutcome::Success,
+                0.1,
+            );
+            ValidatorMetrics.on_rpc_attempt(
+                RpcMethod::EthGetBlock,
+                "p",
+                RpcAttemptOutcome::Success,
+                0.1,
+            );
+            ValidatorMetrics.on_rpc_attempt(
+                RpcMethod::MegaGetBlockWitness,
+                "p",
+                RpcAttemptOutcome::Success,
+                0.1,
+            );
+            ValidatorMetrics.on_rpc_retry(RpcMethod::EthGetBlock);
+            ValidatorMetrics.on_rpc_deadline_exceeded(RpcMethod::EthGetBlock, 1.0);
+            ValidatorMetrics.on_witness_fetch(breakdown);
+            ValidatorMetrics.on_target("s3");
+            ValidatorMetrics.on_connections(1);
+            ValidatorMetrics.on_negotiated_version("h2");
+
+            R2WitnessMetrics::on_fetch_success(0.1, breakdown);
+            R2WitnessMetrics::on_retry();
+            R2WitnessMetrics::on_error("timeout");
+            R2WitnessMetrics::on_frontier_miss();
+        });
+
+        LOCAL_HEIGHT.store(0, Ordering::Relaxed);
+        REMOTE_HEIGHT.store(0, Ordering::Relaxed);
+
+        let mut registered = BTreeSet::new();
+        let mut invalid = Vec::new();
+        for (key, _, _, _) in snapshotter.snapshot().into_vec() {
+            let name = key.key().name();
+            if is_lowercase_snake_case(name) && name.starts_with("stateless_validator_") {
+                registered.insert(name.to_owned());
+            } else {
+                invalid.push(name.to_owned());
+            }
+        }
+
+        assert!(
+            invalid.is_empty(),
+            "non-snake_case or unprefixed stateless-validator metric(s): {invalid:?}"
+        );
+        assert!(
+            registered.len() >= 37,
+            "expected full stateless-validator metric coverage (>= 37 distinct metrics), got {}",
+            registered.len()
+        );
+
+        for &(bucket_metric, _) in BUCKET_SPECS {
+            assert!(
+                is_lowercase_snake_case(bucket_metric),
+                "BUCKET_SPECS metric `{bucket_metric}` must be lowercase snake_case"
+            );
+            assert!(
+                registered.contains(bucket_metric),
+                "BUCKET_SPECS references unregistered metric `{bucket_metric}`"
+            );
+        }
+    }
+}

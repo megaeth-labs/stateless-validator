@@ -66,13 +66,16 @@ pub fn run(args: ReportArgs) -> Result<()> {
         items = manifest.universe_counters,
         "coverage report for the selected set (items: evaluated regions and branch arms)"
     );
-    println!("{table}");
-    println!("selected blocks:");
-    for b in &manifest.blocks {
-        println!(
-            "  {:>10}  gain={:<6} bits={:<6} pattern={}  {}",
-            b.number, b.gain, b.bits, b.pattern, b.hash
-        );
+    #[allow(clippy::print_stdout)] // CLI coverage report intentionally prints to stdout.
+    {
+        println!("{table}");
+        println!("selected blocks:");
+        for b in &manifest.blocks {
+            println!(
+                "  {:>10}  gain={:<6} bits={:<6} pattern={}  {}",
+                b.number, b.gain, b.bits, b.pattern, b.hash
+            );
+        }
     }
     Ok(())
 }
