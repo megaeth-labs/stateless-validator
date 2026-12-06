@@ -245,4 +245,57 @@ mod tests {
         let err = decode_witness_response(&response).expect_err("corrupt witness should fail");
         assert!(matches!(err, WitnessDecodingError::Deserialize(_)));
     }
+
+    /// RPC wire encoding (`bincode::config::legacy`, fixed-int) and local DB encoding
+    /// (`bincode::config::standard`, varint) are not interchangeable: bytes written by one
+    /// must not decode cleanly as the other.
+    #[test]
+    fn legacy_and_standard_bincode_layouts_are_incompatible() {
+        let expected = first_fixture_witness();
+        let legacy_bytes = bincode::serde::encode_to_vec(&expected, bincode::config::legacy())
+            .expect("legacy encode should succeed");
+        let standard_bytes = bincode::serde::encode_to_vec(&expected, bincode::config::standard())
+            .expect("standard encode should succeed");
+
+        assert_ne!(legacy_bytes, standard_bytes);
+
+        // Control: each config round-trips its own bytes completely with zero trailing bytes.
+        let (legacy_rt, legacy_consumed): ((SaltWitness, MptWitness), usize) =
+            bincode::serde::decode_from_slice(&legacy_bytes, bincode::config::legacy())
+                .expect("legacy decode of legacy bytes should succeed");
+        assert_eq!(legacy_consumed, legacy_bytes.len());
+        assert_eq!(legacy_rt, expected);
+
+        let (standard_rt, standard_consumed): ((SaltWitness, MptWitness), usize) =
+            bincode::serde::decode_from_slice(&standard_bytes, bincode::config::standard())
+                .expect("standard decode of standard bytes should succeed");
+        assert_eq!(standard_consumed, standard_bytes.len());
+        assert_eq!(standard_rt, expected);
+
+        // `bincode::serde::decode_from_slice` ignores trailing bytes, so assert that cross-config
+        // decoding never cleanly round-trips (either returns `Err`, leaves unconsumed trailing
+        // bytes, or decodes to a different value).
+        let cleanly_round_tripped = |res: Result<((SaltWitness, MptWitness), usize), _>,
+                                     input_len: usize| {
+            matches!(res, Ok((decoded, consumed)) if consumed == input_len && decoded == expected)
+        };
+
+        let standard_as_legacy = bincode::serde::decode_from_slice::<(SaltWitness, MptWitness), _>(
+            &standard_bytes,
+            bincode::config::legacy(),
+        );
+        assert!(
+            !cleanly_round_tripped(standard_as_legacy, standard_bytes.len()),
+            "standard-encoded witness must not decode cleanly under legacy config"
+        );
+
+        let legacy_as_standard = bincode::serde::decode_from_slice::<(SaltWitness, MptWitness), _>(
+            &legacy_bytes,
+            bincode::config::standard(),
+        );
+        assert!(
+            !cleanly_round_tripped(legacy_as_standard, legacy_bytes.len()),
+            "legacy-encoded witness must not decode cleanly under standard config"
+        );
+    }
 }

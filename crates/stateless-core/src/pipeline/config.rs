@@ -41,6 +41,23 @@ pub struct PipelineConfig {
     pub fetch_window_multiplier: u64,
 }
 
+/// Validation failure for [`PipelineConfig::validate`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PipelineConfigError {
+    /// `tip_buffer` must stay strictly smaller than `stale_reset_threshold` so the built-in lag
+    /// never triggers an immediate anchor reset.
+    #[error(
+        "tip_buffer ({tip_buffer}) must be smaller than stale_reset_threshold ({stale_reset_threshold})"
+    )]
+    TipBufferNotSmallerThanStaleResetThreshold {
+        /// Configured tip buffer in blocks.
+        tip_buffer: u64,
+        /// Configured stale reset threshold in blocks.
+        stale_reset_threshold: u64,
+    },
+}
+
 impl PipelineConfig {
     /// Validates cross-field invariants.
     ///
@@ -48,14 +65,14 @@ impl PipelineConfig {
     /// outer loop treats a lag beyond `stale_reset_threshold` as stale data — a buffer at or
     /// past the threshold would make the built-in lag itself trigger an anchor reset (and the
     /// history gap that comes with it) on every transient restart.
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), PipelineConfigError> {
         if let Some(threshold) = self.stale_reset_threshold &&
             self.tip_buffer >= threshold
         {
-            return Err(format!(
-                "tip_buffer ({}) must be smaller than stale_reset_threshold ({threshold})",
-                self.tip_buffer
-            ));
+            return Err(PipelineConfigError::TipBufferNotSmallerThanStaleResetThreshold {
+                tip_buffer: self.tip_buffer,
+                stale_reset_threshold: threshold,
+            });
         }
         Ok(())
     }

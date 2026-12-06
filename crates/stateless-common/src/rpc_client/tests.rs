@@ -1539,3 +1539,135 @@ fn verify_block_integrity_rejects_a_forged_transaction_hash() {
         assert!(err.to_string().contains("Transaction hash mismatch"), "tx {index}: {err:?}");
     }
 }
+
+/// Reads a complete TLS `ClientHello` handshake message from `sock` across one or more TLS
+/// records, avoiding single-`read` TCP fragmentation assumptions.
+async fn read_tls_client_hello(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+
+    let mut handshake = Vec::new();
+    let mut expected_total: Option<usize> = None;
+
+    loop {
+        let mut hdr = [0u8; 5];
+        sock.read_exact(&mut hdr).await.expect("read TLS record header");
+        assert_eq!(hdr[0], 0x16, "expected TLS Handshake record (0x16), got {:#x}", hdr[0]);
+        let rec_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+        let offset = handshake.len();
+        handshake.resize(offset + rec_len, 0);
+        sock.read_exact(&mut handshake[offset..]).await.expect("read TLS record payload");
+
+        if expected_total.is_none() && handshake.len() >= 4 {
+            assert_eq!(
+                handshake[0], 0x01,
+                "expected TLS ClientHello handshake (0x01), got {:#x}",
+                handshake[0]
+            );
+            let msg_len = ((handshake[1] as usize) << 16) |
+                ((handshake[2] as usize) << 8) |
+                (handshake[3] as usize);
+            expected_total = Some(4 + msg_len);
+        }
+        if let Some(total) = expected_total &&
+            handshake.len() >= total
+        {
+            handshake.truncate(total);
+            return handshake;
+        }
+    }
+}
+
+/// Extracts the ALPN protocol names from TLS extension `0x0010` in a raw `ClientHello` handshake
+/// message, returning `None` if no ALPN extension is advertised.
+fn parse_client_hello_alpn(handshake: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let body = handshake.get(4..).expect("ClientHello handshake header");
+    // legacy_version (2) + random (32)
+    let mut pos = 34;
+    let sid_len = *body.get(pos).expect("session_id length") as usize;
+    pos += 1 + sid_len;
+    let cs_len = u16::from_be_bytes([
+        *body.get(pos).expect("cipher_suites length hi"),
+        *body.get(pos + 1).expect("cipher_suites length lo"),
+    ]) as usize;
+    pos += 2 + cs_len;
+    let cm_len = *body.get(pos).expect("compression_methods length") as usize;
+    pos += 1 + cm_len;
+
+    if pos == body.len() {
+        return None;
+    }
+    let ext_total = u16::from_be_bytes([
+        *body.get(pos).expect("extensions length hi"),
+        *body.get(pos + 1).expect("extensions length lo"),
+    ]) as usize;
+    pos += 2;
+    let ext_end = pos + ext_total;
+    assert!(ext_end <= body.len(), "extensions extend past ClientHello");
+
+    while pos < ext_end {
+        let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
+        let ext_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+        pos += 4;
+        let ext_data = &body[pos..pos + ext_len];
+        pos += ext_len;
+
+        if ext_type == 0x0010 {
+            let list_len = u16::from_be_bytes([ext_data[0], ext_data[1]]) as usize;
+            assert_eq!(2 + list_len, ext_data.len(), "ALPN list length mismatch");
+            let list = &ext_data[2..];
+            let mut protocols = Vec::new();
+            let mut i = 0;
+            while i < list.len() {
+                let len = list[i] as usize;
+                assert!(len > 0 && i + 1 + len <= list.len(), "malformed ALPN protocol entry");
+                protocols.push(list[i + 1..i + 1 + len].to_vec());
+                i += 1 + len;
+            }
+            return Some(protocols);
+        }
+    }
+    None
+}
+
+/// Workspace feature unification pulls `reqwest/http2` in via `stateless-r2`, so the shared
+/// JSON-RPC client explicitly pins `.http1_only()` to keep multi-MB witness payloads off a single
+/// non-adaptive HTTP/2 connection per host. Inspect the real TLS `ClientHello` ALPN extension on
+/// the wire so removing `.http1_only()` fails this test.
+#[tokio::test]
+async fn rpc_client_sends_http1_only_on_the_wire() {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("https://{addr}");
+    let client = client_at(&url);
+
+    let req_task = tokio::spawn(async move {
+        let _ = client
+            .get_latest_block_number_best_effort(Some(Instant::now() + Duration::from_secs(5)))
+            .await;
+    });
+
+    let client_hello = tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut sock, _) = listener.accept().await.expect("accept TLS connection");
+        let hello = read_tls_client_hello(&mut sock).await;
+        drop(sock);
+        hello
+    })
+    .await
+    .expect("timed out waiting for TLS ClientHello");
+
+    req_task.abort();
+    let _ = req_task.await;
+
+    let alpn = parse_client_hello_alpn(&client_hello).unwrap_or_default();
+    let rendered: Vec<_> = alpn.iter().map(|p| String::from_utf8_lossy(p)).collect();
+    assert!(
+        !alpn.iter().any(|p| p == b"h2"),
+        "RpcClient must not advertise h2 in TLS ALPN, got: {rendered:?}"
+    );
+    assert!(
+        alpn.iter().all(|p| p == b"http/1.1"),
+        "RpcClient ALPN must offer only http/1.1 when present, got: {rendered:?}"
+    );
+}
