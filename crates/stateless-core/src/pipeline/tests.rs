@@ -5,8 +5,9 @@ use eyre::{Result, anyhow};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    BlockFetcher, BlockProcessor, DivergenceError, ErrorAction, PipelineConfig, PipelineHooks,
-    PipelineOutcome, ProcessedBlock, ReorgResolution, ReorgResolver,
+    BlockFetcher, BlockProcessor, DivergenceError, ErrorAction, PipelineConfig,
+    PipelineConfigError, PipelineHooks, PipelineOutcome, ProcessedBlock, ReorgResolution,
+    ReorgResolver,
     advancer::{BisectResolver, chain_advancer},
     block_fetcher,
     config::WorkerResult,
@@ -812,7 +813,26 @@ fn test_pipeline_config_rejects_tip_buffer_at_or_past_stale_threshold() {
     let mut cfg = PipelineConfig { tip_buffer: 1000, ..PipelineConfig::default() };
     assert!(cfg.validate().is_ok(), "no stale threshold: any buffer is fine");
     cfg.stale_reset_threshold = Some(1000);
-    assert!(cfg.validate().is_err(), "equal is already pathological");
+    let err = cfg.validate().expect_err("equal is already pathological");
+    assert_eq!(
+        err,
+        PipelineConfigError::TipBufferNotSmallerThanStaleResetThreshold {
+            tip_buffer: 1000,
+            stale_reset_threshold: 1000,
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "tip_buffer (1000) must be smaller than stale_reset_threshold (1000)"
+    );
+    cfg.tip_buffer = 1001;
+    assert_eq!(
+        cfg.validate(),
+        Err(PipelineConfigError::TipBufferNotSmallerThanStaleResetThreshold {
+            tip_buffer: 1001,
+            stale_reset_threshold: 1000,
+        })
+    );
     cfg.tip_buffer = 999;
     assert!(cfg.validate().is_ok());
 }

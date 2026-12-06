@@ -652,7 +652,7 @@ fn record_request_completion(method_name: &'static str, block_num: u64, start: I
 // DebugTraceRpc Implementation
 #[jsonrpsee::core::async_trait]
 impl DebugTraceRpcServer for RpcContext {
-    #[tracing::instrument(level = "trace", skip(self, opts), fields(block_number))]
+    #[tracing::instrument(level = "trace", skip_all, fields(block_number = %block_number))]
     async fn trace_block_by_number(
         &self,
         block_number: BlockNumberOrTag,
@@ -699,7 +699,7 @@ impl DebugTraceRpcServer for RpcContext {
         Ok(result)
     }
 
-    #[tracing::instrument(level = "trace", skip(self, opts))]
+    #[tracing::instrument(level = "trace", skip_all, fields(block_hash = %block_hash))]
     async fn trace_block_by_hash(
         &self,
         block_hash: B256,
@@ -752,7 +752,7 @@ impl DebugTraceRpcServer for RpcContext {
         Ok(result)
     }
 
-    #[tracing::instrument(level = "trace", skip(self, opts))]
+    #[tracing::instrument(level = "trace", skip_all, fields(tx_hash = %tx_hash))]
     async fn trace_transaction(
         &self,
         tx_hash: B256,
@@ -854,7 +854,7 @@ fn cache_section(stats: Option<CacheStats>) -> serde_json::Value {
 // TraceRpc Implementation
 #[jsonrpsee::core::async_trait]
 impl TraceRpcServer for RpcContext {
-    #[tracing::instrument(level = "trace", skip(self), fields(block_number))]
+    #[tracing::instrument(level = "trace", skip_all, fields(block_number = %block_number))]
     async fn trace_block(&self, block_number: BlockNumberOrTag) -> RpcResult<RawJson> {
         let _guard = self.watch_dog.start_request(METHOD_TRACE_BLOCK, format!("{block_number}"));
         let start = Instant::now();
@@ -904,7 +904,7 @@ impl TraceRpcServer for RpcContext {
         Ok(result)
     }
 
-    #[tracing::instrument(level = "trace", skip(self))]
+    #[tracing::instrument(level = "trace", skip_all, fields(tx_hash = %tx_hash))]
     async fn trace_parity_transaction(&self, tx_hash: B256) -> RpcResult<RawJson> {
         let _guard = self.watch_dog.start_request(METHOD_TRACE_TRANSACTION, format!("{tx_hash}"));
         let start = Instant::now();

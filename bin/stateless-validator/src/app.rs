@@ -278,11 +278,19 @@ pub struct CommandLineArgs {
 
     /// Fetcher caught-up poll interval (milliseconds). Also rate-limits `eth_blockNumber`.
     /// Lower values reduce tip-following lag at the cost of more RPC traffic when caught up.
-    #[clap(long, env = "STATELESS_VALIDATOR_POLL_INTERVAL_MS")]
+    #[clap(
+        long,
+        env = "STATELESS_VALIDATOR_POLL_INTERVAL_MS",
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
     pub poll_interval_ms: Option<u64>,
 
     /// Pipeline restart delay after a transient cycle error (milliseconds).
-    #[clap(long, env = "STATELESS_VALIDATOR_ERROR_RESTART_DELAY_MS")]
+    #[clap(
+        long,
+        env = "STATELESS_VALIDATOR_ERROR_RESTART_DELAY_MS",
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
     pub error_restart_delay_ms: Option<u64>,
 
     /// Safety margin below the remote tip: the fetcher will not spawn fetches for blocks
@@ -295,12 +303,20 @@ pub struct CommandLineArgs {
     /// Initial round-level RPC retry backoff (milliseconds). Applied after every provider in a
     /// round has failed; doubles each round up to `--rpc-max-backoff-ms`. With an R2 target
     /// configured this also paces R2 witness GET retries.
-    #[clap(long, env = "STATELESS_VALIDATOR_RPC_INITIAL_BACKOFF_MS")]
+    #[clap(
+        long,
+        env = "STATELESS_VALIDATOR_RPC_INITIAL_BACKOFF_MS",
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
     pub rpc_initial_backoff_ms: Option<u64>,
 
     /// Cap on round-level RPC retry backoff (milliseconds). With an R2 target configured this
     /// also caps R2 witness GET retry backoff.
-    #[clap(long, env = "STATELESS_VALIDATOR_RPC_MAX_BACKOFF_MS")]
+    #[clap(
+        long,
+        env = "STATELESS_VALIDATOR_RPC_MAX_BACKOFF_MS",
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
     pub rpc_max_backoff_ms: Option<u64>,
 
     /// Per-attempt RPC timeout (milliseconds). Must be ≥ 100ms. With an R2 target configured
@@ -709,5 +725,44 @@ mod tests {
         assert!(err.to_string().contains("STATELESS_VALIDATOR_WITNESS_ENDPOINT"), "{err}");
 
         assert_eq!(witness_apis(&parse(&[])).unwrap(), ["http://w"]);
+    }
+
+    #[test]
+    fn zero_timeouts_and_intervals_are_rejected() {
+        let guard = stateless_test_utils::env::env_lock();
+        let base = [
+            "stateless-validator",
+            "--data-dir",
+            "/tmp/x",
+            "--rpc-endpoint",
+            "http://r",
+            "--witness-endpoint",
+            "http://w",
+        ];
+        for (flag, env_var, min_valid) in [
+            ("--poll-interval-ms", "STATELESS_VALIDATOR_POLL_INTERVAL_MS", "1"),
+            ("--error-restart-delay-ms", "STATELESS_VALIDATOR_ERROR_RESTART_DELAY_MS", "1"),
+            ("--rpc-initial-backoff-ms", "STATELESS_VALIDATOR_RPC_INITIAL_BACKOFF_MS", "1"),
+            ("--rpc-max-backoff-ms", "STATELESS_VALIDATOR_RPC_MAX_BACKOFF_MS", "1"),
+            (
+                "--rpc-per-attempt-timeout-ms",
+                "STATELESS_VALIDATOR_RPC_PER_ATTEMPT_TIMEOUT_MS",
+                "100",
+            ),
+            ("--r2-connect-timeout-ms", "STATELESS_VALIDATOR_R2_CONNECT_TIMEOUT_MS", "100"),
+        ] {
+            let err = CommandLineArgs::try_parse_from(base.iter().chain(&[flag, "0"]))
+                .expect_err(&format!("{flag} 0 must be rejected"));
+            assert!(err.to_string().contains(flag), "{flag}: {err}");
+
+            let env_err = stateless_test_utils::env::with_env_var(&guard, env_var, "0", || {
+                CommandLineArgs::try_parse_from(base)
+                    .expect_err(&format!("{env_var}=0 must be rejected"))
+            });
+            assert!(env_err.to_string().contains(flag), "{env_var}: {env_err}");
+
+            CommandLineArgs::try_parse_from(base.iter().chain(&[flag, min_valid]))
+                .unwrap_or_else(|e| panic!("{flag} {min_valid} must be accepted: {e}"));
+        }
     }
 }

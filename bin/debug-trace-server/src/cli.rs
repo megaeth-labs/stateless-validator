@@ -91,7 +91,8 @@ pub(crate) struct Args {
     #[clap(
         long,
         env = "DEBUG_TRACE_SERVER_WITNESS_TIMEOUT",
-        default_value_t = data_provider::DEFAULT_WITNESS_TIMEOUT_SECS
+        default_value_t = data_provider::DEFAULT_WITNESS_TIMEOUT_SECS,
+        value_parser = clap::value_parser!(u64).range(1..),
     )]
     pub(crate) witness_timeout: u64,
 
@@ -101,7 +102,8 @@ pub(crate) struct Args {
     #[clap(
         long,
         env = "DEBUG_TRACE_SERVER_BLOCK_FETCH_TIMEOUT_SECS",
-        default_value_t = data_provider::DEFAULT_BLOCK_FETCH_TIMEOUT_SECS
+        default_value_t = data_provider::DEFAULT_BLOCK_FETCH_TIMEOUT_SECS,
+        value_parser = clap::value_parser!(u64).range(1..),
     )]
     pub(crate) block_fetch_timeout: u64,
 
@@ -171,8 +173,8 @@ pub(crate) struct Args {
     /// Requests running a memory-hungry tracer that may execute at once, on top of needing
     /// an ordinary execution permit.
     ///
-    /// `prestateTracer`, JS tracers, `muxTracer` and struct-logger requests with non-default
-    /// flags can each produce hundreds of megabytes from one large block — a single such
+    /// `prestateTracer`, JS tracers, `muxTracer`, and every struct-logger request (including the
+    /// bare default) can each produce hundreds of megabytes from one large block — a single such
     /// response has been measured at over 900 MB. This sub-cap, multiplied by
     /// `--max-response-size`, is what makes the process's worst-case resident set a number
     /// an operator can compute; size it from available memory, not from throughput.
@@ -287,7 +289,8 @@ pub(crate) struct Args {
     #[clap(
         long,
         env = "DEBUG_TRACE_SERVER_PRUNER_INTERVAL_SECS",
-        default_value_t = DEFAULT_PRUNER_INTERVAL_SECS
+        default_value_t = DEFAULT_PRUNER_INTERVAL_SECS,
+        value_parser = clap::value_parser!(u64).range(1..),
     )]
     pub(crate) pruner_interval_secs: u64,
 
@@ -332,7 +335,11 @@ pub(crate) struct Args {
     /// Witness-stage budget in seconds for blocks at or below the local tip. Defaults to the
     /// full `--witness-timeout` budget (tracking it when raised); lower it to fail fast on
     /// blocks whose witness is likely pruned everywhere. Clamped to `--witness-timeout`.
-    #[clap(long, env = "DEBUG_TRACE_SERVER_WITNESS_OLD_BLOCK_TIMEOUT")]
+    #[clap(
+        long,
+        env = "DEBUG_TRACE_SERVER_WITNESS_OLD_BLOCK_TIMEOUT",
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
     pub(crate) witness_old_block_timeout: Option<u64>,
 
     /// R2 S3 endpoint origin, e.g. `https://<account>.r2.cloudflarestorage.com` (no bucket
@@ -1519,6 +1526,31 @@ mod tests {
         // Any single empty value must fail instead of building a live source over it.
         for (flag, _) in quad {
             assert!(validate_args(&build(Some(flag), true)).is_err(), "{flag} empty must fail");
+        }
+    }
+
+    #[test]
+    fn zero_timeouts_and_intervals_are_rejected() {
+        let guard = stateless_test_utils::env::env_lock();
+        let base =
+            ["debug-trace-server", "--rpc-endpoint", "http://r", "--witness-endpoint", "http://w"];
+        for (flag, env_var) in [
+            ("--witness-timeout", "DEBUG_TRACE_SERVER_WITNESS_TIMEOUT"),
+            ("--block-fetch-timeout", "DEBUG_TRACE_SERVER_BLOCK_FETCH_TIMEOUT_SECS"),
+            ("--witness-old-block-timeout", "DEBUG_TRACE_SERVER_WITNESS_OLD_BLOCK_TIMEOUT"),
+            ("--pruner-interval-secs", "DEBUG_TRACE_SERVER_PRUNER_INTERVAL_SECS"),
+        ] {
+            let err = Args::try_parse_from(base.iter().chain(&[flag, "0"]))
+                .expect_err(&format!("{flag} 0 must be rejected"));
+            assert!(err.to_string().contains(flag), "{flag}: {err}");
+
+            let env_err = stateless_test_utils::env::with_env_var(&guard, env_var, "0", || {
+                Args::try_parse_from(base).expect_err(&format!("{env_var}=0 must be rejected"))
+            });
+            assert!(env_err.to_string().contains(flag), "{env_var}: {env_err}");
+
+            Args::try_parse_from(base.iter().chain(&[flag, "1"]))
+                .unwrap_or_else(|e| panic!("{flag} 1 must be accepted: {e}"));
         }
     }
 }

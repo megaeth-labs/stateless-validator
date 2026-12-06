@@ -752,7 +752,7 @@ impl DataProvider {
 
     /// Gets block data for a transaction by its hash. A single deadline covers the transaction
     /// lookup and the subsequent block-data fetch.
-    #[instrument(skip(self), name = "get_block_data_for_tx", fields(tx_hash = %tx_hash))]
+    #[instrument(skip_all, name = "get_block_data_for_tx", fields(tx_hash = %tx_hash))]
     pub async fn get_block_data_for_tx(
         &self,
         tx_hash: B256,
