@@ -6,6 +6,8 @@
 //!
 //! Run with `cargo bench -p stateless-common --bench witness_zstd_level`.
 
+#![allow(clippy::print_stdout)] // Benchmark prints comparison tables to stdout.
+
 use std::{
     hint::black_box,
     time::{Duration, Instant},

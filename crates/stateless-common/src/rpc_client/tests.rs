@@ -940,7 +940,10 @@ async fn test_connect_timeout_rotates_past_unreachable_provider() {
                      the connect-timeout path was never exercised"
                 );
             }
-            eprintln!("skipping: accept queue did not saturate");
+            #[allow(clippy::print_stderr)] // Non-Linux dev skip notice in test.
+            {
+                eprintln!("skipping: accept queue did not saturate");
+            }
             return;
         }
     }

@@ -1393,4 +1393,101 @@ mod tests {
             assert_eq!(strip_timed_prefix(alias), original);
         }
     }
+
+    fn is_lowercase_snake_case(s: &str) -> bool {
+        let mut chars = s.chars();
+        matches!(chars.next(), Some('a'..='z')) &&
+            chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
+    }
+
+    /// Validates a metric name recorded in `metrics::Recorder` and returns its rendered Prometheus
+    /// name. `#[derive(Metrics)]` emits `<scope>.<field>` (at most one `.`), which the Prometheus
+    /// exporter renders as `<scope>_<field>`.
+    fn validate_and_render_prometheus_name(raw: &str) -> Option<String> {
+        let mut parts = raw.split('.');
+        let first = parts.next()?;
+        if !is_lowercase_snake_case(first) {
+            return None;
+        }
+        match (parts.next(), parts.next()) {
+            (None, _) => Some(first.to_owned()),
+            (Some(second), None) if is_lowercase_snake_case(second) => {
+                Some(format!("{first}_{second}"))
+            }
+            _ => None,
+        }
+    }
+
+    /// Runtime Prometheus naming invariant: installs a `DebuggingRecorder`, exercises every
+    /// metric definition (`pre_register_all_metrics()`, `AllocatorMetrics`, dynamic admission/R2/
+    /// upstream recorders, and `BUCKET_SPECS`), and asserts every registered metric renders to
+    /// lowercase ASCII `snake_case` (`^[a-z][a-z0-9_]*$`).
+    #[test]
+    fn all_registered_prometheus_metric_names_are_snake_case() {
+        use std::collections::BTreeSet;
+
+        use metrics_util::debugging::DebuggingRecorder;
+
+        // Sanity-check the validator helper against malformed names.
+        for bad in [
+            "",
+            "DebugTrace_foo",
+            "debug_trace_Bad",
+            "debug-trace_foo",
+            "1_leading_digit",
+            "debug_trace.BadField",
+            "debug_trace..double_dot",
+            "debug_trace.a.b",
+        ] {
+            assert!(
+                validate_and_render_prometheus_name(bad).is_none(),
+                "expected invalid metric name `{bad}` to be rejected"
+            );
+        }
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            pre_register_all_metrics();
+            let _ = AllocatorMetrics::default();
+            record_admission_limits(1, 1, 1);
+            record_upstream_attempt("eth_getBlockByHash", "test-provider", "ok", 0.01);
+            record_r2_target("s3");
+            record_r2_connections(1);
+            record_r2_negotiated_version("h2");
+        });
+
+        let mut prometheus_names = BTreeSet::new();
+        let mut invalid = Vec::new();
+        for (key, _, _, _) in snapshotter.snapshot().into_vec() {
+            let raw = key.key().name();
+            match validate_and_render_prometheus_name(raw) {
+                Some(rendered) if rendered.starts_with("debug_trace_") => {
+                    prometheus_names.insert(rendered);
+                }
+                _ => invalid.push(raw.to_owned()),
+            }
+        }
+
+        assert!(
+            invalid.is_empty(),
+            "non-snake_case or unprefixed debug-trace-server metric(s): {invalid:?}"
+        );
+        assert!(
+            prometheus_names.len() >= 55,
+            "expected full debug-trace-server metric coverage (>= 55 distinct metrics), got {}",
+            prometheus_names.len()
+        );
+
+        for &(bucket_metric, _) in BUCKET_SPECS {
+            assert!(
+                is_lowercase_snake_case(bucket_metric),
+                "BUCKET_SPECS metric `{bucket_metric}` must be lowercase snake_case"
+            );
+            assert!(
+                prometheus_names.contains(bucket_metric),
+                "BUCKET_SPECS references unregistered metric `{bucket_metric}`"
+            );
+        }
+    }
 }

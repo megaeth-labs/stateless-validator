@@ -455,6 +455,8 @@ async fn fetch_block(
     block_cache: &mut Option<alloy_rpc_types_eth::Block<op_alloy_rpc_types::Transaction>>,
 ) -> Result<()> {
     let spool_path = dirs.spool_entry(n);
+    // Offline CLI resumability check; SpoolEntry::open immediately validates the file.
+    #[allow(clippy::disallowed_methods)]
     if spool_path.exists() {
         // Opened exactly as the worker opens it, and refetched if unusable: a re-run skips
         // the fetch while the file exists, so a bad entry would fail-stop every restart.
@@ -1159,6 +1161,7 @@ mod tests {
     /// A corrupt file reads as invalid but stays until the refetch's rename replaces it, so a
     /// check racing that repair can never delete the repaired file.
     #[test]
+    #[allow(clippy::disallowed_methods)] // Test asserts scratch file presence on disk.
     fn corrupt_code_file_is_detected_and_left_for_the_refetch() {
         let dir = tempfile::tempdir().unwrap();
         let bytes = b"\x60\x80\x60\x40".to_vec();
@@ -1177,6 +1180,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)] // Test asserts archived profile absence on disk.
     fn dominated_new_pattern_recorded_without_archive() {
         let (_tmp, dirs, store) = temp_store();
         let (dom_key, dom_rec) = seeded_pattern(&[1, 2, 3], &[0, 1, 2], 100, 500);
@@ -1205,6 +1209,7 @@ mod tests {
     /// A pattern arriving undominated must join the set domination is checked against, so
     /// a later subset of it archives nothing.
     #[test]
+    #[allow(clippy::disallowed_methods)] // Test asserts archived profile presence/absence on disk.
     fn a_new_undominated_pattern_dominates_later_subsets() {
         let (_tmp, dirs, store) = temp_store();
         let mut judge = judge_with(&store, dirs.clone(), vec![]);
@@ -1237,6 +1242,7 @@ mod tests {
 
     /// A retried block's spool is deleted, so the re-run refetches what failed; others stay.
     #[test]
+    #[allow(clippy::disallowed_methods)] // Test asserts spool file deletion/retention on disk.
     fn retried_blocks_are_refetched() {
         let (_tmp, dirs, _store) = temp_store();
         for n in [7, 8] {

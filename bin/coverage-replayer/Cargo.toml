@@ -7,10 +7,8 @@ license.workspace = true
 repository.workspace = true
 exclude.workspace = true
 
-[lints.rust]
-# `cov-rustc-wrapper.sh` sets this cfg on the instrumented build of this crate: the one
-# build that links the LLVM profiler runtime `profile_rt` calls into.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_replayer_instrumented)"] }
+[lints]
+workspace = true
 
 [dependencies]
 # alloy

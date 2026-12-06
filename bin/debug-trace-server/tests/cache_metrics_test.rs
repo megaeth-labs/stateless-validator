@@ -19,6 +19,8 @@
 //! cargo test --package debug-trace-server --test cache_metrics_test -- --nocapture --ignored
 //! ```
 
+#![allow(clippy::print_stdout)] // Manual --ignored integration suite prints human-readable reports.
+
 use std::{env, time::Duration};
 
 use reqwest::blocking::Client;

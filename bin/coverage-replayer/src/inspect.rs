@@ -1,6 +1,8 @@
 //! Read-only store inspection: block/pattern/counter statistics. Unlike every other subcommand
 //! it skips the binary-id check, so another build's store can be analyzed. It never writes.
 
+#![allow(clippy::print_stdout)] // CLI inspection report intentionally prints to stdout.
+
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
@@ -141,6 +143,8 @@ pub fn run(args: InspectArgs) -> Result<()> {
 
     // ---- manifest ----
     let manifest_path = dirs.manifest_path();
+    // Best-effort optional manifest summary in offline CLI inspect.
+    #[allow(clippy::disallowed_methods)]
     if manifest_path.exists() {
         let manifest = crate::setcover::Manifest::read(&manifest_path)?;
         println!();

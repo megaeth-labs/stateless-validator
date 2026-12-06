@@ -1232,7 +1232,10 @@ mod tests {
         .await
         .is_ok_and(|connected| connected.is_ok());
         if intercepted {
-            eprintln!("{unroutable} accepts connections here (a transparent proxy?): skipped");
+            #[allow(clippy::print_stderr)] // Transparent-proxy skip notice in test.
+            {
+                eprintln!("{unroutable} accepts connections here (a transparent proxy?): skipped");
+            }
         } else {
             endpoints.push(format!("http://{unroutable}"));
         }

@@ -14,6 +14,8 @@
 //!   cargo test --package debug-trace-server --test performance_test -- --nocapture --ignored
 //! ```
 
+#![allow(clippy::print_stdout)] // Manual --ignored benchmark suite prints comparison tables.
+
 use std::{
     env,
     time::{Duration, Instant},

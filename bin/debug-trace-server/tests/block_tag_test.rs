@@ -22,6 +22,8 @@
 //!   cargo test --package debug-trace-server --test block_tag_test -- --nocapture --ignored
 //! ```
 
+#![allow(clippy::print_stdout)] // Manual --ignored integration suite prints human-readable reports.
+
 use std::{env, time::Duration};
 
 use alloy_consensus::{SignableTransaction, TxLegacy};

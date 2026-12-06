@@ -11,6 +11,7 @@ pub const BINCODE_LZ4_MARKER: u8 = 0x01;
 /// Serializes data using bincode + lz4 compression.
 /// Format: [marker byte][lz4 compressed bincode data]
 pub fn encode_to_vec<T: serde::Serialize>(data: &T) -> StoreResult<Vec<u8>> {
+    #[allow(clippy::disallowed_methods)] // Canonical local DB encoder (bincode-standard).
     let encoded = bincode::serde::encode_to_vec(data, bincode::config::standard()).store_err()?;
     let compressed = lz4_flex::compress_prepend_size(&encoded);
 
@@ -32,6 +33,7 @@ pub fn decode_from_slice<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> StoreR
         .map_err(|e| StoreError::Corrupt(format!("lz4 decompress: {e}")))?;
     // Bincode failure on already-decompressed bytes is corruption (or a schema drift),
     // not a backend I/O error — classify accordingly so operators can triage from the log.
+    #[allow(clippy::disallowed_methods)] // Canonical local DB decoder (bincode-standard).
     let (decoded, _) =
         bincode::serde::decode_from_slice(&decompressed, bincode::config::standard())
             .map_err(|e| StoreError::Corrupt(format!("bincode decode: {e}")))?;

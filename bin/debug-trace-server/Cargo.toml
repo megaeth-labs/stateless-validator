@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 exclude.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 # alloy
 alloy-consensus.workspace = true
