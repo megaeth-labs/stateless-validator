@@ -983,7 +983,7 @@ mod tests {
     }
 
     /// End-to-end pin of the accounting identity `shape = requests + errors + cancelled`
-    /// per method — the contract that otherwise lives only in AGENTS.md prose. One pass
+    /// per method — the contract documented across [`crate::metrics`] and this module. One pass
     /// drives every terminal path through a real server: served (single call and batch
     /// entry; a batch notification rides along to pin that notifications contribute to
     /// neither side — jsonrpsee never dispatches a handler for them), a funnel-recorded
