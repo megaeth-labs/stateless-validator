@@ -22,8 +22,8 @@ fn type_bounds_and_timeout_constants() {
     _assert_sync::<BlockData>();
     _assert_clone::<Arc<RpcClient>>();
     _assert_clone::<Option<Arc<dyn BlockStore>>>();
-    // `BlockDataOutcome` is `Clone` by design so every coalesced waiter gets a cheap handle.
-    _assert_clone::<BlockDataOutcome>();
+    // `Shared` is `Clone` by design — that's the whole reason we use it here.
+    _assert_clone::<BlockDataFuture>();
 
     assert_eq!(DEFAULT_WITNESS_TIMEOUT_SECS, 8);
     assert_eq!(Duration::from_secs(DEFAULT_WITNESS_TIMEOUT_SECS).as_millis(), 8000);
@@ -160,8 +160,11 @@ fn permit_reserve_never_swallows_the_whole_budget() {
              wait, silently reducing --admission-max-queue to a no-op"
         );
     }
+}
 
-    // The provider hands that same reserve to the cutoff a request actually waits against.
+/// The provider hands that same reserve to the cutoff a request actually waits against.
+#[test]
+fn permit_cutoff_leaves_the_queue_usable() {
     let provider =
         provider_with_tiers("http://127.0.0.1:1", None, None, test_support::noop_contract_cache());
     assert!(provider.max_permit_wait() > Duration::ZERO, "the queue is not a no-op");
@@ -211,6 +214,27 @@ async fn db_hit_populates_memory_cache_and_second_read_skips_db() {
         1,
         "the memory hit must record its distance from the memoized tip, not a DB read"
     );
+}
+
+/// A pre-seeded memory entry is served before DB and RPC: with a hanging upstream and no
+/// DB, the request must return instantly instead of burning the block-fetch deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_hit_short_circuits_before_db_and_rpc() {
+    let (block, witness, contract_cache) = fixture_block_and_cache();
+    let hash = block.header.hash;
+    let cache = Arc::new(BlockDataCache::new(1024 * 1024 * 1024));
+    cache.insert(hash, Arc::new(BlockData::new(block, witness, HashMap::default())));
+    let provider =
+        provider_with_tiers(&test_support::hanging_url(), None, Some(cache), contract_cache);
+
+    let start = std::time::Instant::now();
+    let data =
+        provider.get_block_data_by_hash(hash, provider.fetch_deadline()).await.expect("memory hit");
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "memory hit must not reach the hanging upstream"
+    );
+    assert_eq!(data.block.header.hash, hash);
 }
 
 /// With the memory cache disabled, every request re-reads the DB.
@@ -1009,6 +1033,41 @@ fn old_block_budget_is_configurable_and_clamped() {
     assert_eq!(witness_budget(Some(42), 42, &cfg), Duration::from_secs(10));
 }
 
+/// `BlockNumberOrTag` / `BlockId` variants that `resolve_block_number` matches on.
+/// Collapses `test_resolve_block_number_with_number`, `test_block_number_or_tag_variants`,
+/// `test_earliest_tag_returns_zero`, `test_block_id_from_tag`, and
+/// `test_block_id_from_safe_tag`.
+#[test]
+fn block_tag_and_id_variants() {
+    assert!(matches!(BlockNumberOrTag::Number(12345), BlockNumberOrTag::Number(12345)));
+    for tag in [
+        BlockNumberOrTag::Number(100),
+        BlockNumberOrTag::Latest,
+        BlockNumberOrTag::Pending,
+        BlockNumberOrTag::Earliest,
+        BlockNumberOrTag::Finalized,
+        BlockNumberOrTag::Safe,
+    ] {
+        assert!(matches!(BlockId::Number(tag), BlockId::Number(_)));
+    }
+}
+
+/// Error-message + hash-display formatting used in log and RPC error strings.
+/// Collapses `test_pending_tag_error_message`, `test_eyre_error_creation`, and
+/// `test_contract_hash_display`.
+#[test]
+fn error_and_hash_formatting() {
+    let pending = DataProviderError::UnsupportedBlockTag(BlockNumberOrTag::Pending).to_string();
+    assert!(pending.contains("pending") && pending.contains("not supported"));
+
+    let hash = B256::ZERO;
+    let err = eyre::eyre!("Failed to fetch contract code {}: test error", hash).to_string();
+    assert!(err.contains("Failed to fetch contract code") && err.contains("test error"));
+
+    let display = format!("{hash}");
+    assert!(display.starts_with("0x") && display.len() == 66);
+}
+
 /// `block_fetch_timeout` must bound the caller when the upstream hangs. We simulate a hang
 /// by pointing the `RpcClient` at a TCP listener that accepts connections but never replies
 /// — so `RpcClient`'s unbounded retry loop would otherwise loop forever. The timeout surfaces
@@ -1343,70 +1402,41 @@ async fn in_flight_entry_cleaned_up_on_task_cancellation() {
     );
 }
 
-/// When `block_data_cache` is enabled, orphaned fetches after last-waiter cancellation detach to
-/// warm the cache — but strictly up to `MAX_DETACHED_BLOCK_FETCHES`, preventing a flood of
-/// short-timeout requests for distinct hashes from spawning unbounded background downloads.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn detached_fetch_budget_caps_orphaned_downloads() {
-    use crate::block_data_cache::BlockDataCache;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let url = format!("http://{addr}/");
-
-    let rpc_client = Arc::new(
-        RpcClient::new_with_config(&[&url], &[&url], RpcClientConfig::trace_server(), None)
-            .unwrap(),
-    );
-    let provider = Arc::new(DataProvider::new(
-        rpc_client,
-        None,
-        Some(Arc::new(BlockDataCache::new(64 * 1024 * 1024))),
-        test_support::noop_contract_cache(),
-        WitnessFetchConfig::with_defaults(DEFAULT_WITNESS_TIMEOUT_SECS),
-        Duration::from_secs(60),
-        1024,
-    ));
-
-    let total = MAX_DETACHED_BLOCK_FETCHES + 10;
-    let mut handles = Vec::with_capacity(total);
-    for i in 0..total {
-        let mut bytes = [0u8; 32];
-        bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
-        let hash = B256::from(bytes);
-        let p = Arc::clone(&provider);
-        handles.push(tokio::spawn(async move {
-            p.get_block_data_by_hash(hash, p.fetch_deadline()).await
-        }));
+/// `eyre::Error` auto-converts into `DataProviderError::Internal` via `#[from]` so call
+/// sites can keep using `?` for transport / decode errors without explicit wrapping.
+#[test]
+fn internal_from_eyre_conversion() {
+    fn boundary() -> DataProviderResult<()> {
+        Err(eyre::eyre!("downstream error"))?
     }
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while provider.in_flight.len() < total {
-        assert!(Instant::now() < deadline, "fetches did not register in in_flight");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    // Abort every waiter: at most `MAX_DETACHED_BLOCK_FETCHES` may remain detached; the rest
-    // must be cancelled and evicted from `in_flight` immediately.
-    for h in handles {
-        h.abort();
-        let _ = h.await;
-    }
-
-    assert_eq!(
-        provider.in_flight.len(),
-        MAX_DETACHED_BLOCK_FETCHES,
-        "detached orphaned fetches must be capped at MAX_DETACHED_BLOCK_FETCHES"
-    );
-    assert_eq!(
-        provider.detached_fetches.available_permits(),
-        0,
-        "detached semaphore permits must reflect live detached fetches"
-    );
+    let err = boundary().unwrap_err();
+    assert!(matches!(err, DataProviderError::Internal(_)));
 }
 
-/// A range failure is a wiring bug and lands on `Internal`, while `RpcDeadlineExceeded` maps
-/// witness-stage timeouts to `Timeout { Witness }` and other RPC timeouts to `Timeout { Block }`.
+/// `RpcDeadlineExceeded` from the witness stage lands on `Timeout { Witness, .. }`; any
+/// other RPC method on `Timeout { Block, .. }`. Keeps the "witness vs block stage"
+/// distinction that drove the old `WitnessTimeout`/`BlockFetchTimeout` split without
+/// needing separate enum variants.
+#[test]
+fn rpc_deadline_maps_to_correct_stage() {
+    let witness_err: DataProviderError = RpcDeadlineExceeded {
+        method: stateless_common::RpcMethod::MegaGetBlockWitness,
+        elapsed: Duration::from_secs(3),
+    }
+    .into();
+    assert!(matches!(witness_err, DataProviderError::Timeout { stage: TimeoutStage::Witness, .. }));
+
+    let block_err: DataProviderError = RpcDeadlineExceeded {
+        method: stateless_common::RpcMethod::EthGetBlock,
+        elapsed: Duration::from_secs(13),
+    }
+    .into();
+    assert!(matches!(block_err, DataProviderError::Timeout { stage: TimeoutStage::Block, .. }));
+}
+
+/// A range failure is a wiring bug: it must land on `Internal`, never on the
+/// `deadline_witness` alarm's `Timeout { Witness }` (rationale at the `From` impl). The
+/// deadline arm is asserted too — it is the delegation that keeps that alarm working.
 #[test]
 fn witness_range_failure_is_internal_not_a_witness_timeout() {
     let range_err: DataProviderError =
@@ -1422,11 +1452,4 @@ fn witness_range_failure_is_internal_not_a_witness_timeout() {
         deadline_err,
         DataProviderError::Timeout { stage: TimeoutStage::Witness, .. }
     ));
-
-    let block_err: DataProviderError = RpcDeadlineExceeded {
-        method: stateless_common::RpcMethod::EthGetBlock,
-        elapsed: Duration::from_secs(13),
-    }
-    .into();
-    assert!(matches!(block_err, DataProviderError::Timeout { stage: TimeoutStage::Block, .. }));
 }

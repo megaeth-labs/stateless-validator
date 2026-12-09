@@ -523,6 +523,21 @@ mod tests {
         g.settle();
     }
 
+    /// `track_handler_errors` reports whether the handler recorded its own error, which
+    /// is what keeps the middleware fallback from double-counting handler errors while
+    /// still catching responses the framework produced on its own.
+    #[tokio::test]
+    async fn handler_error_tracking_separates_self_reported_errors() {
+        let ((), reported) = crate::metrics::track_handler_errors(async {}).await;
+        assert!(!reported, "nothing recorded => the fallback owns the outcome");
+
+        let ((), reported) = crate::metrics::track_handler_errors(async {
+            crate::metrics::record_rpc_error("trace_block", crate::metrics::ErrorReason::Internal);
+        })
+        .await;
+        assert!(reported, "a handler-recorded error must disarm the fallback");
+    }
+
     fn batch_of(method: &str, n: u64) -> String {
         let entries: Vec<Value> = (1..=n)
             .map(|id| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": []}))

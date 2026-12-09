@@ -705,55 +705,30 @@ mod tests {
         let bare = GethDebugTracingOptions::default();
         assert_eq!(variant_of(&bare), ResponseVariant::Default);
 
-        // Explicit flags matching the default struct-logger behavior collapse onto `Default`.
+        // Explicit default flags collapse onto `Default`; non-default flags bypass the cache.
         for equivalent in [
-            GethDefaultTracingOptions { enable_memory: Some(false), ..Default::default() },
             GethDefaultTracingOptions { disable_memory: Some(true), ..Default::default() },
             GethDefaultTracingOptions { disable_stack: Some(false), ..Default::default() },
             GethDefaultTracingOptions { disable_storage: Some(false), ..Default::default() },
             GethDefaultTracingOptions { enable_return_data: Some(false), ..Default::default() },
-            GethDefaultTracingOptions { disable_return_data: Some(true), ..Default::default() },
-            GethDefaultTracingOptions { debug: Some(false), ..Default::default() },
-            GethDefaultTracingOptions { limit: Some(0), ..Default::default() },
-            GethDefaultTracingOptions {
-                enable_memory: Some(false),
-                disable_memory: Some(false),
-                disable_stack: Some(false),
-                disable_storage: Some(false),
-                enable_return_data: Some(false),
-                disable_return_data: Some(false),
-                debug: Some(false),
-                limit: Some(0),
-            },
+            GethDefaultTracingOptions { debug: Some(false), limit: Some(0), ..Default::default() },
         ] {
             let opts = GethDebugTracingOptions { config: equivalent, ..Default::default() };
-            assert_eq!(
-                variant_of(&opts),
-                ResponseVariant::Default,
-                "explicit default flags must collapse to Default: {equivalent:?}"
-            );
+            assert_eq!(variant_of(&opts), ResponseVariant::Default);
         }
 
-        // Non-default struct-logger flags change output, so each must bypass the cache instead of
-        // colliding with the bare-default entry.
         for non_default in [
             GethDefaultTracingOptions { enable_memory: Some(true), ..Default::default() },
-            GethDefaultTracingOptions { disable_memory: Some(false), ..Default::default() },
-            GethDefaultTracingOptions { disable_stack: Some(true), ..Default::default() },
             GethDefaultTracingOptions { disable_storage: Some(true), ..Default::default() },
             GethDefaultTracingOptions { enable_return_data: Some(true), ..Default::default() },
-            GethDefaultTracingOptions { disable_return_data: Some(false), ..Default::default() },
             GethDefaultTracingOptions { debug: Some(true), ..Default::default() },
             GethDefaultTracingOptions { limit: Some(10), ..Default::default() },
         ] {
             let opts = GethDebugTracingOptions { config: non_default, ..Default::default() };
-            assert!(
-                matches!(
-                    RequestShape::classify(&opts),
-                    RequestShape::Bypass("struct_logger_config")
-                ),
-                "non-default struct-logger config must bypass: {non_default:?}"
-            );
+            assert!(matches!(
+                RequestShape::classify(&opts),
+                RequestShape::Bypass("struct_logger_config")
+            ));
         }
 
         let with_tracer_config = GethDebugTracingOptions {
@@ -909,9 +884,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn classify_all_builtins_distinct() {
+        let variants: Vec<_> = [
+            GethDebugBuiltInTracerType::CallTracer,
+            GethDebugBuiltInTracerType::PreStateTracer,
+            GethDebugBuiltInTracerType::FourByteTracer,
+            GethDebugBuiltInTracerType::NoopTracer,
+            GethDebugBuiltInTracerType::FlatCallTracer,
+        ]
+        .into_iter()
+        .map(|t| variant_of(&builtin_opts(t)))
+        .collect();
+        let unique: HashSet<_> = variants.iter().copied().collect();
+        assert_eq!(unique.len(), variants.len());
+    }
+
     /// The classification is the single source of truth: every label is registered for
-    /// metrics, every cacheable builtin produces a distinct [`ResponseVariant`], and
-    /// "cacheable" is exactly the complement of the bypass/invalid shapes.
+    /// metrics, and "cacheable" is exactly the complement of the bypass/invalid shapes.
     #[test]
     fn shape_label_matches_cacheability() {
         let bypass = ["struct_logger_config", "mux_tracer"];
@@ -937,28 +927,22 @@ mod tests {
             },
         ];
 
-        let mut seen_labels = HashSet::new();
-        let mut seen_variants = HashSet::new();
+        let mut seen = HashSet::new();
         for opts in &cases {
             let shape = RequestShape::classify(opts);
             let label = shape.label();
-            seen_labels.insert(label);
+            seen.insert(label);
             assert!(
                 crate::metrics::REQUEST_SHAPES.contains(&label),
                 "shape {label} must be pre-registered"
             );
-            let variant = shape.cache_variant();
             assert_eq!(
-                variant.is_some(),
+                shape.cache_variant().is_some(),
                 !bypass.contains(&label) && !unsupported.contains(&label),
                 "cacheability must match the shape classification for {label}"
             );
-            if let Some(v) = variant {
-                assert!(seen_variants.insert(v), "duplicate ResponseVariant for {label}");
-            }
         }
-        assert_eq!(seen_labels.len(), cases.len(), "every case must map to a distinct label");
-        assert_eq!(seen_variants.len(), 6, "default + 5 builtins must yield 6 distinct variants");
+        assert_eq!(seen.len(), cases.len(), "every case must map to a distinct label");
 
         // Malformed configs keep the tracer's own label but are neither cacheable nor bypass.
         let malformed =

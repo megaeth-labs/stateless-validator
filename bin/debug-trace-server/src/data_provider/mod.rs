@@ -15,11 +15,8 @@
 //!
 //! # Features
 //! - **Single-flight request coalescing**: concurrent callers for the same block hash share one
-//!   spawned in-flight fetch; the result is handed out as `Arc<BlockData>` so the hot path is a
-//!   refcount bump, not a deep clone. The `in_flight` entry stays registered until the fetch
-//!   finishes (or is cancelled once no waiters remain and detachment is unavailable), so a
-//!   short-timeout caller leaving never evicts an active download or forces subsequent callers to
-//!   re-download the same block.
+//!   in-flight fetch via [`futures::future::Shared`]; the result is handed out as `Arc<BlockData>`
+//!   so the hot path is a refcount bump, not a deep clone.
 //! - **Single deadline per request**: the RPC handler mints one wall-clock deadline via
 //!   [`DataProvider::fetch_deadline`] and threads it through the full pipeline (tag resolution,
 //!   canonical-hash resolution, header, witness, block, contracts). The witness stage gets a
@@ -32,6 +29,8 @@
 //! Response caching is handled at the HTTP layer by `ResponseCache`, not here.
 
 use std::{
+    future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -42,6 +41,7 @@ use std::{
 use alloy_primitives::{B256, map::HashMap};
 use alloy_rpc_types_eth::{Block, BlockId, BlockNumberOrTag, BlockTransactions};
 use dashmap::DashMap;
+use futures::{FutureExt, future::Shared};
 use op_alloy_network::TransactionResponse as _;
 use op_alloy_rpc_types::Transaction;
 use quick_cache::sync::Cache;
@@ -54,8 +54,6 @@ use stateless_core::{
     ContractStore, LightWitness, StoreResult, db::StoreError, withdrawals::MptWitness,
 };
 use stateless_db::ContractCache;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, instrument, trace, warn};
 
 pub use crate::block_data_cache::BlockData;
@@ -282,119 +280,38 @@ impl From<StoreError> for DataProviderError {
 /// Result alias for [`DataProvider`] fetch methods.
 pub type DataProviderResult<T> = std::result::Result<T, DataProviderError>;
 
-/// Maximum number of orphaned block fetches allowed to keep running detached into
-/// `block_data_cache` after their last caller timed out or disconnected.
-///
-/// Bounding detached fetches prevents a flood of short-timeout requests for distinct uncached
-/// block hashes from spawning unbounded background downloads while still letting legitimate
-/// short-timeout retries warm the cache instead of livelocking from zero.
-const MAX_DETACHED_BLOCK_FETCHES: usize = 64;
-
 /// Outcome of the shared block-data fetch. `Arc` on both sides makes the result `Clone`
-/// so every coalesced waiter receives a cheap handle.
+/// so `Shared` can hand a copy to every coalesced waiter.
 type BlockDataOutcome = std::result::Result<Arc<BlockData>, Arc<DataProviderError>>;
 
-type InFlightMap = DashMap<B256, Arc<InFlightBlockFetch>>;
+/// The fetch future as a `'static + Send` trait object — required to store it in
+/// [`futures::future::Shared`], which can't work with borrowed futures.
+type BlockDataFetchFuture = Pin<Box<dyn Future<Output = BlockDataOutcome> + Send>>;
 
-struct BlockFetchState {
-    waiters: usize,
-    done: bool,
-    cancel: CancellationToken,
-    detached_permit: Option<OwnedSemaphorePermit>,
-}
-
-/// Shared state for one spawned single-flight block fetch.
-struct InFlightBlockFetch {
-    state: Mutex<BlockFetchState>,
-    result_rx: watch::Receiver<Option<BlockDataOutcome>>,
-}
-
-impl InFlightBlockFetch {
-    fn start() -> (Arc<Self>, watch::Sender<Option<BlockDataOutcome>>) {
-        let (tx, rx) = watch::channel(None);
-        let flight = Arc::new(Self {
-            state: Mutex::new(BlockFetchState {
-                waiters: 1,
-                done: false,
-                cancel: CancellationToken::new(),
-                detached_permit: None,
-            }),
-            result_rx: rx,
-        });
-        (flight, tx)
-    }
-
-    fn state(&self) -> std::sync::MutexGuard<'_, BlockFetchState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Attaches one more waiter unless the flight was already cancelled. Re-attaching to a
-    /// detached flight releases its detached permit so the budget stays available for other
-    /// orphans.
-    fn try_join(&self) -> bool {
-        let (joined, released_permit) = {
-            let mut state = self.state();
-            if state.cancel.is_cancelled() {
-                (false, None)
-            } else {
-                state.waiters += 1;
-                (true, state.detached_permit.take())
-            }
-        };
-        drop(released_permit);
-        joined
-    }
-}
-
-/// RAII cleanup for [`DataProvider::in_flight`], held by each waiter and by the spawned fetch
-/// task.
+/// Shared in-flight future for the single-flight pattern.
 ///
-/// The runner's drop (normal completion, deadline, or panic unwind) marks the flight done,
-/// releases any detached permit, and removes the map entry. A waiter's drop decrements the
-/// waiter count without touching the map while other waiters remain. Only when the final waiter
-/// leaves before completion does the flight either detach (bounded by `detached_fetches`, when
-/// `block_data_cache` is enabled so retries hit the cache) or cancel and remove its map entry
-/// immediately (when no cache exists or the detached budget is full).
-struct InFlightGuard {
-    map: Arc<InFlightMap>,
+/// Stored in the `in_flight` map so concurrent callers for the same block hash share one
+/// fetch. [`Shared`] hands each waker a clone of the outcome — we use `Arc<BlockData>` for
+/// success (refcount bump, not deep clone) and `Arc<DataProviderError>` for failure (errors
+/// aren't `Clone`). Only the primary task drives the inner future; waiters are parked on its
+/// waker. If the primary is cancelled, any remaining waiter keeps polling it to completion.
+type BlockDataFuture = Shared<BlockDataFetchFuture>;
+
+/// RAII cleanup for the `in_flight` map. The primary inserts into the map and then holds
+/// this guard for the duration of its fetch; `Drop` removes the entry unconditionally on
+/// **any** exit — normal return, `?`, panic unwind, or task cancellation while
+/// `shared.await` is parked. Without this, a cancelled primary would leave the
+/// `Shared<_>` — and with it, the `Arc<BlockData>` (megabytes) it caches — pinned in the
+/// map until the process exits, and later callers for the same hash would subscribe to a
+/// stalled future.
+struct InFlightGuard<'a> {
+    map: &'a DashMap<B256, BlockDataFuture>,
     key: B256,
-    flight: Arc<InFlightBlockFetch>,
-    detached_fetches: Arc<Semaphore>,
-    can_detach: bool,
-    runner: bool,
 }
 
-impl Drop for InFlightGuard {
+impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        let (cancel, released_permit) = {
-            let mut state = self.flight.state();
-            if self.runner {
-                state.done = true;
-                (None, state.detached_permit.take())
-            } else {
-                state.waiters = state.waiters.saturating_sub(1);
-                if state.waiters == 0 && !state.done {
-                    if self.can_detach &&
-                        let Ok(permit) = self.detached_fetches.clone().try_acquire_owned()
-                    {
-                        state.detached_permit = Some(permit);
-                        (None, None)
-                    } else {
-                        (Some(state.cancel.clone()), None)
-                    }
-                } else {
-                    (None, None)
-                }
-            }
-        };
-        // Never hold `flight.state` while dropping permits, cancelling, or touching `DashMap`.
-        drop(released_permit);
-        if let Some(cancel) = &cancel {
-            cancel.cancel();
-        }
-        if self.runner || cancel.is_some() {
-            self.map.remove_if(&self.key, |_, existing| Arc::ptr_eq(existing, &self.flight));
-        }
+        self.map.remove(&self.key);
     }
 }
 
@@ -442,13 +359,10 @@ pub(crate) struct DataProvider {
     block_fetch_timeout: Duration,
     /// Single-flight coalescing map keyed by block hash.
     ///
-    /// Concurrent RPC fetches for the same block share one spawned task; the entry stays in the
-    /// map until that task finishes (or is cancelled once no waiters remain and detachment is
-    /// unavailable), so a short-timeout caller leaving never forces later callers to re-download.
-    in_flight: Arc<InFlightMap>,
-    /// Bounded concurrency cap for orphaned block fetches completing into `block_data_cache`
-    /// after their last waiter dropped.
-    detached_fetches: Arc<Semaphore>,
+    /// Concurrent RPC fetches for the same block share one [`Shared`] future, so the
+    /// hot path is a refcount bump. The map holds the shared future's handle for the
+    /// duration of the fetch; the primary task removes it after `.await` completes.
+    in_flight: DashMap<B256, BlockDataFuture>,
     /// Bounded in-memory memo of depth-final number → canonical-hash bindings, filled by
     /// upstream resolutions for heights the sync window no longer (or never) covers and
     /// by `finalized`-tag bindings.
@@ -512,17 +426,6 @@ impl CanonicalHashMemo {
     }
 }
 
-/// Resolved block coordinates of a mined transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TxLocation {
-    /// Canonical hash of the block containing the transaction.
-    pub block_hash: B256,
-    /// Optional block number reported alongside the transaction receipt/lookup.
-    pub block_number: Option<u64>,
-    /// Zero-based index of the transaction within its block.
-    pub tx_index: usize,
-}
-
 impl DataProvider {
     /// Creates a new data provider.
     ///
@@ -556,8 +459,7 @@ impl DataProvider {
             witness_cfg,
             r2_witness: None,
             block_fetch_timeout,
-            in_flight: Arc::new(DashMap::new()),
-            detached_fetches: Arc::new(Semaphore::new(MAX_DETACHED_BLOCK_FETCHES)),
+            in_flight: DashMap::new(),
             canonical_hash_memo: CanonicalHashMemo::new(canonical_hash_memo_capacity),
             tip_hint: AtomicU64::new(0),
             tip_seed_next: Mutex::new(Instant::now()),
@@ -1033,63 +935,42 @@ impl DataProvider {
         Ok(Some(BlockData::new(block, witness, contracts)))
     }
 
-    /// Single-flight fetch backed by a spawned task owning the runner [`InFlightGuard`].
-    ///
-    /// Concurrent callers for the same `block_hash` coalesce onto one download. Dropping any
-    /// caller future (e.g. a short client timeout or disconnect) never removes the map entry
-    /// while other waiters remain, and when `block_data_cache` is enabled the last waiter
-    /// detaches the fetch (up to [`MAX_DETACHED_BLOCK_FETCHES`]) so it finishes into the cache
-    /// under the server's `deadline` rather than discarding progress on retry.
+    /// Single-flight fetch via [`futures::future::Shared`]: concurrent callers for the same
+    /// block hash subscribe to one in-flight future. The primary holds an [`InFlightGuard`]
+    /// for the duration of its fetch, so the map entry is cleaned up on every exit path —
+    /// including task cancellation at `shared.await`. Coalesced waiters don't own the entry
+    /// and can drop freely; they just hold their own `Shared` clone.
     async fn fetch_block_data_single_flight(
         &self,
         block_hash: B256,
         known_number: Option<u64>,
         deadline: Instant,
     ) -> DataProviderResult<Arc<BlockData>> {
-        let (flight, publish) = match self.in_flight.entry(block_hash) {
-            dashmap::Entry::Occupied(occupied) if occupied.get().try_join() => {
-                (Arc::clone(occupied.get()), None)
+        // `_guard` is only set on the primary path; coalesced waiters leave it `None`.
+        let (shared, _guard) = match self.in_flight.entry(block_hash) {
+            dashmap::Entry::Occupied(occupied) => {
+                let fut = occupied.get().clone();
+                drop(occupied);
+                SingleFlightMetrics::new_for_type("coalesced").record();
+                trace!(block_hash = %block_hash, "Joining existing in-flight request");
+                return shared_to_result(fut.await);
             }
-            entry => {
-                let (flight, publish) = InFlightBlockFetch::start();
-                entry.insert(Arc::clone(&flight));
-                (flight, Some(publish))
-            }
-        };
-
-        let can_detach = self.block_data_cache.is_some();
-        let make_guard = |runner| InFlightGuard {
-            map: Arc::clone(&self.in_flight),
-            key: block_hash,
-            flight: Arc::clone(&flight),
-            detached_fetches: Arc::clone(&self.detached_fetches),
-            can_detach,
-            runner,
-        };
-        let waiter = make_guard(false);
-
-        if let Some(publish) = publish {
-            SingleFlightMetrics::new_for_type("new").record();
-            trace!(block_hash = %block_hash, "Starting new block data fetch");
-
-            let rpc_client = Arc::clone(&self.rpc_client);
-            let db = self.db.clone();
-            let contract_cache = Arc::clone(&self.contract_cache);
-            let witness_cfg = self.witness_cfg;
-            let r2_witness = self.r2_witness.clone();
-            // The band anchors on the chain, not on how far this process has ingested:
-            // a reader lagging the chain does not make an overdue object any less
-            // overdue. This is half the estimate — the fetch raises it by the DB tip,
-            // which it reads anyway — and `0` here lands everything in the frontier,
-            // the safe side, until something is learned.
-            let chain_tip = self.tip_hint.load(Ordering::Relaxed);
-            let block_data_cache = self.block_data_cache.clone();
-            let cancel = flight.state().cancel.clone();
-            let runner = make_guard(true);
-
-            tokio::spawn(async move {
-                let _runner = runner;
-                let fetch = async {
+            dashmap::Entry::Vacant(vacant) => {
+                // Build the owned future. `Arc::clone` the client so the future is `'static`
+                // (doesn't borrow `self`) — `Shared` requires `'static` futures.
+                let rpc_client = Arc::clone(&self.rpc_client);
+                let db = self.db.clone();
+                let contract_cache = Arc::clone(&self.contract_cache);
+                let witness_cfg = self.witness_cfg;
+                let r2_witness = self.r2_witness.clone();
+                // The band anchors on the chain, not on how far this process has ingested:
+                // a reader lagging the chain does not make an overdue object any less
+                // overdue. This is half the estimate — the fetch raises it by the DB tip,
+                // which it reads anyway — and `0` here lands everything in the frontier,
+                // the safe side, until something is learned.
+                let chain_tip = self.tip_hint.load(Ordering::Relaxed);
+                let block_data_cache = self.block_data_cache.clone();
+                let fut: BlockDataFetchFuture = Box::pin(async move {
                     let data = do_fetch_block_data(
                         rpc_client,
                         db,
@@ -1104,32 +985,33 @@ impl DataProvider {
                     .await
                     .map(Arc::new)
                     .map_err(Arc::new)?;
+                    // Inserting inside the shared future gives exactly one insert per fetch
+                    // and still runs when the primary caller is cancelled while a coalesced
+                    // waiter drives the future to completion.
                     if let Some(cache) = &block_data_cache {
                         cache.insert(block_hash, Arc::clone(&data));
                     }
                     Ok(data)
-                };
-                let outcome = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return,
-                    res = fetch => res,
-                };
-                let _ = publish.send(Some(outcome));
-            });
-        } else {
-            SingleFlightMetrics::new_for_type("coalesced").record();
-            trace!(block_hash = %block_hash, "Joining existing in-flight request");
-        }
-
-        let mut rx = flight.result_rx.clone();
-        let outcome = match rx.wait_for(Option::is_some).await {
-            Ok(published) => published.clone().expect("wait_for guarantees Some"),
-            Err(_) => Err(Arc::new(DataProviderError::from(eyre::eyre!(
-                "in-flight block fetch task terminated unexpectedly"
-            )))),
+                });
+                let shared = fut.shared();
+                vacant.insert(shared.clone());
+                // Guard must be constructed *after* the insert so cancellation before the
+                // insert doesn't try to remove an entry that was never added.
+                let guard = InFlightGuard { map: &self.in_flight, key: block_hash };
+                (shared, Some(guard))
+            }
         };
-        drop(waiter);
-        shared_to_result(outcome)
+        SingleFlightMetrics::new_for_type("new").record();
+
+        trace!(block_hash = %block_hash, "Starting new block data fetch");
+        let result = shared.await;
+
+        // `_guard` drops here, unconditionally removing the map entry. On cancellation at
+        // `shared.await` it drops via unwind; on panic likewise. A late arrival in the
+        // tiny window between `shared.await` returning and the guard actually dropping
+        // may subscribe to a Shared whose inner future has already resolved — that's fine,
+        // they get the cached result.
+        shared_to_result(result)
     }
 
     /// Resolves contract bytecodes via the three-tier cache chain:
@@ -1595,6 +1477,17 @@ async fn resolve_contracts_inner(
     Ok(contracts)
 }
 
+/// Resolved block coordinates of a mined transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxLocation {
+    /// Canonical hash of the block containing the transaction.
+    pub block_hash: B256,
+    /// Optional block number reported alongside the transaction lookup.
+    pub block_number: Option<u64>,
+    /// Zero-based index of the transaction within its block.
+    pub tx_index: usize,
+}
+
 /// Verifies that `tx_hash` is present in `block`, checking `hinted_index` first and falling back
 /// to a linear scan if the transaction sits at a different index within the same block.
 pub(crate) fn verify_tx_index(
@@ -1603,37 +1496,16 @@ pub(crate) fn verify_tx_index(
     hinted_index: usize,
 ) -> DataProviderResult<usize> {
     let BlockTransactions::Full(txs) = &block.transactions else {
-        return Err(eyre::eyre!(
-            "block {} is missing full transactions while locating tx {tx_hash}",
-            block.header.hash
-        )
-        .into());
+        return Err(eyre::eyre!("block {} missing full transactions", block.header.hash).into());
     };
     if txs.get(hinted_index).is_some_and(|tx| tx.inner.tx_hash() == tx_hash) {
         return Ok(hinted_index);
     }
-    if let Some(actual_index) = txs.iter().position(|tx| tx.inner.tx_hash() == tx_hash) {
-        warn!(
-            block_hash = %block.header.hash,
-            tx_hash = %tx_hash,
-            hinted_index,
-            actual_index,
-            "Transaction index differed from upstream hint; using verified index in block"
-        );
-        return Ok(actual_index);
+    if let Some(actual) = txs.iter().position(|tx| tx.inner.tx_hash() == tx_hash) {
+        warn!(block_hash = %block.header.hash, %tx_hash, hinted_index, actual, "Transaction index differed from upstream hint");
+        return Ok(actual);
     }
-    warn!(
-        block_hash = %block.header.hash,
-        tx_hash = %tx_hash,
-        hinted_index,
-        tx_count = txs.len(),
-        "Requested transaction not found in fetched block"
-    );
-    Err(eyre::eyre!(
-        "transaction {tx_hash} not found in block {} (hinted index {hinted_index})",
-        block.header.hash
-    )
-    .into())
+    Err(eyre::eyre!("transaction {tx_hash} not found in block {}", block.header.hash).into())
 }
 
 /// In-memory-only [`ContractStore`] used as [`ContractCache`]'s backing store in

@@ -440,7 +440,7 @@ async fn main() -> Result<()> {
             trace_timeout_secs = limits.timeout.as_secs(),
             "Admission concurrency exceeds trace worker concurrency; admitted requests beyond \
              --trace-max-concurrent wait on the trace pool while holding fetched block data and \
-             admission permits up to --trace-timeout-secs from request start"
+             admission permits up to --trace-timeout-secs"
         );
     }
 

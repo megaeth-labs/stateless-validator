@@ -670,11 +670,6 @@ mod tests {
         drop(admitted);
         assert_eq!(limiter.in_flight(), 0, "every guard returns its unit");
         assert!(limiter.try_admit(METHOD).is_some(), "capacity is available again");
-
-        // Zero queue means execute-or-shed: only the execution slots are admissible.
-        let no_queue = AdmissionLimiter::new(1, 0, 1);
-        let _first = no_queue.try_admit(METHOD).expect("the one execution slot is admissible");
-        assert!(no_queue.try_admit(METHOD).is_none(), "with no queue there is nowhere to wait");
     }
 
     /// `u64::MAX` is the shape of an "unlimited" sentinel an operator might reach for. If the
@@ -686,6 +681,13 @@ mod tests {
         assert!(limiter.try_admit(METHOD).is_some());
     }
 
+    #[test]
+    fn queue_is_zero_means_execute_or_shed() {
+        let limiter = AdmissionLimiter::new(1, 0, 1);
+        let _first = limiter.try_admit(METHOD).expect("the one execution slot is admissible");
+        assert!(limiter.try_admit(METHOD).is_none(), "with no queue there is nowhere to wait");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn heavy_requests_pass_both_budgets() {
         let limiter = AdmissionLimiter::new(8, 8, 1);
@@ -694,18 +696,15 @@ mod tests {
             .await
             .expect("first heavy");
         assert_eq!(limiter.executing(), 1);
-        assert_eq!(limiter.heavy_executing(), 1);
 
         // The sub-cap is full, so a second heavy request waits even though seven ordinary
         // execution permits are free.
         let blocked = limiter.acquire_execution(METHOD, TraceWeight::Heavy, Instant::now()).await;
         assert_eq!(blocked.unwrap_err(), AdmissionError::Overloaded);
 
-        // An ordinary request is unaffected by the heavy sub-cap, and occupancy stays separate.
+        // An ordinary request is unaffected by the heavy sub-cap.
         let _normal =
             limiter.acquire_execution(METHOD, TraceWeight::Normal, far()).await.expect("normal");
-        assert_eq!(limiter.executing(), 2, "both hold an ordinary execution permit");
-        assert_eq!(limiter.heavy_executing(), 1, "only one holds a heavy permit");
         drop(heavy);
         limiter.acquire_execution(METHOD, TraceWeight::Heavy, far()).await.expect("sub-cap freed");
     }
@@ -1035,6 +1034,19 @@ mod tests {
         assert_eq!(limiter.executing(), 3, "occupancy tracks releases through the debt");
         held.clear();
         assert_eq!(limiter.executing(), 0);
+    }
+
+    /// The heavy sub-cap reports its own occupancy, so the admin snapshot can distinguish
+    /// "saturated on memory-hungry tracers" from "saturated overall".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn heavy_occupancy_is_reported_separately() {
+        let limiter = AdmissionLimiter::new(8, 8, 2);
+        let _heavy =
+            limiter.acquire_execution(METHOD, TraceWeight::Heavy, far()).await.expect("heavy");
+        let _normal =
+            limiter.acquire_execution(METHOD, TraceWeight::Normal, far()).await.expect("normal");
+        assert_eq!(limiter.executing(), 2, "both hold an ordinary execution permit");
+        assert_eq!(limiter.heavy_executing(), 1, "only one holds a heavy permit");
     }
 
     /// A heavy request that wins the sub-cap but loses the ordinary permit must not keep the

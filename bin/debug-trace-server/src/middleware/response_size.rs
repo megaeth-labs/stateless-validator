@@ -125,7 +125,7 @@ mod tests {
 
     #[derive(Clone)]
     struct MockService {
-        body: Bytes,
+        body: &'static str,
     }
 
     impl Service<HttpRequest<Full<Bytes>>> for MockService {
@@ -138,33 +138,73 @@ mod tests {
         }
 
         fn call(&mut self, _req: HttpRequest<Full<Bytes>>) -> Self::Future {
-            let body = self.body.clone();
-            Box::pin(async move { Ok(HttpResponse::new(Full::new(body))) })
+            let body = self.body;
+            Box::pin(async move { Ok(HttpResponse::new(Full::new(Bytes::from(body)))) })
         }
     }
 
     #[tokio::test]
-    async fn test_response_size_header() {
-        for (body, expected) in [
-            (Bytes::new(), 0u64),
-            (Bytes::from_static(b"hello world"), 11),
-            (Bytes::from(vec![b'x'; 1_000_000]), 1_000_000),
-        ] {
-            let mut service = ResponseSizeLayer.layer(MockService { body });
-            let response = service.call(HttpRequest::new(Full::new(Bytes::new()))).await.unwrap();
-            let header = response
-                .headers()
-                .get(RESPONSE_SIZE_HEADER_NAME)
-                .expect("x-response-size header should exist");
-            let size: u64 = header.to_str().unwrap().parse().unwrap();
-            assert_eq!(size, expected);
-        }
+    async fn test_response_size_header_set() {
+        let mock = MockService { body: "hello world" };
+        let layer = ResponseSizeLayer;
+        let mut service = layer.layer(mock);
+
+        let req = HttpRequest::new(Full::new(Bytes::new()));
+        let response = service.call(req).await.unwrap();
+
+        let header = response
+            .headers()
+            .get(RESPONSE_SIZE_HEADER_NAME)
+            .expect("x-response-size header should exist");
+        let size: u64 = header.to_str().unwrap().parse().unwrap();
+        assert_eq!(size, 11); // "hello world" = 11 bytes
+    }
+
+    #[tokio::test]
+    async fn test_response_size_empty_body() {
+        let mock = MockService { body: "" };
+        let layer = ResponseSizeLayer;
+        let mut service = layer.layer(mock);
+
+        let req = HttpRequest::new(Full::new(Bytes::new()));
+        let response = service.call(req).await.unwrap();
+
+        let header = response
+            .headers()
+            .get(RESPONSE_SIZE_HEADER_NAME)
+            .expect("x-response-size header should exist");
+        let size: u64 = header.to_str().unwrap().parse().unwrap();
+        assert_eq!(size, 0);
+    }
+
+    #[tokio::test]
+    async fn test_response_size_large_body() {
+        let large = "x".repeat(1_000_000);
+        let large_static: &'static str = Box::leak(large.into_boxed_str());
+        let mock = MockService { body: large_static };
+        let layer = ResponseSizeLayer;
+        let mut service = layer.layer(mock);
+
+        let req = HttpRequest::new(Full::new(Bytes::new()));
+        let response = service.call(req).await.unwrap();
+
+        let header = response
+            .headers()
+            .get(RESPONSE_SIZE_HEADER_NAME)
+            .expect("x-response-size header should exist");
+        let size: u64 = header.to_str().unwrap().parse().unwrap();
+        assert_eq!(size, 1_000_000);
     }
 
     #[test]
-    fn test_format_u64() {
+    fn test_format_u64_zero() {
         let mut buf = [0u8; 24];
         assert_eq!(format_u64(0, &mut buf), Some("0"));
+    }
+
+    #[test]
+    fn test_format_u64_max() {
+        let mut buf = [0u8; 24];
         assert_eq!(format_u64(u64::MAX, &mut buf), Some("18446744073709551615"));
     }
 }
