@@ -229,10 +229,11 @@ The background chain-sync prefetch routes by freshness against the last observed
 | `bin/debug-trace-server/src/cli.rs`                                                            | CLI arguments, defaults, and startup flag validation                                 |
 | `bin/debug-trace-server/src/chain_sync.rs`                                                     | TraceFetcher, TraceProcessor, TraceHooks                                             |
 | `bin/debug-trace-server/src/middleware/{mod,body_metrics,compression,response_size,timing}.rs` | HTTP middleware stack (body metrics, compression, response size, CPU timing)         |
-| `bin/debug-trace-server/src/rpc/service/{mod,tests}.rs`                                        | RPC method definitions, handlers, and service unit tests                             |
-| `bin/debug-trace-server/src/rpc/single_flight.rs`                                              | Cancellation-safe single-flight coalescing for `debug_traceTransaction`              |
+| `bin/debug-trace-server/src/rpc/service.rs`                                                    | RPC method definitions and handlers                                                  |
+| `bin/debug-trace-server/src/rpc/single_flight.rs`                                              | Cancellation-safe single-flight coalescing for cacheable block and transaction traces |
 | `bin/debug-trace-server/src/rpc/middleware.rs`                                                 | Concurrent execution of inbound JSON-RPC batch entries                               |
-| `bin/debug-trace-server/src/tracing_executor/{mod,guard,pool,tests}.rs`                        | Stateless trace execution, `GuardInspector` bounds, blocking `TracePool`, and tests  |
+| `bin/debug-trace-server/src/tracing_executor.rs`                                               | Stateless trace execution for Geth (`debug_*`) and Parity (`trace_*`) RPC methods    |
+| `bin/debug-trace-server/src/tracing_executor/guard.rs`                                         | `GuardInspector` execution bounds and dedicated blocking `TracePool`                 |
 | `bin/debug-trace-server/src/data_provider/{mod,test_support,tests}.rs`                         | Block data fetching with single-flight coalescing                                    |
 | `bin/debug-trace-server/src/block_data_cache.rs`                                               | `BlockData` and bounded in-memory cache keyed by block hash                          |
 | `bin/debug-trace-server/src/rpc/admission.rs`                                                  | Inbound admission gate: resizable FIFO limiter, guards, `RpcServiceT` layer          |
