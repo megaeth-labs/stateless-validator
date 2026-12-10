@@ -79,53 +79,61 @@ impl Default for ResponseCacheConfig {
 pub enum CachedResource {
     /// Debug trace block data (from `debug_traceBlockByNumber` or `debug_traceBlockByHash`)
     DebugTraceBlock,
+    /// Debug trace transaction data (from `debug_traceTransaction`), carrying the tx hash.
+    DebugTraceTransaction(B256),
     /// Parity trace block data (from `trace_block`)
     TraceBlock,
 }
 
-/// Hashable mirror of alloy's [`CallConfig`] (upstream derives `Eq` but not `Hash`).
+/// Hashable, canonical mirror of alloy's [`CallConfig`] (upstream derives `Eq` but not `Hash`).
+///
+/// Optional booleans are normalized via `unwrap_or_default()` so omitted and explicit `false`
+/// fields collapse onto identical cache and single-flight keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct CallConfigKey {
-    only_top_call: Option<bool>,
-    with_log: Option<bool>,
+    only_top_call: bool,
+    with_log: bool,
 }
 
 impl From<CallConfig> for CallConfigKey {
     fn from(config: CallConfig) -> Self {
-        Self { only_top_call: config.only_top_call, with_log: config.with_log }
+        Self {
+            only_top_call: config.only_top_call.unwrap_or_default(),
+            with_log: config.with_log.unwrap_or_default(),
+        }
     }
 }
 
-/// Hashable mirror of alloy's [`PreStateConfig`].
+/// Hashable, canonical mirror of alloy's [`PreStateConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PreStateConfigKey {
-    diff_mode: Option<bool>,
-    disable_code: Option<bool>,
-    disable_storage: Option<bool>,
+    diff_mode: bool,
+    disable_code: bool,
+    disable_storage: bool,
 }
 
 impl From<PreStateConfig> for PreStateConfigKey {
     fn from(config: PreStateConfig) -> Self {
         Self {
-            diff_mode: config.diff_mode,
-            disable_code: config.disable_code,
-            disable_storage: config.disable_storage,
+            diff_mode: config.is_diff_mode(),
+            disable_code: !config.code_enabled(),
+            disable_storage: !config.storage_enabled(),
         }
     }
 }
 
-/// Hashable mirror of alloy's [`FlatCallConfig`].
+/// Hashable, canonical mirror of alloy's [`FlatCallConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FlatCallConfigKey {
-    convert_parity_errors: Option<bool>,
-    include_precompiles: Option<bool>,
+    convert_parity_errors: bool,
+    include_precompiles: bool,
 }
 
 impl From<FlatCallConfig> for FlatCallConfigKey {
     fn from(config: FlatCallConfig) -> Self {
         Self {
-            convert_parity_errors: config.convert_parity_errors,
-            include_precompiles: config.include_precompiles,
+            convert_parity_errors: config.convert_parity_errors.unwrap_or_default(),
+            include_precompiles: config.include_precompiles.unwrap_or_default(),
         }
     }
 }
@@ -193,14 +201,14 @@ pub enum RequestShape {
     Cacheable(ResponseVariant),
     /// Valid but must bypass the cache (read and write); carries its metrics label.
     Bypass(&'static str),
-    /// A config-reading builtin (call/prestate/flatCall) with a type-malformed
-    /// `tracerConfig`: the request must be rejected before executing. The label is the
-    /// tracer's own shape label.
+    /// A config-reading builtin (`callTracer`/`prestateTracer`/`flatCallTracer`/`muxTracer`)
+    /// with an invalid `tracerConfig`: the request must be rejected before executing. The label
+    /// is the tracer's own shape label.
     InvalidTracerConfig {
-        /// Shape label of the tracer whose config failed to parse.
+        /// Shape label of the tracer whose config failed to parse or validate.
         label: &'static str,
-        /// The deserialization failure.
-        error: serde_json::Error,
+        /// The parsing or validation failure.
+        error: String,
     },
     /// A builtin tracer this server does not implement: the request must be rejected
     /// before any block data is fetched or executed.
@@ -217,17 +225,16 @@ impl RequestShape {
     /// bare default struct-logger request (no tracer, no `tracerConfig`, default
     /// `opts.config` — those flags change struct-logger output).
     ///
-    /// Bypassed: JS tracers (the response depends on the tracer source, which has no place
-    /// in a bounded key), `muxTracer`, and struct-logger requests with non-default
-    /// `opts.config`. The unimplemented `erc7562Tracer` classifies as [`Self::Unsupported`]
-    /// and is rejected at the gate.
+    /// Bypassed: `muxTracer` and struct-logger requests with non-default `opts.config`.
+    /// Unsupported: `erc7562Tracer` and custom JS tracers classify as [`Self::Unsupported`]
+    /// and are rejected at the gate before any block fetch or worker execution.
     pub fn classify(opts: &GethDebugTracingOptions) -> Self {
         use alloy_rpc_types_trace::geth::{GethDebugBuiltInTracerType, GethDebugTracerType};
 
         match &opts.tracer {
             None => {
-                let pure_default = opts.tracer_config.is_null() &&
-                    opts.config == GethDefaultTracingOptions::default();
+                let pure_default =
+                    opts.tracer_config.is_null() && is_default_struct_logger_config(&opts.config);
                 if pure_default {
                     Self::Cacheable(ResponseVariant::Default)
                 } else {
@@ -261,12 +268,29 @@ impl RequestShape {
                 }
                 // Exhaustive on purpose: a future alloy builtin variant must make an
                 // explicit cache-whitelist decision here instead of silently bypassing.
-                GethDebugBuiltInTracerType::MuxTracer => Self::Bypass("mux_tracer"),
+                // Validate `muxTracer` sub-tracers upfront so non-builtin/JS sub-tracers,
+                // nested `muxTracer`, `erc7562Tracer`, and malformed sub-configs fail with
+                // `-32602` before any block fetch or worker execution.
+                GethDebugBuiltInTracerType::MuxTracer => {
+                    let validated = opts
+                        .tracer_config
+                        .clone()
+                        .into_mux_config()
+                        .map_err(|e| e.to_string())
+                        .and_then(|config| {
+                            revm_inspectors::tracing::MuxInspector::try_from_config(config)
+                                .map_err(|e| e.to_string())
+                        });
+                    match validated {
+                        Ok(_) => Self::Bypass("mux_tracer"),
+                        Err(error) => Self::InvalidTracerConfig { label: "mux_tracer", error },
+                    }
+                }
                 GethDebugBuiltInTracerType::Erc7562Tracer => {
                     Self::Unsupported { label: "erc7562_tracer" }
                 }
             },
-            Some(GethDebugTracerType::JsTracer(_)) => Self::Bypass("js_tracer"),
+            Some(GethDebugTracerType::JsTracer(_)) => Self::Unsupported { label: "js_tracer" },
         }
     }
 
@@ -281,7 +305,7 @@ impl RequestShape {
     ) -> Self {
         match parse(opts.tracer_config.clone()) {
             Ok(config) => Self::Cacheable(wrap(config)),
-            Err(error) => Self::InvalidTracerConfig { label, error },
+            Err(error) => Self::InvalidTracerConfig { label, error: error.to_string() },
         }
     }
 
@@ -328,6 +352,18 @@ impl RequestShape {
             _ => None,
         }
     }
+}
+
+/// Returns `true` when `config` matches the effective defaults of
+/// [`GethDefaultTracingOptions::default()`]: memory and return-data capture disabled, stack and
+/// storage capture enabled, debug disabled, and unlimited step count.
+fn is_default_struct_logger_config(config: &GethDefaultTracingOptions) -> bool {
+    !config.is_memory_enabled() &&
+        config.is_stack_enabled() &&
+        config.is_storage_enabled() &&
+        !config.is_return_data_enabled() &&
+        !config.debug.unwrap_or(false) &&
+        config.limit.unwrap_or(0) == 0
 }
 
 /// Cache key: resource type + block hash + response variant.
@@ -480,7 +516,9 @@ impl ResponseCache {
     /// Returns the cache metrics for a given resource type.
     fn metrics_for_resource(&self, resource: CachedResource) -> &CacheMetrics {
         match resource {
-            CachedResource::DebugTraceBlock => &self.inner.metrics_debug_trace,
+            CachedResource::DebugTraceBlock | CachedResource::DebugTraceTransaction(_) => {
+                &self.inner.metrics_debug_trace
+            }
             CachedResource::TraceBlock => &self.inner.metrics_trace,
         }
     }
@@ -502,6 +540,25 @@ impl ResponseCache {
         } else {
             self.inner.misses.fetch_add(1, Ordering::Relaxed);
             metrics.record_miss();
+        }
+        result
+    }
+
+    /// Re-checks the cache for a request that already recorded an initial miss.
+    ///
+    /// Records a hit if a concurrent flight populated the entry in the meantime, without
+    /// double-counting a miss when the entry is still absent.
+    pub fn recheck(
+        &self,
+        resource: CachedResource,
+        block_hash: B256,
+        variant: ResponseVariant,
+    ) -> Option<RawJson> {
+        let key = ResponseCacheKey::new(resource, block_hash, variant);
+        let result = self.inner.cache.get(&key);
+        if result.is_some() {
+            self.inner.hits.fetch_add(1, Ordering::Relaxed);
+            self.metrics_for_resource(resource).record_hit();
         }
         result
     }
@@ -648,16 +705,31 @@ mod tests {
         let bare = GethDebugTracingOptions::default();
         assert_eq!(variant_of(&bare), ResponseVariant::Default);
 
-        // Struct-logger flags change struct-logger output, so any non-default config must
-        // bypass the cache instead of colliding with the bare-default entry.
-        let with_flags = GethDebugTracingOptions {
-            config: GethDefaultTracingOptions { disable_storage: Some(true), ..Default::default() },
-            ..Default::default()
-        };
-        assert!(matches!(
-            RequestShape::classify(&with_flags),
-            RequestShape::Bypass("struct_logger_config")
-        ));
+        // Explicit default flags collapse onto `Default`; non-default flags bypass the cache.
+        for equivalent in [
+            GethDefaultTracingOptions { disable_memory: Some(true), ..Default::default() },
+            GethDefaultTracingOptions { disable_stack: Some(false), ..Default::default() },
+            GethDefaultTracingOptions { disable_storage: Some(false), ..Default::default() },
+            GethDefaultTracingOptions { enable_return_data: Some(false), ..Default::default() },
+            GethDefaultTracingOptions { debug: Some(false), limit: Some(0), ..Default::default() },
+        ] {
+            let opts = GethDebugTracingOptions { config: equivalent, ..Default::default() };
+            assert_eq!(variant_of(&opts), ResponseVariant::Default);
+        }
+
+        for non_default in [
+            GethDefaultTracingOptions { enable_memory: Some(true), ..Default::default() },
+            GethDefaultTracingOptions { disable_storage: Some(true), ..Default::default() },
+            GethDefaultTracingOptions { enable_return_data: Some(true), ..Default::default() },
+            GethDefaultTracingOptions { debug: Some(true), ..Default::default() },
+            GethDefaultTracingOptions { limit: Some(10), ..Default::default() },
+        ] {
+            let opts = GethDebugTracingOptions { config: non_default, ..Default::default() };
+            assert!(matches!(
+                RequestShape::classify(&opts),
+                RequestShape::Bypass("struct_logger_config")
+            ));
+        }
 
         let with_tracer_config = GethDebugTracingOptions {
             tracer_config: GethDebugTracerConfig(json!({"some": "config"})),
@@ -670,15 +742,36 @@ mod tests {
     }
 
     #[test]
-    fn classify_bypasses_js_and_mux() {
+    fn classify_rejects_js_and_validates_mux() {
         let js = GethDebugTracingOptions {
             tracer: Some(GethDebugTracerType::JsTracer("{fault: () => {}}".to_string())),
             ..Default::default()
         };
-        assert!(matches!(RequestShape::classify(&js), RequestShape::Bypass("js_tracer")));
+        assert!(matches!(
+            RequestShape::classify(&js),
+            RequestShape::Unsupported { label: "js_tracer" }
+        ));
 
-        let mux = builtin_opts(GethDebugBuiltInTracerType::MuxTracer);
-        assert!(matches!(RequestShape::classify(&mux), RequestShape::Bypass("mux_tracer")));
+        let mux = |config| with_config(GethDebugBuiltInTracerType::MuxTracer, config);
+        let valid_mux = mux(json!({"callTracer": {}}));
+        assert!(matches!(RequestShape::classify(&valid_mux), RequestShape::Bypass("mux_tracer")));
+
+        // A JS sub-tracer key, a nested `muxTracer`, an unsupported sub-tracer, and an unknown
+        // tracer name must all be rejected upfront.
+        for config in [
+            json!({"{fault: () => {}}": {}}),
+            json!({"muxTracer": {"callTracer": {}}}),
+            json!({"erc7562Tracer": {}}),
+            json!({"notATracer": {}}),
+        ] {
+            assert!(
+                matches!(
+                    RequestShape::classify(&mux(config.clone())),
+                    RequestShape::InvalidTracerConfig { label: "mux_tracer", .. }
+                ),
+                "{config}"
+            );
+        }
     }
 
     /// The reviewer's blocking case: `tracerConfig` must not be able to mint unlimited
@@ -703,6 +796,36 @@ mod tests {
         // Explicit null equals bare.
         let null_config = with_config(call, serde_json::Value::Null);
         assert_eq!(variant_of(&null_config), variant_of(&builtin_opts(call)));
+
+        // Explicit `false` defaults collapse onto omitted fields for every config-reading builtin.
+        assert_eq!(
+            variant_of(&with_config(call, json!({"onlyTopCall": false, "withLog": false}))),
+            variant_of(&builtin_opts(call)),
+        );
+        let prestate = GethDebugBuiltInTracerType::PreStateTracer;
+        assert_eq!(
+            variant_of(&with_config(
+                prestate,
+                json!({"diffMode": false, "disableCode": false, "disableStorage": false})
+            )),
+            variant_of(&builtin_opts(prestate)),
+        );
+        assert_ne!(
+            variant_of(&with_config(prestate, json!({"diffMode": true}))),
+            variant_of(&builtin_opts(prestate)),
+        );
+        let flat = GethDebugBuiltInTracerType::FlatCallTracer;
+        assert_eq!(
+            variant_of(&with_config(
+                flat,
+                json!({"convertParityErrors": false, "includePrecompiles": false})
+            )),
+            variant_of(&builtin_opts(flat)),
+        );
+        assert_ne!(
+            variant_of(&with_config(flat, json!({"includePrecompiles": true}))),
+            variant_of(&builtin_opts(flat)),
+        );
 
         // Semantically different configs stay distinct.
         let top_only = with_config(call, json!({"onlyTopCall": true}));
@@ -781,7 +904,8 @@ mod tests {
     /// metrics, and "cacheable" is exactly the complement of the bypass/invalid shapes.
     #[test]
     fn shape_label_matches_cacheability() {
-        let bypass = ["struct_logger_config", "js_tracer", "mux_tracer"];
+        let bypass = ["struct_logger_config", "mux_tracer"];
+        let unsupported = ["js_tracer", "erc7562_tracer"];
         let cases = [
             GethDebugTracingOptions::default(),
             builtin_opts(GethDebugBuiltInTracerType::CallTracer),
@@ -789,7 +913,7 @@ mod tests {
             builtin_opts(GethDebugBuiltInTracerType::FourByteTracer),
             builtin_opts(GethDebugBuiltInTracerType::NoopTracer),
             builtin_opts(GethDebugBuiltInTracerType::FlatCallTracer),
-            builtin_opts(GethDebugBuiltInTracerType::MuxTracer),
+            with_config(GethDebugBuiltInTracerType::MuxTracer, json!({"callTracer": {}})),
             GethDebugTracingOptions {
                 tracer: Some(GethDebugTracerType::JsTracer("{}".to_string())),
                 ..Default::default()
@@ -814,7 +938,7 @@ mod tests {
             );
             assert_eq!(
                 shape.cache_variant().is_some(),
-                !bypass.contains(&label),
+                !bypass.contains(&label) && !unsupported.contains(&label),
                 "cacheability must match the shape classification for {label}"
             );
         }

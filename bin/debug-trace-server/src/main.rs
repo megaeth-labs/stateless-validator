@@ -80,8 +80,8 @@ mod tracing_executor;
 
 use block_data_cache::{BLOCK_DATA_CACHE_SHARDS, BlockDataCache};
 use cli::{
-    Args, MAX_REQUEST_BODY_SIZE, admin_bind_addr, old_block_witness_timeout_secs, validate_args,
-    witness_endpoint_chain,
+    Args, MAX_REQUEST_BODY_SIZE, admin_bind_addr, old_block_witness_timeout_secs, trace_limits,
+    trace_max_concurrent, validate_args, witness_endpoint_chain,
 };
 use data_provider::{DataProvider, NoopContractStore, WitnessFetchConfig};
 use r2_witness::R2WitnessSource;
@@ -421,12 +421,36 @@ async fn main() -> Result<()> {
         ),
     }
 
+    let limits = trace_limits(&args);
+    let trace_pool = tracing_executor::TracePool::new(trace_max_concurrent(&args), limits)?;
+    info!(
+        trace_max_concurrent = trace_pool.max_concurrent(),
+        trace_timeout_secs = limits.timeout.as_secs(),
+        trace_max_call_frames = limits.max_call_frames,
+        trace_max_logs = limits.max_logs,
+        trace_max_struct_log_bytes = limits.max_struct_log_bytes,
+        "Trace execution pool initialized"
+    );
+    if let Some(limiter) = &admission &&
+        limiter.max_concurrent() > trace_pool.max_concurrent() as u64
+    {
+        warn!(
+            admission_max_concurrent = limiter.max_concurrent(),
+            trace_max_concurrent = trace_pool.max_concurrent(),
+            trace_timeout_secs = limits.timeout.as_secs(),
+            "Admission concurrency exceeds trace worker concurrency; admitted requests beyond \
+             --trace-max-concurrent wait on the trace pool while holding fetched block data and \
+             admission permits up to --trace-timeout-secs"
+        );
+    }
+
     // Create RPC context and module
     let ctx = RpcContext::new(
         data_provider,
         chain_spec,
         response_cache,
         admission.clone(),
+        trace_pool,
         args.max_response_size as usize,
     );
 

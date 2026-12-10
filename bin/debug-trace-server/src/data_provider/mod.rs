@@ -39,9 +39,10 @@ use std::{
 };
 
 use alloy_primitives::{B256, map::HashMap};
-use alloy_rpc_types_eth::{Block, BlockId, BlockNumberOrTag};
+use alloy_rpc_types_eth::{Block, BlockId, BlockNumberOrTag, BlockTransactions};
 use dashmap::DashMap;
 use futures::{FutureExt, future::Shared};
+use op_alloy_network::TransactionResponse as _;
 use op_alloy_rpc_types::Transaction;
 use quick_cache::sync::Cache;
 use revm::state::Bytecode;
@@ -750,14 +751,13 @@ impl DataProvider {
         Ok(data)
     }
 
-    /// Gets block data for a transaction by its hash. A single deadline covers the transaction
-    /// lookup and the subsequent block-data fetch.
-    #[instrument(skip(self), name = "get_block_data_for_tx", fields(tx_hash = %tx_hash))]
-    pub async fn get_block_data_for_tx(
+    /// Resolves a transaction hash to its mined block coordinates under `deadline`.
+    #[instrument(skip(self), name = "resolve_tx_location", fields(tx_hash = %tx_hash))]
+    pub async fn resolve_tx_location(
         &self,
         tx_hash: B256,
         deadline: Instant,
-    ) -> DataProviderResult<(Arc<BlockData>, usize)> {
+    ) -> DataProviderResult<TxLocation> {
         trace!(tx_hash = %tx_hash, "Looking up transaction");
 
         // Fetch the transaction to find its block. The outer result is `Err(Deadline)`; the
@@ -780,9 +780,20 @@ impl DataProvider {
             "Transaction located in block"
         );
 
-        // A mined tx carries its block number next to the hash; missing it is not a reason
-        // to fail the request, just to fall back to number discovery in the fetch pipeline.
-        let data = self.get_block_data(block_hash, tx.block_number, deadline).await?;
+        Ok(TxLocation { block_hash, block_number: tx.block_number, tx_index })
+    }
+
+    /// Gets block data and verified transaction index for `tx_hash`. A single deadline covers
+    /// the transaction lookup and the subsequent block-data fetch.
+    #[instrument(skip(self), name = "get_block_data_for_tx", fields(tx_hash = %tx_hash))]
+    pub async fn get_block_data_for_tx(
+        &self,
+        tx_hash: B256,
+        deadline: Instant,
+    ) -> DataProviderResult<(Arc<BlockData>, usize)> {
+        let loc = self.resolve_tx_location(tx_hash, deadline).await?;
+        let data = self.get_block_data(loc.block_hash, loc.block_number, deadline).await?;
+        let tx_index = verify_tx_index(&data.block, tx_hash, loc.tx_index)?;
         Ok((data, tx_index))
     }
 
@@ -1464,6 +1475,37 @@ async fn resolve_contracts_inner(
 
     contracts.extend(new_contracts);
     Ok(contracts)
+}
+
+/// Resolved block coordinates of a mined transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxLocation {
+    /// Canonical hash of the block containing the transaction.
+    pub block_hash: B256,
+    /// Optional block number reported alongside the transaction lookup.
+    pub block_number: Option<u64>,
+    /// Zero-based index of the transaction within its block.
+    pub tx_index: usize,
+}
+
+/// Verifies that `tx_hash` is present in `block`, checking `hinted_index` first and falling back
+/// to a linear scan if the transaction sits at a different index within the same block.
+pub(crate) fn verify_tx_index(
+    block: &Block<Transaction>,
+    tx_hash: B256,
+    hinted_index: usize,
+) -> DataProviderResult<usize> {
+    let BlockTransactions::Full(txs) = &block.transactions else {
+        return Err(eyre::eyre!("block {} missing full transactions", block.header.hash).into());
+    };
+    if txs.get(hinted_index).is_some_and(|tx| tx.inner.tx_hash() == tx_hash) {
+        return Ok(hinted_index);
+    }
+    if let Some(actual) = txs.iter().position(|tx| tx.inner.tx_hash() == tx_hash) {
+        warn!(block_hash = %block.header.hash, %tx_hash, hinted_index, actual, "Transaction index differed from upstream hint");
+        return Ok(actual);
+    }
+    Err(eyre::eyre!("transaction {tx_hash} not found in block {}", block.header.hash).into())
 }
 
 /// In-memory-only [`ContractStore`] used as [`ContractCache`]'s backing store in
