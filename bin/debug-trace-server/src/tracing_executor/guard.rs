@@ -322,14 +322,33 @@ impl<I> GuardInspector<I> {
     pub(super) fn activate(&mut self) {
         self.active = true;
     }
-    pub(super) fn inner(&self) -> &I {
-        &self.inner
+
+    /// Checks runtime bounds, runs `build` with shared access to the wrapped inspector and
+    /// bounds context, and re-checks runtime bounds before returning so an aborted or expired
+    /// trace never builds or returns `Ok`.
+    pub(super) fn build_with<T, E: From<TraceAbort>>(
+        &self,
+        build: impl FnOnce(&I, &TraceExecutionContext) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if let Some(abort) = &self.abort {
+            return Err(abort.clone().into());
+        }
+        self.ctx.check_runtime()?;
+        let out = build(&self.inner, &self.ctx)?;
+        self.ctx.check_runtime()?;
+        Ok(out)
     }
-    pub(super) fn inner_mut(&mut self) -> &mut I {
-        &mut self.inner
-    }
-    pub(super) fn ctx(&self) -> &TraceExecutionContext {
-        &self.ctx
+
+    /// Checks runtime bounds, runs `build` with mutable access to the wrapped inspector and
+    /// bounds context, and re-checks runtime bounds before returning.
+    pub(super) fn build_with_mut<T, E: From<TraceAbort>>(
+        &mut self,
+        build: impl FnOnce(&mut I, &TraceExecutionContext) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.checkpoint()?;
+        let out = build(&mut self.inner, &self.ctx)?;
+        self.checkpoint()?;
+        Ok(out)
     }
 
     /// Replaces the inner inspector between transactions, resetting per-tx counters while carrying
