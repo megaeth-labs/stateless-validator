@@ -1,426 +1,393 @@
-//! Light witness deserialization for tracing/execution.
-//!
-//! Execution-only consumers (e.g. debug-trace-server) read
-//! state from a witness but never verify its cryptographic proof. This module
-//! provides [`LightWitness`] — just the witnessed key-values and bucket
-//! subtree levels — plus two ways to obtain it cheaply:
-//!
-//! - [`LightWitness::from`] an already-decoded `SaltWitness` (copies only the light parts), and
-//! - [`LightWitnessFromSalt`], a serde adapter that decodes the light parts **directly from full
-//!   `SaltWitness` bytes**: the proof material is parsed structurally (so the stream stays in sync)
-//!   but read as raw bytes and discarded — no curve point is ever constructed or validated.
-//!
-//! ## Performance
-//!
-//! The full `SaltWitness` decode runs one `Element::from_bytes` (modular sqrt + subgroup check)
-//! per parent commitment; on large witnesses that elliptic-curve work dominates the decode even
-//! though salt parallelizes it across cores. The light decode skips all of it and is orders of
-//! magnitude cheaper, single-threaded.
-//!
-//! ## Safety model
-//!
-//! The zero-validation path performs no cryptographic checks: corrupt or
-//! malicious proof bytes decode successfully. Only use it where witness
-//! integrity is guaranteed elsewhere (trusted local storage, or a stream a
-//! validator has already verified). Never use it on the proof-verification
-//! path.
+//! Light witness deserialization for execution-only consumers (skips cryptographic proofs).
+use core::{
+    borrow::Borrow,
+    fmt,
+    hash::{Hash, Hasher},
+    ops::RangeInclusive,
+};
+use std::{boxed::Box, collections::BTreeMap, vec::Vec};
 
-use core::{fmt, ops::RangeInclusive};
-use std::{collections::BTreeMap, vec::Vec};
-
+use alloy_primitives::B256;
 use hashbrown::HashMap;
 use rustc_hash::FxBuildHasher;
 use salt::{
-    BucketId, BucketMeta, NodeId, SaltKey, SaltValue, bucket_metadata_key, traits::StateReader,
+    BucketId, BucketMeta, MAX_SALT_VALUE_BYTES, NodeId, SaltKey, SaltValue, bucket_metadata_key,
+    constant::{MAX_SUBTREE_LEVELS, NUM_META_BUCKETS},
+    traits::StateReader,
 };
 use serde::{Deserialize, Deserializer, Serialize};
-
 type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
-
-/// Light witness that only contains data needed for execution.
-///
-/// The derived `Serialize`/`Deserialize` round-trip this two-field struct in
-/// its own compact layout (used for local storage, e.g. the trace server DB).
-/// To decode from full `SaltWitness` bytes instead, use
-/// [`LightWitnessFromSalt`].
+const METADATA_BUCKET_LEVEL: u8 = 1;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LightWitness {
-    /// All witnessed key-value pairs (same as SaltWitness.kvs)
     pub kvs: BTreeMap<SaltKey, Option<SaltValue>>,
-    /// Bucket subtree levels (same as SaltProof.levels).
-    ///
-    /// Routed through [`salt::fx_hashmap_serde`] so we don't have to enable
-    /// `hashbrown/serde` (introduced when its transitive `serde_core 1.0.221+`
-    /// broke the then-current `alloy-tx-macros 1.0.23`; the indirection stays
-    /// so the workspace keeps control over what `hashbrown` pulls in).
     #[serde(with = "salt::fx_hashmap_serde")]
     pub levels: FxHashMap<BucketId, u8>,
 }
-
-/// Convert from &SaltWitness to LightWitness.
-///
-/// Clones only `kvs` and `levels` — the two fields needed for execution —
-/// without cloning the heavy cryptographic proof data (`parents_commitments`,
-/// IPA proof).
 impl From<&salt::SaltWitness> for LightWitness {
-    fn from(witness: &salt::SaltWitness) -> Self {
-        Self { kvs: witness.kvs.clone(), levels: witness.proof.levels.clone() }
+    fn from(w: &salt::SaltWitness) -> Self {
+        Self { kvs: w.kvs.clone(), levels: w.proof.levels.clone() }
     }
 }
-
-/// Newtype adapter whose `Deserialize` impl consumes a full `SaltWitness`
-/// stream and keeps only the light parts, skipping all elliptic-curve work
-/// (see the module docs for the safety model).
-///
-/// Use it positionally wherever full witness bytes are decoded, e.g.
-/// `bincode::serde::decode_from_slice::<(LightWitnessFromSalt, MptWitness), _>(..)`
-/// against bytes produced from `(SaltWitness, MptWitness)`.
+fn decode_legacy_salt_raw<S>(
+    bytes: &[u8],
+    init: impl FnOnce(usize) -> S,
+    mut push: impl FnMut(&mut S, SaltKey, Option<SaltValue>),
+) -> Result<(S, FxHashMap<BucketId, u8>, usize), &'static str> {
+    let mut p = 0usize;
+    let u64_at = |p: &mut usize| -> Result<u64, &'static str> {
+        let e = p.checked_add(8).ok_or("overflow")?;
+        let b: [u8; 8] = bytes.get(*p..e).ok_or("EOF")?.try_into().unwrap();
+        *p = e;
+        Ok(u64::from_le_bytes(b))
+    };
+    let len_at = |p: &mut usize| usize::try_from(u64_at(p)?).map_err(|_| "len overflow");
+    let nkv = len_at(&mut p)?;
+    let mut state = init(nkv);
+    for _ in 0..nkv {
+        let key = SaltKey(u64_at(&mut p)?);
+        let tag = *bytes.get(p).ok_or("EOF")?;
+        p += 1;
+        let val = match tag {
+            0 => None,
+            1 => {
+                let e = p.checked_add(MAX_SALT_VALUE_BYTES).ok_or("overflow")?;
+                let s = bytes.get(p..e).ok_or("EOF")?;
+                if 2 + s[0] as usize + s[1] as usize > MAX_SALT_VALUE_BYTES {
+                    return Err("SaltValue overrun");
+                }
+                p = e;
+                Some(SaltValue { data: s.try_into().unwrap() })
+            }
+            _ => return Err("invalid Option tag"),
+        };
+        push(&mut state, key, val);
+    }
+    let comm_b = len_at(&mut p)?.checked_mul(40).ok_or("overflow")?;
+    p = p.checked_add(comm_b).filter(|&x| x <= bytes.len()).ok_or("EOF")?;
+    let proof_b = len_at(&mut p)?;
+    p = p.checked_add(proof_b).filter(|&x| x <= bytes.len()).ok_or("EOF")?;
+    let nlev = len_at(&mut p)?;
+    let end = p
+        .checked_add(nlev.checked_mul(5).ok_or("overflow")?)
+        .filter(|&x| x <= bytes.len())
+        .ok_or("EOF")?;
+    let mut levels = FxHashMap::with_capacity_and_hasher(nlev.min(65_536), FxBuildHasher);
+    while p < end {
+        let (k, v) = (u32::from_le_bytes(bytes[p..p + 4].try_into().unwrap()), bytes[p + 4]);
+        p += 5;
+        if !(1..=MAX_SUBTREE_LEVELS as u8).contains(&v) ||
+            (k < NUM_META_BUCKETS as BucketId && v != METADATA_BUCKET_LEVEL) ||
+            levels.insert(k, v).is_some()
+        {
+            return Err("invalid or duplicate level");
+        }
+    }
+    Ok((state, levels, p))
+}
+impl LightWitness {
+    /// Decodes a [`LightWitness`] directly from bincode-legacy `SaltWitness` bytes,
+    /// skipping `parents_commitments` and IPA proof bytes in O(1) without EC work.
+    pub fn decode_legacy_from_salt_bytes(bytes: &[u8]) -> Result<(Self, usize), &'static str> {
+        let (kvs, levels, p) = decode_legacy_salt_raw(
+            bytes,
+            |_| BTreeMap::new(),
+            |m, k, v| {
+                m.insert(k, v);
+            },
+        )?;
+        Ok((Self { kvs, levels }, p))
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LightWitnessFromSalt(pub LightWitness);
-
 impl<'de> Deserialize<'de> for LightWitnessFromSalt {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        from_salt_witness::deserialize(deserializer).map(Self)
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        from_salt_witness::deserialize(d).map(Self)
     }
 }
-
-/// Decoding of a [`LightWitness`] from a full-`SaltWitness` serde stream —
-/// the implementation behind [`LightWitnessFromSalt`] (the only public
-/// surface; make this module public if a `#[serde(deserialize_with = ...)]`
-/// consumer ever appears).
-///
-/// The mirror types below must stay field-for-field congruent with
-/// `salt::SaltWitness` / `salt::SaltProof` (same field names, order, and wire
-/// shapes); the fixture tests in this module lock that in against real
-/// mainnet witnesses.
 mod from_salt_witness {
-    use serde::de::{MapAccess, Visitor};
+    use serde::de::{MapAccess, SeqAccess, Visitor};
 
     use super::*;
-
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<LightWitness, D::Error> {
-        let mirror = WitnessMirror::deserialize(d)?;
-        Ok(LightWitness { kvs: mirror.kvs, levels: mirror.proof.levels })
+        let m = WitnessMirror::deserialize(d)?;
+        Ok(LightWitness { kvs: m.kvs, levels: m.proof.levels })
     }
-
-    /// Serde-layout mirror of `salt::SaltWitness`.
     #[derive(Deserialize)]
     struct WitnessMirror {
         kvs: BTreeMap<SaltKey, Option<SaltValue>>,
         proof: ProofMirror,
     }
-
-    /// Serde-layout mirror of `salt::SaltProof`. Proof material is consumed as
-    /// raw bytes and dropped; only `levels` is materialized.
     #[derive(Deserialize)]
     struct ProofMirror {
-        #[serde(deserialize_with = "discard_parents_commitments")]
+        #[serde(deserialize_with = "discard_commitments")]
         #[allow(dead_code)]
         parents_commitments: (),
-        #[serde(deserialize_with = "discard_ipa_proof_bytes")]
+        #[serde(deserialize_with = "discard_bytes")]
         #[allow(dead_code)]
         proof: (),
         #[serde(with = "salt::fx_hashmap_serde")]
         levels: FxHashMap<BucketId, u8>,
     }
-
-    /// Consumes the `NodeId -> [u8; 32]` commitments map without building
-    /// anything: no `BTreeMap`, no `Element::from_bytes`, no subgroup checks.
-    fn discard_parents_commitments<'de, D: Deserializer<'de>>(d: D) -> Result<(), D::Error> {
-        struct DiscardMap;
-
-        impl<'de> Visitor<'de> for DiscardMap {
+    fn discard_commitments<'de, D: Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
             type Value = ();
-
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a map of NodeId to 32-byte compressed commitments")
+                f.write_str("NodeId -> [u8; 32] map")
             }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<(), A::Error> {
-                while access.next_entry::<NodeId, [u8; 32]>()?.is_some() {}
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<(), A::Error> {
+                while a.next_entry::<NodeId, [u8; 32]>()?.is_some() {}
                 Ok(())
             }
         }
-
-        d.deserialize_map(DiscardMap)
+        d.deserialize_map(V)
     }
-
-    /// Consumes the IPA proof exactly as it was written (`SerdeMultiPointProof`
-    /// serializes its `to_bytes()` output as a `Vec<u8>`) without calling
-    /// `MultiPointProof::from_bytes`.
-    fn discard_ipa_proof_bytes<'de, D: Deserializer<'de>>(d: D) -> Result<(), D::Error> {
-        Vec::<u8>::deserialize(d).map(drop)
+    fn discard_bytes<'de, D: Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ();
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("byte sequence")
+            }
+            fn visit_bytes<E>(self, _: &[u8]) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<(), A::Error> {
+                while a.next_element::<u8>()?.is_some() {}
+                Ok(())
+            }
+        }
+        d.deserialize_seq(V)
     }
 }
-
-/// Error type for LightWitness StateReader operations
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
 pub struct LightWitnessError {
     pub message: &'static str,
 }
-
-impl StateReader for LightWitness {
-    type Error = LightWitnessError;
-
-    fn value(&self, key: SaltKey) -> Result<Option<SaltValue>, Self::Error> {
-        match self.kvs.get(&key) {
-            Some(Some(value)) => Ok(Some(value.clone())),
-            Some(None) => Ok(None),
-            None => Err(LightWitnessError { message: "Key not in witness" }),
-        }
-    }
-
-    fn entries(
-        &self,
-        _range: RangeInclusive<SaltKey>,
-    ) -> Result<Vec<(SaltKey, SaltValue)>, Self::Error> {
-        Err(LightWitnessError { message: "Range queries not supported" })
-    }
-
-    fn metadata(&self, bucket_id: BucketId) -> Result<BucketMeta, Self::Error> {
-        let metadata_key = bucket_metadata_key(bucket_id);
-        match self.kvs.get(&metadata_key) {
-            Some(Some(salt_value)) => BucketMeta::try_from(salt_value)
-                .map_err(|_| LightWitnessError { message: "Failed to decode metadata" }),
-            // A well-formed witness never maps a metadata key to a deletion,
-            // but witness bytes are network input (and the light decode
-            // validates nothing) — this must be an error, not a panic: a
-            // panic here takes down the whole consumer (e.g. an RPC handler
-            // task) on one corrupt response.
-            Some(None) => {
-                Err(LightWitnessError { message: "Corrupt witness: metadata key maps to None" })
+macro_rules! impl_light_state_reader {
+    ($ty:ty, $plain_fast:expr) => {
+        impl StateReader for $ty {
+            type Error = LightWitnessError;
+            #[inline]
+            fn value(&self, key: SaltKey) -> Result<Option<SaltValue>, Self::Error> {
+                self.kvs
+                    .get(&key)
+                    .cloned()
+                    .ok_or(LightWitnessError { message: "Key not in witness" })
             }
-            None => Err(LightWitnessError { message: "Metadata not in witness" }),
-        }
-    }
-
-    fn bucket_used_slots(&self, bucket_id: BucketId) -> Result<u64, Self::Error> {
-        use salt::is_valid_data_bucket;
-
-        if !is_valid_data_bucket(bucket_id) {
-            return Ok(0);
-        }
-
-        let metadata = self.metadata(bucket_id)?;
-        let capacity = metadata.capacity;
-
-        let mut used_count = 0u64;
-        for slot in 0..capacity {
-            let salt_key = SaltKey::from((bucket_id, slot));
-            if self.value(salt_key)?.is_some() {
-                used_count += 1;
+            fn entries(
+                &self,
+                _: RangeInclusive<SaltKey>,
+            ) -> Result<Vec<(SaltKey, SaltValue)>, Self::Error> {
+                Err(LightWitnessError { message: "Range queries not supported" })
+            }
+            #[inline]
+            fn metadata(&self, id: BucketId) -> Result<BucketMeta, Self::Error> {
+                match self.kvs.get(&bucket_metadata_key(id)) {
+                    Some(Some(v)) => BucketMeta::try_from(v)
+                        .map_err(|_| LightWitnessError { message: "Failed to decode metadata" }),
+                    Some(None) => Err(LightWitnessError {
+                        message: "Corrupt witness: metadata key maps to None",
+                    }),
+                    None => Err(LightWitnessError { message: "Metadata not in witness" }),
+                }
+            }
+            fn bucket_used_slots(&self, id: BucketId) -> Result<u64, Self::Error> {
+                if !salt::is_valid_data_bucket(id) {
+                    return Ok(0);
+                }
+                let mut used = 0u64;
+                for slot in 0..self.metadata(id)?.capacity {
+                    if self.value(SaltKey::from((id, slot)))?.is_some() {
+                        used += 1;
+                    }
+                }
+                Ok(used)
+            }
+            #[inline]
+            fn plain_value_fast(&self, plain_key: &[u8]) -> Result<SaltKey, Self::Error> {
+                ($plain_fast)(self, plain_key)
+            }
+            #[inline]
+            fn get_subtree_levels(&self, id: BucketId) -> Result<usize, Self::Error> {
+                self.levels
+                    .get(&id)
+                    .map(|&l| l as usize)
+                    .ok_or(LightWitnessError { message: "Bucket root not in witness" })
             }
         }
-
-        Ok(used_count)
+    };
+}
+impl_light_state_reader!(LightWitness, |_: &Self, _: &[u8]| Err(LightWitnessError {
+    message: "plain_value_fast not supported",
+}));
+#[derive(Clone, Debug)]
+enum InlineKey {
+    Account([u8; 20]),
+    Storage([u8; 52]),
+    Other(Box<[u8]>),
+}
+impl InlineKey {
+    #[inline]
+    fn from_slice(s: &[u8]) -> Self {
+        match s.len() {
+            20 => Self::Account(s.try_into().unwrap()),
+            52 => Self::Storage(s.try_into().unwrap()),
+            _ => Self::Other(s.into()),
+        }
     }
-
-    fn plain_value_fast(&self, _plain_key: &[u8]) -> Result<SaltKey, Self::Error> {
-        Err(LightWitnessError { message: "plain_value_fast not supported" })
-    }
-
-    fn get_subtree_levels(&self, bucket_id: BucketId) -> Result<usize, Self::Error> {
-        self.levels
-            .get(&bucket_id)
-            .map(|&level| level as usize)
-            .ok_or(LightWitnessError { message: "Bucket root not in witness" })
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Account(b) => b,
+            Self::Storage(b) => b,
+            Self::Other(b) => b,
+        }
     }
 }
-
-/// Light witness executor that wraps LightWitness for execution.
-///
-/// This mirrors the `salt::Witness` struct but uses `LightWitness` internally
-/// instead of `SaltWitness`. It provides the same `StateReader` interface
-/// but with faster deserialization.
+impl PartialEq for InlineKey {
+    #[inline]
+    fn eq(&self, o: &Self) -> bool {
+        self.as_slice() == o.as_slice()
+    }
+}
+impl Eq for InlineKey {}
+impl Hash for InlineKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, s: &mut H) {
+        self.as_slice().hash(s);
+    }
+}
+impl Borrow<[u8]> for InlineKey {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
 #[derive(Clone, Debug)]
 pub struct LightWitnessExecutor {
-    /// Direct mapping from plain keys to their salt key locations.
-    /// Only contains keys that exist.
-    direct_lookup_tbl: HashMap<Vec<u8>, SaltKey>,
-    /// The underlying fast witness
-    light_witness: LightWitness,
+    direct_lookup_tbl: FxHashMap<InlineKey, SaltKey>,
+    kvs: FxHashMap<SaltKey, Option<SaltValue>>,
+    meta_kvs: Vec<(SaltKey, Option<SaltValue>)>,
+    levels: FxHashMap<BucketId, u8>,
 }
-
 impl From<LightWitness> for LightWitnessExecutor {
-    fn from(light_witness: LightWitness) -> Self {
-        let mut direct_lookup_tbl = HashMap::default();
-        for (salt_key, value) in &light_witness.kvs {
-            if salt_key.is_in_meta_bucket() {
-                continue;
+    fn from(w: LightWitness) -> Self {
+        let len = w.kvs.len();
+        let (mut direct_lookup_tbl, mut kvs, mut meta_kvs) = (
+            FxHashMap::with_capacity_and_hasher(len, FxBuildHasher),
+            FxHashMap::with_capacity_and_hasher(len, FxBuildHasher),
+            Vec::new(),
+        );
+        for (sk, val) in w.kvs {
+            if sk.is_in_meta_bucket() {
+                meta_kvs.push((sk, val.clone()));
+            } else if let Some(ref sv) = val {
+                direct_lookup_tbl.insert(InlineKey::from_slice(sv.key()), sk);
             }
-
-            if let Some(salt_value) = value {
-                let plain_key = salt_value.key().to_vec();
-                direct_lookup_tbl.insert(plain_key, *salt_key);
-            }
+            kvs.insert(sk, val);
         }
-
-        Self { direct_lookup_tbl, light_witness }
+        Self { direct_lookup_tbl, kvs, meta_kvs, levels: w.levels }
     }
 }
-
-impl StateReader for LightWitnessExecutor {
-    type Error = LightWitnessError;
-
-    fn value(&self, key: SaltKey) -> Result<Option<SaltValue>, Self::Error> {
-        self.light_witness.value(key)
-    }
-
-    fn entries(
-        &self,
-        range: RangeInclusive<SaltKey>,
-    ) -> Result<Vec<(SaltKey, SaltValue)>, Self::Error> {
-        self.light_witness.entries(range)
-    }
-
-    fn metadata(&self, bucket_id: BucketId) -> Result<BucketMeta, Self::Error> {
-        self.light_witness.metadata(bucket_id)
-    }
-
-    fn bucket_used_slots(&self, bucket_id: BucketId) -> Result<u64, Self::Error> {
-        self.light_witness.bucket_used_slots(bucket_id)
-    }
-
-    fn plain_value_fast(&self, plain_key: &[u8]) -> Result<SaltKey, Self::Error> {
-        match self.direct_lookup_tbl.get(plain_key) {
-            Some(salt_key) => Ok(*salt_key),
-            None => Err(LightWitnessError { message: "Plain key not in witness" }),
-        }
-    }
-
-    fn get_subtree_levels(&self, bucket_id: BucketId) -> Result<usize, Self::Error> {
-        self.light_witness.get_subtree_levels(bucket_id)
-    }
-}
-
+impl_light_state_reader!(LightWitnessExecutor, |s: &Self, k: &[u8]| {
+    s.direct_lookup_tbl
+        .get(k)
+        .copied()
+        .ok_or(LightWitnessError { message: "Plain key not in witness" })
+});
 impl LightWitnessExecutor {
-    /// Number of key-value entries in the underlying witness.
+    /// Decodes directly from bincode-legacy `SaltWitness` bytes into `FxHashMap`s, skipping the
+    /// intermediate `BTreeMap` and cryptographic proof bytes.
+    pub fn decode_legacy_from_salt_bytes(bytes: &[u8]) -> Result<(Self, usize), &'static str> {
+        let ((tbl, kvs, meta), levels, pos) = decode_legacy_salt_raw(
+            bytes,
+            |n| {
+                let cap = n.min(262_144);
+                (
+                    FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher),
+                    FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher),
+                    Vec::new(),
+                )
+            },
+            |(tbl, kvs, meta), sk, val| {
+                if sk.is_in_meta_bucket() {
+                    meta.push((sk, val.clone()));
+                } else if let Some(ref sv) = val {
+                    tbl.insert(InlineKey::from_slice(sv.key()), sk);
+                }
+                kvs.insert(sk, val);
+            },
+        )?;
+        Ok((Self { direct_lookup_tbl: tbl, kvs, meta_kvs: meta, levels }, pos))
+    }
+    pub fn code_hashes(&self) -> Vec<B256> {
+        let mut h: Vec<B256> =
+            self.kvs.values().flatten().filter_map(crate::data_types::code_hash_of).collect();
+        h.sort_unstable();
+        h.dedup();
+        h
+    }
     pub fn kvs_len(&self) -> usize {
-        self.light_witness.kvs.len()
+        self.kvs.len()
     }
-
-    /// Number of bucket-level entries in the underlying witness.
     pub fn levels_len(&self) -> usize {
-        self.light_witness.levels.len()
+        self.levels.len()
     }
-
-    /// Iterates over the underlying witness key-value entries in `range`.
-    pub(crate) fn kvs_range(
-        &self,
-        range: RangeInclusive<SaltKey>,
-    ) -> impl Iterator<Item = (&SaltKey, &Option<SaltValue>)> {
-        self.light_witness.kvs.range(range)
+    pub(crate) fn meta_kvs(&self) -> impl Iterator<Item = (&SaltKey, &Option<SaltValue>)> {
+        self.meta_kvs.iter().map(|(k, v)| (k, v))
     }
-
-    /// The plain keys indexed by the direct-lookup table, one per non-meta
-    /// entry the witness holds a value for.
     pub fn plain_keys(&self) -> impl Iterator<Item = &[u8]> {
-        self.direct_lookup_tbl.keys().map(Vec::as_slice)
+        self.direct_lookup_tbl.keys().map(InlineKey::as_slice)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    // `std` is the `alloc` alias in no_std builds, where the prelude carries
-    // no `vec!` — import it explicitly (same as chain_spec.rs).
     use std::vec;
 
     use super::*;
-
     #[test]
-    fn test_light_witness_empty() {
-        let fast = LightWitness { kvs: BTreeMap::new(), levels: FxHashMap::default() };
-        assert!(fast.kvs.is_empty());
-        assert!(fast.levels.is_empty());
-    }
-
-    /// A corrupt witness that maps a bucket's metadata key to `None` must
-    /// surface as a `StateReader` error, not a panic: witness bytes are
-    /// unvalidated network input on the light path, and a panic here kills
-    /// the whole consumer (e.g. an RPC handler) instead of failing one
-    /// request.
-    #[test]
-    fn metadata_key_mapped_to_none_is_an_error_not_a_panic() {
-        // First valid data-bucket id (bucket_metadata_key asserts the range).
-        let bucket: BucketId = 65536;
-        let mut kvs: BTreeMap<SaltKey, Option<SaltValue>> = BTreeMap::new();
-        kvs.insert(bucket_metadata_key(bucket), None);
-        let witness = LightWitness { kvs, levels: FxHashMap::default() };
-
-        let err = witness.metadata(bucket).expect_err("must not panic");
-        assert!(err.message.contains("Corrupt witness"), "got: {err}");
-    }
-
-    /// Round-trip a populated `LightWitness` through bincode to confirm the
-    /// `#[serde(with = "salt::fx_hashmap_serde")]` wiring on the `levels`
-    /// field actually works end-to-end. The adapter itself is covered by
-    /// salt's own tests; this test just guards the integration.
-    #[test]
-    fn round_trip_through_bincode() {
+    fn empty_corrupt_roundtrip_and_full_witness_decode() {
+        let empty = LightWitness::default();
+        assert!(empty.kvs.is_empty() && empty.levels.is_empty());
+        let bad = LightWitness {
+            kvs: BTreeMap::from([(bucket_metadata_key(65536), None)]),
+            levels: FxHashMap::default(),
+        };
+        assert!(bad.metadata(65536).unwrap_err().message.contains("Corrupt witness"));
         let mut levels: FxHashMap<BucketId, u8> = HashMap::with_hasher(FxBuildHasher);
-        // Levels a prover can emit: 1 for a metadata bucket (id below 65,536) and
-        // 1..=5 for a data bucket. Newer salt revisions reject anything else on decode.
         for (k, v) in [(0u32, 1u8), (65_578, 3), (1_000_000, 4), (BucketId::MAX, 5)] {
             levels.insert(k, v);
         }
-        let original = LightWitness { kvs: BTreeMap::new(), levels };
-
-        let bytes = bincode::serde::encode_to_vec(&original, bincode::config::standard()).unwrap();
-        let (decoded, _): (LightWitness, _) =
-            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
-
-        assert_eq!(original.kvs, decoded.kvs);
-        assert_eq!(original.levels.len(), decoded.levels.len());
-        for (k, v) in &original.levels {
-            assert_eq!(decoded.levels.get(k), Some(v));
+        let orig = LightWitness { kvs: BTreeMap::new(), levels };
+        let b = bincode::serde::encode_to_vec(&orig, bincode::config::standard()).unwrap();
+        assert_eq!(
+            bincode::serde::decode_from_slice::<LightWitness, _>(&b, bincode::config::standard())
+                .unwrap()
+                .0,
+            orig
+        );
+        let fx = stateless_test_utils::fixtures::TestFixtures::mainnet_shared();
+        assert!(!fx.salt_witnesses.is_empty());
+        for (hash, w) in &fx.salt_witnesses {
+            let (exp, leg) = (
+                LightWitness::from(w),
+                bincode::serde::encode_to_vec(w, bincode::config::legacy()).unwrap(),
+            );
+            let (lw, n): (LightWitnessFromSalt, _) =
+                bincode::serde::decode_from_slice(&leg, bincode::config::legacy()).unwrap();
+            let (fast, fn_) = LightWitness::decode_legacy_from_salt_bytes(&leg).unwrap();
+            assert_eq!((n, fn_, lw.0, fast), (leg.len(), leg.len(), exp.clone(), exp), "{hash}");
         }
-    }
-
-    /// Every real mainnet fixture witness light-decodes from the exact bytes
-    /// of its full encoding (wire config, bincode legacy), consuming the
-    /// stream to the last byte. This is the layout-congruence lock for the
-    /// mirror types in [`from_salt_witness`].
-    #[test]
-    fn light_decodes_from_full_witness_bytes() {
-        let fixtures = stateless_test_utils::fixtures::TestFixtures::mainnet_shared();
-        assert!(!fixtures.salt_witnesses.is_empty(), "no fixture witnesses");
-
-        for (hash, witness) in &fixtures.salt_witnesses {
-            let bytes = bincode::serde::encode_to_vec(witness, bincode::config::legacy()).unwrap();
-            let (light, consumed): (LightWitnessFromSalt, usize) =
-                bincode::serde::decode_from_slice(&bytes, bincode::config::legacy())
-                    .unwrap_or_else(|e| panic!("light decode {hash}: {e}"));
-
-            assert_eq!(consumed, bytes.len(), "{hash} light decode left trailing bytes");
-            assert_eq!(light.0, LightWitness::from(witness), "{hash} light parts mismatch");
-            assert!(!light.0.kvs.is_empty(), "{hash} decoded no kvs");
-        }
-    }
-
-    /// The layout mirror is bincode-config-agnostic (varint vs fixint).
-    #[test]
-    fn light_decode_is_config_agnostic() {
-        let fixtures = stateless_test_utils::fixtures::TestFixtures::mainnet_shared();
-        let witness = fixtures.salt_witnesses.values().next().unwrap();
-
-        let bytes = bincode::serde::encode_to_vec(witness, bincode::config::standard()).unwrap();
-        let (light, _): (LightWitnessFromSalt, usize) =
-            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
-
-        assert_eq!(light.0, LightWitness::from(witness));
-    }
-
-    /// The point of the light path: proof bytes are NOT validated. A stream
-    /// whose commitments are not valid curve points fails the full decode but
-    /// light-decodes fine.
-    #[test]
-    fn light_decode_skips_ec_validation() {
-        #[derive(Serialize)]
-        struct RawWitness {
-            kvs: BTreeMap<SaltKey, Option<SaltValue>>,
-            proof: RawProof,
-        }
+        let first = fx.salt_witnesses.values().next().unwrap();
+        let sb = bincode::serde::encode_to_vec(first, bincode::config::standard()).unwrap();
+        let (lw, _): (LightWitnessFromSalt, _) =
+            bincode::serde::decode_from_slice(&sb, bincode::config::standard()).unwrap();
+        assert_eq!(lw.0, LightWitness::from(first));
         #[derive(Serialize)]
         struct RawProof {
             parents_commitments: BTreeMap<NodeId, [u8; 32]>,
@@ -428,29 +395,41 @@ mod tests {
             #[serde(with = "salt::fx_hashmap_serde")]
             levels: FxHashMap<BucketId, u8>,
         }
-
-        let fixtures = stateless_test_utils::fixtures::TestFixtures::mainnet_shared();
-        let real = fixtures.salt_witnesses.values().next().unwrap();
+        #[derive(Serialize)]
+        struct RawWitness {
+            kvs: BTreeMap<SaltKey, Option<SaltValue>>,
+            proof: RawProof,
+        }
         let raw = RawWitness {
-            kvs: real.kvs.clone(),
+            kvs: first.kvs.clone(),
             proof: RawProof {
-                // 0xFF..FF is not a valid compressed banderwagon point.
                 parents_commitments: [(7u64, [0xFF; 32]), (9u64, [0xFF; 32])].into(),
                 proof: vec![0xAB; 64],
-                levels: real.proof.levels.clone(),
+                levels: first.proof.levels.clone(),
             },
         };
         let bytes = bincode::serde::encode_to_vec(&raw, bincode::config::legacy()).unwrap();
-
-        // Full decode rejects the garbage point...
-        let full: Result<(salt::SaltWitness, usize), _> =
-            bincode::serde::decode_from_slice(&bytes, bincode::config::legacy());
-        assert!(full.is_err(), "full decode must validate curve points");
-
-        // ...the light decode never looks at it.
-        let (light, _): (LightWitnessFromSalt, usize) =
+        assert!(
+            bincode::serde::decode_from_slice::<salt::SaltWitness, _>(
+                &bytes,
+                bincode::config::legacy()
+            )
+            .is_err()
+        );
+        let (lw, _): (LightWitnessFromSalt, _) =
             bincode::serde::decode_from_slice(&bytes, bincode::config::legacy()).unwrap();
-        assert_eq!(light.0.kvs, real.kvs);
-        assert_eq!(light.0.levels, real.proof.levels);
+        let ((fast, _), (exec, _)) = (
+            LightWitness::decode_legacy_from_salt_bytes(&bytes).unwrap(),
+            LightWitnessExecutor::decode_legacy_from_salt_bytes(&bytes).unwrap(),
+        );
+        assert_eq!(
+            (lw.0, fast, exec.kvs_len(), exec.code_hashes()),
+            (
+                LightWitness::from(first),
+                LightWitness::from(first),
+                first.kvs.len(),
+                crate::collect_code_hashes(&first.kvs)
+            )
+        );
     }
 }

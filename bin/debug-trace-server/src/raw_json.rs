@@ -1,57 +1,124 @@
-//! [`RawJson`] — the pre-serialized reply body shared by every trace handler.
-
-use std::sync::{Arc, LazyLock};
+//! [`RawJson`] — pre-serialized reply body shared by every trace handler and response cache.
+use std::{
+    io,
+    sync::{Arc, LazyLock},
+};
 
 use serde_json::value::RawValue;
-
-/// A pre-serialized JSON response body: the reply type of every trace handler and the
-/// value the response cache stores. Its `Serialize` impl splices the bytes verbatim (the
-/// [`RawValue`] mechanism), so serving one — fresh or cached — never rebuilds or
-/// re-serializes the JSON tree: [`RawJson::try_new`] is the single fill-path
-/// serialization, and cloning shares the bytes without copying them.
-///
-/// The `Box` inside the `Arc` is deliberate: it adopts the serializer's allocation as-is.
-/// `Arc<RawValue>` (an unsized pointee) cannot, so building one would memcpy the whole
-/// body next to a fresh refcount — a second full-body copy on every fill.
+/// Failure from bounded JSON serialization into [`RawJson`].
+#[derive(Debug)]
+pub enum BoundedJsonError {
+    Oversized { bytes: usize, max: usize },
+    Serde(serde_json::Error),
+}
+/// Bounded streaming JSON array builder that aborts as soon as output exceeds `limit`.
+pub(crate) struct BoundedJsonBuf {
+    buf: Vec<u8>,
+    limit: usize,
+    overflow_bytes: Option<usize>,
+}
+impl BoundedJsonBuf {
+    pub(crate) fn new_array(cap: usize, limit: usize) -> Self {
+        let mut s = Self::with_capacity(cap.max(2), limit);
+        s.buf.push(b'[');
+        s
+    }
+    fn with_capacity(cap: usize, limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap.min(limit.saturating_add(1))),
+            limit,
+            overflow_bytes: None,
+        }
+    }
+    #[inline]
+    pub(crate) fn write_bytes(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> Result<(), usize> {
+        f(&mut self.buf);
+        if self.buf.len() > self.limit { Err(self.buf.len()) } else { Ok(()) }
+    }
+    #[inline]
+    fn serde_err(&self, e: serde_json::Error) -> BoundedJsonError {
+        self.overflow_bytes.map_or(BoundedJsonError::Serde(e), |bytes| {
+            BoundedJsonError::Oversized { bytes, max: self.limit }
+        })
+    }
+    #[inline]
+    pub(crate) fn write_serde_item<T: serde::Serialize>(
+        &mut self,
+        idx: usize,
+        entry: &T,
+    ) -> Result<(), BoundedJsonError> {
+        if idx > 0 {
+            self.buf.push(b',');
+        }
+        serde_json::to_writer(&mut *self, entry).map_err(|e| self.serde_err(e))
+    }
+    #[inline]
+    pub(crate) fn finish_array(mut self) -> Result<RawJson, usize> {
+        self.buf.push(b']');
+        if self.buf.len() > self.limit {
+            return Err(self.buf.len());
+        }
+        Ok(unsafe { RawJson::from_valid_json_bytes(self.buf) })
+    }
+}
+impl io::Write for BoundedJsonBuf {
+    #[inline]
+    fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+        let next = self.buf.len().saturating_add(src.len());
+        if next > self.limit {
+            self.overflow_bytes = Some(next);
+            return Err(io::Error::other("response size limit exceeded"));
+        }
+        self.buf.extend_from_slice(src);
+        Ok(src.len())
+    }
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+/// Pre-serialized JSON response body spliced verbatim into JSON-RPC replies and shared by `Arc`.
 #[derive(Debug, Clone)]
 pub struct RawJson(Arc<Box<RawValue>>);
-
 impl RawJson {
-    /// Serializes a value into its `RawJson` reply body — the one serialization a
-    /// response undergoes.
+    #[cfg(test)]
     pub fn try_new<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<Self> {
         serde_json::value::to_raw_value(value).map(|raw| Self(Arc::new(raw)))
     }
-
-    /// The serialized length in bytes.
+    pub fn try_new_bounded<T: serde::Serialize + ?Sized>(
+        v: &T,
+        max: usize,
+    ) -> Result<Self, BoundedJsonError> {
+        let mut w = BoundedJsonBuf::with_capacity(256, max);
+        serde_json::to_writer(&mut w, v).map_err(|e| w.serde_err(e))?;
+        Ok(unsafe { Self::from_valid_json_bytes(w.buf) })
+    }
+    pub(crate) unsafe fn from_valid_json_bytes(bytes: Vec<u8>) -> Self {
+        let s = unsafe { String::from_utf8_unchecked(bytes) };
+        let raw = unsafe { RawValue::from_string_unchecked(s) };
+        Self(Arc::new(raw))
+    }
     pub fn byte_len(&self) -> usize {
         self.0.get().len()
     }
-
-    /// The JSON literal `null`.
     pub fn null() -> Self {
         static NULL: LazyLock<RawJson> =
             LazyLock::new(|| RawJson(Arc::new(RawValue::NULL.to_owned())));
         NULL.clone()
     }
 
-    /// The raw serialized JSON.
     #[cfg(test)]
     pub fn as_str(&self) -> &str {
         self.0.get()
     }
 
-    /// Whether two handles share the same underlying bytes (a hit is an `Arc` clone).
     #[cfg(test)]
     pub fn shares_bytes_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
-
 impl serde::Serialize for RawJson {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Delegate to the pointee explicitly — `Arc<T>` itself is only `Serialize`
-        // behind serde's optional `rc` feature.
         self.0.as_ref().serialize(serializer)
     }
 }
@@ -61,17 +128,18 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-
-    /// The property the whole design rests on: serializing a [`RawJson`] (what jsonrpsee
-    /// does to build the reply) emits the stored bytes verbatim — no re-parse, no
-    /// normalization, byte-for-byte what the fill request serialized.
     #[test]
-    fn raw_json_serializes_verbatim() {
+    fn raw_json_serializes_verbatim_and_respects_bound() {
         let value = json!({"key": "value", "nested": [1, 2, {"deep": null}]});
         let raw = RawJson::try_new(&value).expect("serialize");
         assert_eq!(raw.byte_len(), raw.as_str().len());
-        assert_eq!(serde_json::to_string(&raw).expect("splice"), raw.as_str());
-        assert_eq!(serde_json::to_string(&raw).expect("splice"), value.to_string());
-        assert_eq!(serde_json::to_string(&RawJson::null()).expect("splice"), "null");
+        assert_eq!(serde_json::to_string(&raw).unwrap(), value.to_string());
+        assert_eq!(serde_json::to_string(&RawJson::null()).unwrap(), "null");
+        let exact = RawJson::try_new_bounded(&value, raw.byte_len()).expect("exact fit");
+        assert_eq!(exact.as_str(), raw.as_str());
+        assert!(matches!(
+            RawJson::try_new_bounded(&value, raw.byte_len() - 1),
+            Err(BoundedJsonError::Oversized { .. })
+        ));
     }
 }

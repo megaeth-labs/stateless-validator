@@ -1,21 +1,17 @@
 //! Replays every mainnet fixture block through the worker's execution path (LightWitness →
 //! WitnessDatabase → replay_block) and checks gas / receipts root / logs bloom against the
 //! header. Runs uninstrumented; coverage capture is exercised by the instrumented E2E runs.
-
 use stateless_core::{
     LightWitness, LightWitnessExecutor, WitnessDatabase, WitnessExternalEnv, chain_spec::ChainSpec,
     replay_block,
 };
 use stateless_test_utils::fixtures::TestFixtures;
-
 #[test]
 fn replays_mainnet_fixtures_with_header_sanity() {
     let fixtures = TestFixtures::mainnet_shared();
     let chain_spec = ChainSpec::from_genesis(fixtures.load_genesis().expect("genesis"));
-
     let paired = fixtures.paired_blocks();
     assert!(!paired.is_empty(), "no paired fixture blocks found");
-
     for (number, hash) in paired {
         let block = &fixtures.blocks[&hash];
         let header = &block.header.inner;
@@ -24,10 +20,8 @@ fn replays_mainnet_fixtures_with_header_sanity() {
             .unwrap_or_else(|e| panic!("env oracle for block {number}: {e}"));
         let executor = LightWitnessExecutor::from(light);
         let db = WitnessDatabase { header, witness: &executor, contracts: &fixtures.contracts };
-
         let (_accounts, out) = replay_block(&chain_spec, block, &db, ext_env)
             .unwrap_or_else(|e| panic!("replay block {number}: {e}"));
-
         assert_eq!(out.gas_used, header.gas_used, "gas mismatch at block {number}");
         assert_eq!(
             out.receipts_root, header.receipts_root,

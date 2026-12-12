@@ -43,6 +43,7 @@ eyre = { workspace = true, optional = true }
 hashbrown.workspace = true
 kanal = { workspace = true, optional = true }
 num_cpus = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
 rustc-hash = { workspace = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true
@@ -64,13 +65,16 @@ std = [
     "dep:eyre",
     "dep:kanal",
     "dep:num_cpus",
+    "dep:rayon",
     "dep:tokio",
     "dep:tokio-util",
+    "alloy-consensus/secp256k1",
     "alloy-consensus/std",
     "alloy-eips/std",
     "alloy-evm/std",
     "alloy-genesis/std",
     "alloy-op-evm/std",
+    "alloy-primitives/asm-keccak",
     "alloy-primitives/std",
     "alloy-rlp/std",
     "alloy-rpc-types-eth/std",
@@ -81,6 +85,8 @@ std = [
     "op-alloy-rpc-types/std",
     "reth-ethereum-forks/std",
     "reth-optimism-chainspec/std",
+    "revm/asm-keccak",
+    "revm/asm-sha2",
     "revm/default",
     "rustc-hash/std",
     "salt/default",

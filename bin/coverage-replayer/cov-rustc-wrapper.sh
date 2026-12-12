@@ -33,7 +33,7 @@ done
 instrument=no
 if [ "$targeted" = yes ]; then
     case "${CARGO_MANIFEST_DIR:-}" in
-    */git/checkouts/mega-evm-* | "$workspace" | "$workspace"/*) instrument=yes ;;
+    */git/checkouts/mega-evm-* | "$workspace/crates/stateless-core" | "$workspace/bin/coverage-replayer") instrument=yes ;;
     esac
     if [ "$instrument" = no ] && [ -n "${CARGO_PKG_NAME:-}" ] &&
         tr -d '\r' <"$here/measured-crates.txt" |

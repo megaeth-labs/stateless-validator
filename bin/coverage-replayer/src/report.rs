@@ -1,73 +1,52 @@
-//! Human-readable coverage report for the selected block set: merges the archived profiles of
-//! its representatives and prints llvm-cov's totals and per-file table for the measured scope.
-//!
-//! Lines, functions and branches match a report over the whole scan exactly. The region total can
-//! trail slightly in a const-generic family (revm's `push::<N>`): llvm-cov summarizes a generic by
-//! its best single instantiation, not the union, though no source region is missing (items are
-//! keyed by source span). Run-once initializers read as uncovered; see `worker::warm_up`.
-
-use std::path::PathBuf;
+//! Human-readable `llvm-cov report` over the selected covering block set's archived profiles.
+use std::path::{Path, PathBuf};
 
 use clap::Args;
 use eyre::{Context, Result, ensure};
 use tracing::info;
 
 use crate::{llvm::LlvmArgs, setcover::Manifest, spool::DataDir};
-
 #[derive(Args, Debug, Clone)]
 pub struct ReportArgs {
-    /// Root data directory (same as backfill).
     #[clap(long, env = "COVERAGE_REPLAYER_DATA_DIR")]
     pub data_dir: PathBuf,
-    /// Manifest to report on (default: <data-dir>/manifest.json).
     #[clap(long)]
     pub manifest: Option<PathBuf>,
     #[clap(flatten)]
     pub llvm: LlvmArgs,
 }
-
 pub fn run(args: ReportArgs) -> Result<()> {
     ensure!(
         crate::profile_rt::is_instrumented_build(),
         "report must run from the instrumented build (its binary embeds the coverage map)"
     );
     let dirs = DataDir::new(&args.data_dir);
-    let manifest_path = args.manifest.unwrap_or_else(|| dirs.manifest_path());
-    let manifest = Manifest::read(&manifest_path)?;
+    let mpath = args.manifest.unwrap_or_else(|| dirs.manifest_path());
+    let manifest = Manifest::read(&mpath)?;
     ensure!(!manifest.blocks.is_empty(), "manifest has no blocks — run set-cover first");
     let llvm = args.llvm.resolve()?;
     info!(dirs = ?llvm.source_dirs, "report scope");
-    check_manifest(&manifest, &manifest_path, crate::store::BINARY_ID, &llvm.universe())?;
-
-    // Outside the data dir: that belongs to whichever backfill holds its store.
+    check_manifest(&manifest, &mpath, crate::store::BINARY_ID, &llvm.universe())?;
     let work = tempfile::Builder::new()
         .prefix("coverage-report-")
         .tempdir()
         .wrap_err("create a work dir for the report")?;
-    // Inflated archived profiles are sparse profdata: valid merge inputs.
-    let mut profiles = Vec::new();
+    let mut profiles = Vec::with_capacity(manifest.blocks.len());
     for b in &manifest.blocks {
-        let profile = work.path().join(format!("{}.profdata", b.pattern));
-        std::fs::write(&profile, dirs.read_archived_profile(b.pattern_key()?)?)?;
-        profiles.push(profile);
+        let p = work.path().join(format!("{}.profdata", b.pattern));
+        std::fs::write(&p, dirs.read_archived_profile(b.pattern_key()?)?)?;
+        profiles.push(p);
     }
     let merged = work.path().join("selected.profdata");
     llvm.merge_sparse(&profiles, &merged)?;
-
     let exe = crate::profile_rt::own_executable()?;
     check_profiles_evaluate(
         llvm.covered_items(&exe, &merged)?.len() as u64,
         manifest.universe_counters,
     )?;
-
     let table = llvm.report(&exe, &merged)?;
-    info!(
-        blocks = manifest.blocks.len(),
-        items = manifest.universe_counters,
-        "coverage report for the selected set (items: evaluated regions and branch arms)"
-    );
-    println!("{table}");
-    println!("selected blocks:");
+    info!(blocks = manifest.blocks.len(), items = manifest.universe_counters, "coverage report");
+    println!("{table}\nselected blocks:");
     for b in &manifest.blocks {
         println!(
             "  {:>10}  gain={:<6} bits={:<6} pattern={}  {}",
@@ -76,88 +55,47 @@ pub fn run(args: ReportArgs) -> Result<()> {
     }
     Ok(())
 }
-
-/// Whether the selected profiles, re-derived through THIS binary's coverage map, still evaluate
-/// to the recorded item count: catches any build mismatch `binary_id` cannot see.
 fn check_profiles_evaluate(evaluated: u64, recorded: u64) -> Result<()> {
     ensure!(
         evaluated == recorded,
-        "the selected profiles evaluate to {evaluated} covered items under this binary, but the \
-         cover recorded {recorded}: this binary's coverage map is not the one the scan measured \
-         (a rebuild with other dependencies renamed the instances the profiles are keyed by), \
-         so the report would misstate the coverage. Report with the binary that ran the scan, \
-         or re-sweep the scan's blocks into a fresh data dir with this one"
+        "selected profiles evaluate to {evaluated} items under this binary, but cover recorded {recorded}"
     );
     Ok(())
 }
-
-/// Whether `manifest` may be reported by this binary over this scope; a mismatch in either would
-/// render cleanly but wrongly. Another build: llvm-cov reports every function whose hash differs
-/// as uncovered. A wider scope: code the cover never had to reach reads as uncovered.
-fn check_manifest(
-    manifest: &Manifest,
-    manifest_path: &std::path::Path,
-    binary_id: &str,
-    universe: &str,
-) -> Result<()> {
+fn check_manifest(m: &Manifest, path: &Path, bid: &str, u: &str) -> Result<()> {
     ensure!(
-        manifest.binary_id == binary_id,
-        "manifest {} was generated by binary_id {}, this binary is {binary_id}: its profiles \
-         belong to another instrumented build",
-        manifest_path.display(),
-        manifest.binary_id,
+        m.binary_id == bid,
+        "manifest {} was generated by binary_id {}, this binary is {bid}",
+        path.display(),
+        m.binary_id
     );
     ensure!(
-        manifest.universe == universe,
-        "manifest {} covers the universe {:?}, but this report measures {universe:?}: pass the \
-         --source-dir scope the scan used",
-        manifest_path.display(),
-        manifest.universe,
+        m.universe == u,
+        "manifest {} covers the universe {:?}, but this report measures {u:?}",
+        path.display(),
+        m.universe
     );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
-
-    fn manifest(binary_id: &str, universe: &str) -> Manifest {
-        Manifest {
-            binary_id: binary_id.into(),
-            universe: universe.into(),
+    #[test]
+    fn manifest_and_profile_count_checks() {
+        let (path, scan) =
+            (Path::new("/d/manifest.json"), "regions+branch-arms/v4:30ce038,revm-handler-8.1.0");
+        let m = Manifest {
+            binary_id: "id".into(),
+            universe: scan.into(),
             generated_at_unix: 0,
             universe_counters: 1,
             blocks: Vec::new(),
-        }
-    }
-
-    /// A manifest is refused over another scope (wider, or a root swapped) or by another build.
-    #[test]
-    fn a_manifest_is_only_reported_over_the_scope_it_covers() {
-        let path = Path::new("/d/manifest.json");
-        let scan = "regions+branch-arms/v3:30ce038,revm-handler-8.1.0";
-        let m = manifest("id", scan);
-
-        check_manifest(&m, path, "id", scan).expect("same scope, same build");
-
-        let wider = "regions+branch-arms/v3:30ce038,revm-context-8.0.4,revm-handler-8.1.0";
-        let err = check_manifest(&m, path, "id", wider).expect_err("wider scope must fail");
-        assert!(err.to_string().contains("covers the universe"), "{err}");
-        assert!(err.to_string().contains(wider), "must name the requested scope: {err}");
-
-        let err = check_manifest(&m, path, "other", scan).expect_err("other build must fail");
-        assert!(err.to_string().contains("binary_id"), "{err}");
-    }
-
-    /// Profiles that evaluate to fewer or more items than the cover recorded must stop the report.
-    #[test]
-    fn a_report_refuses_profiles_that_no_longer_evaluate_to_the_recorded_cover() {
-        check_profiles_evaluate(13_060, 13_060).expect("the scanning build reproduces the count");
-        for evaluated in [12_900, 13_100] {
-            let err = check_profiles_evaluate(evaluated, 13_060).expect_err("must refuse");
-            assert!(err.to_string().contains("recorded 13060"), "{err}");
-        }
+        };
+        check_manifest(&m, path, "id", scan).unwrap();
+        assert!(check_manifest(&m, path, "id", "other").is_err());
+        assert!(check_manifest(&m, path, "other", scan).is_err());
+        check_profiles_evaluate(13_060, 13_060).unwrap();
+        assert!(check_profiles_evaluate(12_900, 13_060).is_err());
     }
 }

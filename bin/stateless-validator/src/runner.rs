@@ -1,5 +1,4 @@
 //! Pipeline + signal handling + optional validation reporter.
-
 use std::{sync::Arc, time::Duration};
 
 use eyre::Result;
@@ -17,166 +16,90 @@ use crate::{
     r2_witness::R2WitnessClient,
     validator_db::ValidatorDB,
 };
-
-/// How often the reporter sends the validated chain upstream.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
-/// Attempts for the final shutdown report (first try + retries).
 const FINAL_REPORT_ATTEMPTS: usize = 3;
-/// Sleep between final-report attempts.
 const FINAL_REPORT_RETRY_DELAY: Duration = Duration::from_secs(1);
-
-/// Starts the validator pipeline, optional reporter, and signal handlers.
-///
-/// Cleanly drains on SIGINT/SIGTERM and returns either the pipeline result or `Ok(())`
-/// on signal. Exception: on a fixed-range run (`--end-block`), a final validation report
-/// that cannot land fails the run — a slice has no later restart to re-report, so exiting 0
-/// would let an orchestrator record the slice as complete while upstream never saw the tip.
 pub async fn run_with_signals(
     client: Arc<RpcClient>,
-    r2_witness: Option<Arc<R2WitnessClient>>,
-    validator_db: Arc<ValidatorDB>,
-    contract_cache: Arc<ContractCache>,
-    chain_spec: Arc<ChainSpec>,
-    pipeline_config: PipelineConfig,
+    r2: Option<Arc<R2WitnessClient>>,
+    db: Arc<ValidatorDB>,
+    cache: Arc<ContractCache>,
+    spec: Arc<ChainSpec>,
+    cfg: PipelineConfig,
 ) -> Result<()> {
-    let report_validation = client.reports_validation();
-    let config = Arc::new(pipeline_config);
-    let is_slice_run = config.sync_target.is_some();
+    let (report, is_slice, cfg) =
+        (client.reports_validation(), cfg.sync_target.is_some(), Arc::new(cfg));
     info!(
-        concurrent_workers = config.concurrent_workers,
-        poll_interval = ?config.poll_interval,
-        error_restart_delay = ?config.error_restart_delay,
-        "Starting pipeline",
+        concurrent_workers = cfg.concurrent_workers,
+        poll_interval = ?cfg.poll_interval,
+        error_restart_delay = ?cfg.error_restart_delay,
+        report_validation = report,
+        "Starting pipeline"
     );
-    info!(enabled = report_validation, "Validation result reporting");
-
-    let shutdown = CancellationToken::new();
+    let (shutdown, stop_rep) = (CancellationToken::new(), CancellationToken::new());
     let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
         .map_err(|e| eyre::eyre!("Failed to register SIGTERM handler: {e}"))?;
-
-    let fetcher = Arc::new(ValidatorFetcher::new(client.clone(), r2_witness));
-    let processor =
-        Arc::new(ValidatorProcessor { chain_spec, contract_cache, rpc_client: client.clone() });
-    let hooks = Arc::new(ValidatorHooks);
-
-    // Cancelled once the pipeline has stopped (and drained), so the reporter's final flush sees
-    // the last validated block. The reporter is the only task that ever reports: a receiver
-    // replaces its recorded chain with each accepted report, so a second sender racing it could
-    // land an older chain after a newer one.
-    let stop_reporting = CancellationToken::new();
-    let reporter = if report_validation {
-        Some(task::spawn(validation_reporter(
-            Arc::clone(&client),
-            Arc::clone(&validator_db),
-            stop_reporting.clone(),
-        )))
-    } else {
-        info!("Validation reporter disabled");
-        None
-    };
-
-    // Snapshot the canonical tip before the pipeline runs so we can report
-    // `first_validated = initial_tip + 1 .. final_tip` at shutdown.
-    let initial_tip = validator_db.get_canonical_tip()?.map(|t| t.block_number);
-
-    let mut pipeline_handle = tokio::spawn(run_pipeline(
+    let fetcher = Arc::new(ValidatorFetcher::new(client.clone(), r2));
+    let processor = Arc::new(ValidatorProcessor {
+        chain_spec: spec,
+        contract_cache: cache,
+        rpc_client: client.clone(),
+    });
+    let reporter = report.then(|| {
+        task::spawn(validation_reporter(Arc::clone(&client), Arc::clone(&db), stop_rep.clone()))
+    });
+    let initial_tip = db.get_canonical_tip()?.map(|t| t.block_number);
+    let mut handle = tokio::spawn(run_pipeline(
         fetcher,
-        Arc::clone(&validator_db),
+        Arc::clone(&db),
         processor,
-        hooks,
-        config,
+        Arc::new(ValidatorHooks),
+        cfg,
         shutdown.clone(),
         ValidatorReorgResolver,
     ));
-
-    // Signal wins → drain; pipeline wins → already done.
-    let (mut result, needs_drain): (Result<()>, bool) = tokio::select! {
-        res = &mut pipeline_handle => {
-            let r = res.unwrap_or_else(|e| Err(eyre::eyre!("Pipeline task panicked: {e}")));
-            (r, false)
-        }
-        _ = signal::ctrl_c() => {
-            info!("SIGINT received, shutting down");
-            (Ok(()), true)
-        }
-        _ = sigterm.recv() => {
-            info!("SIGTERM received, shutting down");
-            (Ok(()), true)
-        }
+    let (mut result, drain) = tokio::select! {
+        res = &mut handle => (res.unwrap_or_else(|e| Err(eyre::eyre!("Pipeline task panicked: {e}"))), false),
+        _ = signal::ctrl_c() => { info!("SIGINT received, shutting down"); (Ok(()), true) }
+        _ = sigterm.recv() => { info!("SIGTERM received, shutting down"); (Ok(()), true) }
     };
-
     shutdown.cancel();
-
-    // Let in-flight block validation and DB commits complete before the runtime drops.
-    // Bound generously: a worker mid-validation on a heavy block can take >1s, the advancer
-    // still has to commit to redb, and `await_handles` waits up to its own configured cap.
-    let drain_timeout = Duration::from_secs(60);
-    if needs_drain && tokio::time::timeout(drain_timeout, &mut pipeline_handle).await.is_err() {
-        warn!(timeout = ?drain_timeout, "Pipeline did not drain within timeout");
+    if drain && tokio::time::timeout(Duration::from_secs(60), &mut handle).await.is_err() {
+        warn!("Pipeline did not drain within 60s");
     }
-
-    // The reporter finishes the round it may be in, then flushes the validated tail with bounded
-    // retries: blocks validated since its last accepted report would otherwise go unreported,
-    // and an `--end-block` slice run has no later restart to re-report them.
-    stop_reporting.cancel();
-    if let Some(reporter) = reporter {
-        let flushed = reporter
+    stop_rep.cancel();
+    if let Some(rep) = reporter &&
+        let Err(e) = rep
             .await
-            .unwrap_or_else(|e| Err(eyre::eyre!("validation reporter task panicked: {e}")));
-        // A chain-following run re-reports the chain on its next start, so an unreported tail
-        // heals itself. An `--end-block` slice run has no later restart: fail the run so the
-        // orchestrator cannot record the slice as complete. A pipeline error, if any, takes
-        // precedence.
-        if let Err(e) = flushed {
-            error!(error = %e, "Final validation report failed");
-            if is_slice_run {
-                result = result.and(Err(e));
-            }
+            .unwrap_or_else(|e| Err(eyre::eyre!("validation reporter task panicked: {e}")))
+    {
+        error!(error = %e, "Final validation report failed");
+        if is_slice {
+            result = result.and(Err(e));
         }
     }
-
-    // Canonical chain advances strictly +1 (advancer enforces parent-hash continuity and
-    // rolls back on reorg), so the final tip bounds the validated range exactly.
-    match (initial_tip, validator_db.get_canonical_tip()?.map(|t| t.block_number)) {
-        (Some(before), Some(after)) if after > before => {
-            info!(
-                start = before + 1,
-                end = after,
-                count = after - before,
-                "Validated blocks this session",
-            );
+    match (initial_tip, db.get_canonical_tip()?.map(|t| t.block_number)) {
+        (Some(b), Some(a)) if a > b => {
+            info!(start = b + 1, end = a, count = a - b, "Validated blocks this session")
         }
         _ => info!("No blocks validated this session"),
     }
-
     result
 }
-
-/// Reports the validated chain `(anchor, validated]` to the dedicated report endpoint via
-/// `mega_setValidatedChain`, every [`REPORT_INTERVAL`] until `stop` fires, then flushes it once
-/// more with up to [`FINAL_REPORT_ATTEMPTS`] attempts.
-///
-/// Returns `Err` only when that final flush cannot land. Periodic rounds that fail are simply
-/// retried on the next tick with whatever the chain is by then.
 async fn validation_reporter(
     client: Arc<RpcClient>,
-    validator_db: Arc<ValidatorDB>,
+    db: Arc<ValidatorDB>,
     stop: CancellationToken,
 ) -> Result<()> {
     info!("Starting validation reporter");
     metrics::ReportMetrics::init();
     let mut reported = None;
-
     loop {
-        tokio::select! {
-            _ = tokio::time::sleep(REPORT_INTERVAL) => {}
-            _ = stop.cancelled() => break,
-        }
-        report_chain_once(&client, &validator_db, &mut reported).await;
+        tokio::select! { _ = tokio::time::sleep(REPORT_INTERVAL) => {} _ = stop.cancelled() => break }
+        report_chain_once(&client, &db, &mut reported).await;
     }
-
     for attempt in 1..=FINAL_REPORT_ATTEMPTS {
-        if report_chain_once(&client, &validator_db, &mut reported).await {
+        if report_chain_once(&client, &db, &mut reported).await {
             return Ok(());
         }
         if attempt < FINAL_REPORT_ATTEMPTS {
@@ -184,70 +107,39 @@ async fn validation_reporter(
             tokio::time::sleep(FINAL_REPORT_RETRY_DELAY).await;
         }
     }
-    Err(eyre::eyre!(
-        "final validation report failed after {FINAL_REPORT_ATTEMPTS} attempts; the validated \
-         tail may be unreported upstream"
-    ))
+    Err(eyre::eyre!("final validation report failed after {FINAL_REPORT_ATTEMPTS} attempts"))
 }
-
-/// One reporter round: read the validated chain and send it upstream unless the receiver
-/// already accepted exactly this chain (`reported`, updated on acceptance).
-///
-/// The chain is compared by both ends, hashes included, so a chain that a reorg rewound — lower,
-/// or at the same height on a different block — is reported like any other. A chain with nothing
-/// validated above its anchor has nothing to report: the receiver takes only `anchor < validated`,
-/// and keeps what it had until the next block is validated.
-///
-/// Returns whether the round settled: the chain was accepted, had been already, or there is
-/// nothing to report. A refusal — the receiver does not (yet) hold both blocks on its canonical
-/// chain — and a failed call are logged here and settle nothing.
-///
-/// Every call sent is counted by outcome ([`metrics::ReportMetrics::record`]), since a
-/// refusal is a successful RPC to the RPC metrics and a receiver that keeps refusing — say, one
-/// that no longer holds the anchor's height — would otherwise show only in the logs.
 async fn report_chain_once(
     client: &RpcClient,
-    validator_db: &ValidatorDB,
+    db: &ValidatorDB,
     reported: &mut Option<(BlockRef, BlockRef)>,
 ) -> bool {
-    let chain = match validator_db.validated_chain() {
-        Ok(chain) => chain,
+    let chain = match db.validated_chain() {
+        Ok(c) => c,
         Err(e) => {
             warn!(error = %e, "Failed to read the validated chain, retrying");
             return false;
         }
     };
-    let (Some(anchor), Some(validated)) = (chain.anchor, chain.validated) else {
-        return true;
-    };
-    let chain = (
-        BlockRef::new(anchor.block_number, anchor.block_hash),
-        BlockRef::new(validated.block_number, validated.block_hash),
-    );
-    if *reported == Some(chain) {
+    let (Some(a), Some(v)) = (chain.anchor, chain.validated) else { return true };
+    let pair =
+        (BlockRef::new(a.block_number, a.block_hash), BlockRef::new(v.block_number, v.block_hash));
+    if *reported == Some(pair) {
         return true;
     }
-
-    let outcome = match client.set_validated_chain(chain.0, chain.1).await {
-        Ok(response) if response.accepted => {
-            debug!(
-                anchor = anchor.block_number,
-                anchor_hash = %anchor.block_hash,
-                validated = validated.block_number,
-                validated_hash = %validated.block_hash,
-                "Reported validated chain"
-            );
-            *reported = Some(chain);
+    let outcome = match client.set_validated_chain(pair.0, pair.1).await {
+        Ok(r) if r.accepted => {
+            debug!(anchor = a.block_number, validated = v.block_number, "Reported validated chain");
+            *reported = Some(pair);
             ReportOutcome::Accepted
         }
-        Ok(response) => {
+        Ok(r) => {
             warn!(
-                anchor = anchor.block_number,
-                validated = validated.block_number,
-                upstream_anchor = ?response.anchor.map(|b| b.block_number.to::<u64>()),
-                upstream_validated = ?response.validated.map(|b| b.block_number.to::<u64>()),
-                "Validated chain refused: the receiver does not hold both blocks on its canonical \
-                 chain"
+                anchor = a.block_number,
+                validated = v.block_number,
+                upstream_anchor = ?r.anchor.map(|b| b.block_number.to::<u64>()),
+                upstream_validated = ?r.validated.map(|b| b.block_number.to::<u64>()),
+                "Validated chain refused"
             );
             ReportOutcome::Refused
         }
@@ -256,7 +148,7 @@ async fn report_chain_once(
             ReportOutcome::Failed
         }
     };
-    metrics::ReportMetrics::record(outcome, validated.block_number);
+    metrics::ReportMetrics::record(outcome, v.block_number);
     outcome == ReportOutcome::Accepted
 }
 
@@ -275,34 +167,27 @@ mod tests {
         metrics::names,
         test_support::{make_block_meta, temp_store},
     };
-
-    /// How the mock receiver answers one `mega_setValidatedChain` call.
     #[derive(Clone, Copy)]
     enum Answer {
         Accept,
         Refuse,
         Fail,
     }
-
-    /// The report series one `step` recorded: each `outcome` count, and the reported height if
-    /// it was set.
     fn recorded(rt: &tokio::runtime::Runtime, step: impl Future) -> ([u64; 3], Option<f64>) {
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        ::metrics::with_local_recorder(&recorder, || rt.block_on(step));
+        let rec = DebuggingRecorder::new();
+        let snap = rec.snapshotter();
+        ::metrics::with_local_recorder(&rec, || rt.block_on(step));
         let (mut counts, mut height) = ([0; 3], None);
-        for (key, _, _, value) in snapshotter.snapshot().into_vec() {
-            let key = key.key();
-            match value {
-                DebugValue::Counter(n) if key.name() == names::VALIDATED_CHAIN_REPORTS => {
-                    let outcome = key.labels().find(|l| l.key() == "outcome").unwrap();
-                    let slot = ReportOutcome::ALL
+        for (key, _, _, val) in snap.snapshot().into_vec() {
+            match val {
+                DebugValue::Counter(n) if key.key().name() == names::VALIDATED_CHAIN_REPORTS => {
+                    let o = key.key().labels().find(|l| l.key() == "outcome").unwrap();
+                    counts[ReportOutcome::ALL
                         .iter()
-                        .position(|o| o.as_str() == outcome.value())
-                        .unwrap();
-                    counts[slot] += n;
+                        .position(|x| x.as_str() == o.value())
+                        .unwrap()] += n;
                 }
-                DebugValue::Gauge(v) if key.name() == names::REPORTED_VALIDATED_HEIGHT => {
+                DebugValue::Gauge(v) if key.key().name() == names::REPORTED_VALIDATED_HEIGHT => {
                     height = Some(v.into_inner());
                 }
                 _ => {}
@@ -310,9 +195,6 @@ mod tests {
         }
         (counts, height)
     }
-
-    /// Each call sent counts once under its outcome, and only an accepted one moves the reported
-    /// height; a round with nothing new to report sends nothing and counts nothing.
     #[test]
     fn reports_are_counted_by_outcome() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -324,7 +206,7 @@ mod tests {
                     Answer::Accept => true,
                     Answer::Refuse => false,
                     Answer::Fail => {
-                        return Err(ErrorObjectOwned::owned(-32000, "scripted", None::<()>));
+                        return Err(ErrorObjectOwned::owned(-32000, "scripted", None::<()>))
                     }
                 };
                 Ok(SetValidatedChainResponse {
@@ -341,21 +223,18 @@ mod tests {
         let (_dir, db) = temp_store();
         db.reset_to_anchor(&make_block_meta(5)).unwrap();
         let mut reported = None;
-        let mut round = |answer: Option<Answer>| {
-            answers.lock().unwrap().extend(answer);
-            let settled = recorded(&rt, report_chain_once(&client, &db, &mut reported));
-            assert!(answers.lock().unwrap().is_empty(), "every scripted answer is used");
-            settled
+        let mut round = |reply: Option<Answer>| {
+            answers.lock().unwrap().extend(reply);
+            let res = recorded(&rt, report_chain_once(&client, &db, &mut reported));
+            assert!(answers.lock().unwrap().is_empty());
+            res
         };
-
-        assert_eq!(round(None), ([0, 0, 0], None), "nothing validated above the anchor yet");
-
+        assert_eq!(round(None), ([0, 0, 0], None));
         db.advance_chain(&[make_block_meta(6), make_block_meta(7)]).unwrap();
         assert_eq!(round(Some(Answer::Refuse)), ([0, 1, 0], None));
         assert_eq!(round(Some(Answer::Fail)), ([0, 0, 1], None));
         assert_eq!(round(Some(Answer::Accept)), ([1, 0, 0], Some(7.0)));
-        assert_eq!(round(None), ([0, 0, 0], None), "an accepted chain is not sent again");
-
+        assert_eq!(round(None), ([0, 0, 0], None));
         rt.block_on(async { handle.stop().unwrap() });
     }
 }

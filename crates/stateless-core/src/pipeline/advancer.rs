@@ -1,5 +1,4 @@
-//! Advancer stage: reorders processed blocks, detects reorgs, persists progress.
-
+//! Advancer stage: reorders processed blocks, detects reorgs, and batches chain commits.
 use std::{collections::BTreeMap, sync::Arc};
 
 use eyre::Result;
@@ -10,42 +9,19 @@ use crate::{
     ChainStore,
     db::BlockMeta,
     pipeline::{
-        config::{ErrorAction, PipelineOutcome, ReorgEvent, WorkerResult},
-        divergence::{DivergenceError, DivergenceLookups, find_divergence_point},
-        traits::{BlockFetcher, PipelineHooks, ProcessedBlock},
+        BlockFetcher, DivergenceError, DivergenceLookups, ErrorAction, PipelineHooks,
+        PipelineOutcome, ProcessedBlock, ReorgEvent, WorkerResult, find_divergence_point,
     },
 };
-
-/// Outcome of a [`ReorgResolver::resolve`] call: the rollback floor, or a reason the cycle must
-/// end without rolling back.
+/// Outcome of a [`ReorgResolver::resolve`] call.
 #[derive(Debug, Clone)]
 pub enum ReorgResolution {
-    /// Roll back to this block (inclusive — it stays), then restart the cycle.
     Floor(u64),
-    /// Deterministic failure — halt the pipeline (no point retrying).
     Fatal(String),
-    /// Transient failure — sleep and restart the cycle.
     Retry(String),
 }
-
-/// The pipeline's reorg seam: given a detected parent-hash mismatch, decide the rollback floor.
-///
-/// This is the single shared abstraction over the scenarios' different reorg models. Each scenario
-/// supplies the resolver matching how it maintains its chain, and passes it to
-/// [`run_pipeline`](crate::pipeline::run_pipeline):
-/// - The debug-trace-server uses the core [`BisectResolver`], which walks its [`DivergenceLookups`]
-///   against the remote fetcher.
-/// - The standalone validator wraps the same [`find_divergence_point`] bisection in its own
-///   resolver, which falls back to its anchor when the fork lies below the history it retains.
-/// - The mega-reth FullNode implements this trait in its own bin, returning the floor its host
-///   (state-sync) already published — it never bisects and never touches the fetcher.
+/// Pluggable strategy that resolves the rollback floor when a reorg is detected.
 pub trait ReorgResolver<F, S>: Send + Sync {
-    /// Resolve the rollback floor for the reorg the advancer just detected. `persisted_tip` is
-    /// the highest block durably written by `advance_chain` (the upper bound a bisection may read
-    /// from the store).
-    ///
-    /// Desugared to `impl Future + Send` (rather than `async fn`) so the returned future carries a
-    /// `Send` bound — the pipeline drives it on a multi-threaded runtime.
     fn resolve(
         &self,
         fetcher: &F,
@@ -53,12 +29,8 @@ pub trait ReorgResolver<F, S>: Send + Sync {
         persisted_tip: u64,
     ) -> impl core::future::Future<Output = Result<ReorgResolution>> + Send;
 }
-
-/// Bisection resolver for history-owning stores: walks local history against the remote via
-/// [`find_divergence_point`]. Requires `S: DivergenceLookups`. Lives in core next to that
-/// algorithm, which a resolver with its own fallback (the validator's) calls directly.
+/// Bisection resolver for history-owning stores implementing [`DivergenceLookups`].
 pub struct BisectResolver;
-
 impl<F, S> ReorgResolver<F, S> for BisectResolver
 where
     F: BlockFetcher,
@@ -70,24 +42,28 @@ where
             .map_or_else(ReorgResolution::from, ReorgResolution::Floor))
     }
 }
-
-/// How a failed [`find_divergence_point`] ends the cycle: a fatal divergence halts, anything else
-/// retries. Shared by every resolver built on the bisection so they classify alike.
 impl From<DivergenceError> for ReorgResolution {
     fn from(e: DivergenceError) -> Self {
-        if e.is_fatal() {
-            Self::Fatal(e.to_string())
-        } else {
-            // A non-fatal divergence error is a transport hiccup during the bisection fetches —
-            // an *intentional* transient signal, so route it through `Retry` (warn + sleep +
-            // restart) instead of leaking an `Err` the outer loop logs as "unexpected error".
-            Self::Retry(e.to_string())
+        if e.is_fatal() { Self::Fatal(e.to_string()) } else { Self::Retry(e.to_string()) }
+    }
+}
+fn map_worker_err(
+    err: Arc<dyn std::error::Error + Send + Sync>,
+    action: ErrorAction,
+) -> PipelineOutcome {
+    match action {
+        ErrorAction::Halt => {
+            error!(error = %err, "Fatal processing error, halting");
+            PipelineOutcome::Fatal(err.to_string())
+        }
+        ErrorAction::Retry => {
+            warn!(error = %err, "Transient processing error, restarting cycle");
+            PipelineOutcome::Retry(err.to_string())
         }
     }
 }
-
-/// Receives processed blocks, reorders, verifies parent-hash continuity,
-/// and advances the canonical chain.
+/// Receives processed blocks, drains ready bursts for batched disk commits, checks continuity,
+/// and resolves reorgs.
 pub(crate) async fn chain_advancer<F, S, H, R>(
     fetcher: &F,
     store: Arc<S>,
@@ -103,138 +79,88 @@ where
     H: PipelineHooks,
     R: ReorgResolver<F, S>,
 {
-    let rx = result_rx.to_async();
-    let mut next_expected = initial_tip.block_number + 1;
-    // `current_tip` is the projected head while we thread intra-batch parent-hash checks;
-    // `persisted_tip` trails it and only advances after a successful `store.advance_chain`.
-    // The divergence search and reorg reporting must use `persisted_tip` — querying
-    // `store.get_block_hash` past that returns `None` and raises `LocalChainCorrupt`.
-    let mut persisted_tip = initial_tip.block_number;
-    let mut current_tip = initial_tip;
-    let mut buffer: BTreeMap<u64, H::Output> = BTreeMap::new();
-    // Reused across iterations to avoid per-iteration allocations; typical batch
-    // size is small (<= `concurrent_workers`) and stable.
-    let mut batch: Vec<H::Output> = Vec::new();
-
+    let (rx, mut next_expected, mut persisted_tip, mut tip) =
+        (result_rx.to_async(), initial_tip.block_number + 1, initial_tip.block_number, initial_tip);
+    let (mut buf, mut batch, mut pending_err) =
+        (BTreeMap::<u64, H::Output>::new(), Vec::new(), None);
     loop {
+        if let Some((e, a)) = pending_err.take() {
+            return Ok(map_worker_err(e, a));
+        }
         let item = tokio::select! {
             r = rx.recv() => match r {
-                Ok(Ok(item)) => item,
-                Ok(Err((err, ErrorAction::Halt))) => {
-                    // `%err` via the `Error` trait prints the full cause chain so operators
-                    // see the root cause, not just the top-level message.
-                    error!(error = %err, "Fatal processing error, halting");
-                    return Ok(PipelineOutcome::Fatal(err.to_string()));
-                }
-                Ok(Err((err, ErrorAction::Retry))) => {
-                    warn!(error = %err, "Transient processing error, restarting cycle");
-                    return Ok(PipelineOutcome::Retry(err.to_string()));
-                }
+                Ok(Ok(it)) => it,
+                Ok(Err((e, a))) => return Ok(map_worker_err(e, a)),
                 Err(_) => return Ok(PipelineOutcome::Shutdown),
             },
             _ = shutdown.cancelled() => return Ok(PipelineOutcome::Shutdown),
         };
-
-        buffer.insert(item.block_number(), item);
-
+        buf.insert(item.block_number(), item);
+        while let Ok(Some(next)) = rx.try_recv() {
+            match next {
+                Ok(it) => {
+                    buf.insert(it.block_number(), it);
+                }
+                Err(e) => {
+                    pending_err = Some(e);
+                    break;
+                }
+            }
+        }
         batch.clear();
-        while let Some(item) = buffer.remove(&next_expected) {
-            if item.parent_hash() != current_tip.block_hash {
-                debug!(
-                    block = next_expected,
-                    expected_parent = ?current_tip.block_hash,
-                    actual_parent = ?item.parent_hash(),
-                    "Parent hash mismatch — reorg detected"
-                );
-
-                // Strategy is scenario-supplied (see `ReorgResolver`); `Floor` rolls back,
-                // `Fatal`/`Retry` end the cycle.
+        while let Some(it) = buf.remove(&next_expected) {
+            if it.parent_hash() != tip.block_hash {
+                debug!(block = next_expected, expected_parent = ?tip.block_hash, actual_parent = ?it.parent_hash(), "Parent hash mismatch — reorg detected");
                 let rollback_to = match resolver.resolve(fetcher, &store, persisted_tip).await? {
-                    ReorgResolution::Floor(floor) => {
-                        debug!(block = next_expected, floor, "Resolved reorg floor");
-                        floor
-                    }
-                    ReorgResolution::Fatal(msg) => return Ok(PipelineOutcome::Fatal(msg)),
-                    ReorgResolution::Retry(msg) => return Ok(PipelineOutcome::Retry(msg)),
+                    ReorgResolution::Floor(f) => f,
+                    ReorgResolution::Fatal(m) => return Ok(PipelineOutcome::Fatal(m)),
+                    ReorgResolution::Retry(m) => return Ok(PipelineOutcome::Retry(m)),
                 };
-
-                let depth = persisted_tip.saturating_sub(rollback_to);
-                // Walked down from the tip and stopped at the first height the store does not
-                // hold (`ChainStore::get_block_hash`'s contiguity contract): a floor may lie below
-                // the retained rows, and the heights under them have nothing to report however
-                // many there are.
                 let mut reverted_hashes = Vec::new();
                 for n in ((rollback_to + 1)..=persisted_tip).rev() {
                     match store.get_block_hash(n) {
-                        Ok(Some(hash)) => reverted_hashes.push(hash),
+                        Ok(Some(h)) => reverted_hashes.push(h),
                         Ok(None) => break,
-                        Err(e) => warn!(
-                            block_number = n,
-                            error = %e,
-                            "Failed to read block hash for reorg event",
-                        ),
+                        Err(e) => warn!(block_number = n, error = %e, "Failed to read block hash"),
                     }
                 }
                 reverted_hashes.reverse();
-
                 return Ok(PipelineOutcome::Reorg(ReorgEvent {
                     rollback_to,
-                    depth,
+                    depth: persisted_tip.saturating_sub(rollback_to),
                     reverted_hashes,
                 }));
             }
-
-            if let Err(e) = item.verify_continuity(&current_tip) {
-                error!(
-                    block = next_expected,
-                    error = %e,
-                    "State continuity check failed, halting"
-                );
+            if let Err(e) = it.verify_continuity(&tip) {
+                error!(block = next_expected, error = %e, "State continuity check failed, halting");
                 return Ok(PipelineOutcome::Fatal(e.to_string()));
             }
-            current_tip = item.to_block_meta();
+            tip = it.to_block_meta();
             next_expected += 1;
-            batch.push(item);
+            batch.push(it);
         }
-
         if !batch.is_empty() {
-            // The hooks' pre-advance persistence and the store commit are synchronous,
-            // potentially multi-ms disk work — run them off the async runtime so they can't
-            // stall other tasks (the trace server shares this runtime with its RPC handlers).
-            let advance_store = store.clone();
-            let advance_hooks = hooks.clone();
-            let mut owned_batch = std::mem::take(&mut batch);
-            let advanced = owned_batch.len();
-            let drained = tokio::task::spawn_blocking(move || {
+            let (st, hk, mut owned) = (store.clone(), hooks.clone(), std::mem::take(&mut batch));
+            let advanced = owned.len();
+            batch = match tokio::task::spawn_blocking(move || {
                 let metas: Vec<BlockMeta> =
-                    owned_batch.iter().map(|item| item.to_block_meta()).collect();
-                advance_hooks.pre_advance(&owned_batch)?;
-                advance_store.advance_chain(&metas)?;
-                // Free the processed blocks here rather than handing them back: in the trace
-                // server each one owns a full block plus its witness, and dropping them on the
-                // async task would put the work this hop exists to avoid back on the runtime.
-                // Clearing keeps the allocation, so the buffer is still reused.
-                owned_batch.clear();
-                Ok::<_, eyre::Report>(owned_batch)
+                    owned.iter().map(ProcessedBlock::to_block_meta).collect();
+                hk.pre_advance(&owned)?;
+                st.advance_chain(&metas)?;
+                owned.clear();
+                Ok::<_, eyre::Report>(owned)
             })
-            .await;
-            batch = match drained {
-                Ok(buf) => buf?,
-                // A panic in the store/hooks must propagate unchanged, exactly as it did
-                // when these calls ran inline on this task.
-                Err(join_err) => match join_err.try_into_panic() {
-                    Ok(payload) => std::panic::resume_unwind(payload),
-                    Err(join_err) => return Err(join_err.into()),
+            .await
+            {
+                Ok(b) => b?,
+                Err(je) => match je.try_into_panic() {
+                    Ok(p) => std::panic::resume_unwind(p),
+                    Err(e) => return Err(e.into()),
                 },
             };
-            persisted_tip = current_tip.block_number;
-            debug!(
-                tip = current_tip.block_number,
-                advanced,
-                buffered = buffer.len(),
-                "Chain advanced"
-            );
-            hooks.post_advance(&current_tip)?;
+            persisted_tip = tip.block_number;
+            debug!(tip = persisted_tip, advanced, buffered = buf.len(), "Chain advanced");
+            hooks.post_advance(&tip)?;
         }
     }
 }

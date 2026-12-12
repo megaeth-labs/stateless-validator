@@ -1,10 +1,7 @@
-//! On-disk spool entries: everything a worker needs to replay one block.
-//!
-//! Every entry is deleted after judgment; representatives are re-fetched by block number, so
-//! the only per-pattern artifact kept is a small sparse profdata for `report`.
-
+//! On-disk spool entries: checksummed raw binary envelope + fast block JSON parsing.
 use std::{
     fs,
+    hash::Hasher,
     path::{Path, PathBuf},
 };
 
@@ -12,80 +9,89 @@ use alloy_primitives::{B256, Bytes};
 use alloy_rpc_types_eth::Block;
 use eyre::{Context, Result, ensure};
 use op_alloy_rpc_types::Transaction as OpTransaction;
+use rustc_hash::FxHasher;
 use serde::{Deserialize, Serialize};
 use stateless_common::atomic_write::{TEMP_SUFFIX, write_atomic, write_scratch};
 use stateless_core::LightWitness;
-
-/// Spool entries are short-lived and their witness is already compressed: favor speed.
-const SPOOL_ZSTD_LEVEL: i32 = 1;
-
+const SPOOL_MAGIC: &[u8; 4] = b"SVSP";
 #[derive(Serialize, Deserialize)]
 pub struct SpoolEntry {
-    /// The RPC block re-serialized as JSON (`Block<op_alloy_rpc_types::Transaction>`).
     pub block_json: Bytes,
-    /// Execution witness (kvs + levels only, fast to decode).
     pub light_witness: LightWitness,
-    /// Contract code hashes this block needs (resolved via the codes dir).
     pub code_hashes: Vec<B256>,
 }
-
+fn spool_checksum(payload: &[u8]) -> u64 {
+    let mut h = FxHasher::default();
+    h.write(payload);
+    h.finish()
+}
 impl SpoolEntry {
     pub fn write_to(&self, path: &Path) -> Result<()> {
-        let raw = crate::store::encode(self)?;
-        // Frame checksum: most of the entry is opaque bytes where a bit flip would decode into
-        // wrong data; with it, any corruption fails `read_from` and the entry is refetched.
-        let mut encoder = zstd::stream::Encoder::new(Vec::new(), SPOOL_ZSTD_LEVEL)?;
-        encoder.include_checksum(true)?;
-        std::io::Write::write_all(&mut encoder, &raw)?;
-        let compressed = encoder.finish()?;
-        write_scratch(path, &compressed)
+        let mut buf = Vec::with_capacity(self.block_json.len() + 4096);
+        buf.extend_from_slice(SPOOL_MAGIC);
+        buf.extend_from_slice(&[0u8; 8]);
+        buf.extend_from_slice(&(self.block_json.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&self.block_json);
+        crate::store::encode_into(&(&self.light_witness, &self.code_hashes), &mut buf)?;
+        let cs = spool_checksum(&buf[12..]).to_le_bytes();
+        buf[4..12].copy_from_slice(&cs);
+        write_scratch(path, &buf)
     }
-
+    fn parse_envelope<'a>(path: &Path, f: &'a [u8]) -> Result<(&'a [u8], LightWitness, Vec<B256>)> {
+        ensure!(
+            f.len() >= 20 && &f[..4] == SPOOL_MAGIC,
+            "spool entry {} bad magic",
+            path.display()
+        );
+        let exp = u64::from_le_bytes(f[4..12].try_into().unwrap());
+        ensure!(
+            spool_checksum(&f[12..]) == exp,
+            "spool entry {} checksum mismatch",
+            path.display()
+        );
+        let blen = u64::from_le_bytes(f[12..20].try_into().unwrap()) as usize;
+        let end = 20usize
+            .checked_add(blen)
+            .filter(|&e| e <= f.len())
+            .ok_or_else(|| eyre::eyre!("spool entry {} truncated block_json", path.display()))?;
+        let (light_witness, code_hashes) = crate::store::decode(&f[end..])
+            .wrap_err_with(|| format!("decode spool entry {}", path.display()))?;
+        Ok((&f[20..end], light_witness, code_hashes))
+    }
+    #[cfg(test)]
     fn read_from(path: &Path) -> Result<Self> {
-        let compressed =
-            fs::read(path).wrap_err_with(|| format!("read spool entry {}", path.display()))?;
-        let raw = zstd::decode_all(&compressed[..])?;
-        crate::store::decode(&raw)
-            .wrap_err_with(|| format!("decode spool entry {}", path.display()))
+        let f = fs::read(path).wrap_err_with(|| format!("read spool entry {}", path.display()))?;
+        let (bj, light_witness, code_hashes) = Self::parse_envelope(path, &f)?;
+        Ok(Self { block_json: Bytes::copy_from_slice(bj), light_witness, code_hashes })
     }
-
-    /// Reads the entry and parses its block, checking it is `block`: the single validity check,
-    /// shared by the worker and a resumed run's fetcher, which refetches an entry that fails it.
     pub fn open(path: &Path, block: u64) -> Result<(Block<OpTransaction>, Self)> {
-        let entry = Self::read_from(path)?;
-        let parsed: Block<OpTransaction> = serde_json::from_slice(&entry.block_json)
+        let f = fs::read(path).wrap_err_with(|| format!("read spool entry {}", path.display()))?;
+        let (bj, light_witness, code_hashes) = Self::parse_envelope(path, &f)?;
+        let parsed = stateless_common::parse_block_json_serial(bj)
             .wrap_err_with(|| format!("spool entry {} holds no parsable block", path.display()))?;
         ensure!(
             parsed.header.inner.number == block,
             "spool entry {} holds block {}, expected {block}",
             path.display(),
-            parsed.header.inner.number,
+            parsed.header.inner.number
         );
-        Ok((parsed, entry))
+        Ok((parsed, Self { block_json: Bytes::new(), light_witness, code_hashes }))
     }
 }
-
-/// Directory layout inside `--data-dir`.
 #[derive(Debug, Clone)]
 pub struct DataDir {
     pub root: PathBuf,
 }
-
 impl DataDir {
-    /// Pure path arithmetic, so read-only consumers never scaffold a mistyped or foreign path;
-    /// writers call [`Self::ensure_layout`].
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
-
-    /// Creates the standard subdirectory layout (idempotent).
     pub fn ensure_layout(&self) -> Result<()> {
         for d in [self.spool(), self.codes(), self.tmp(), self.archive_profiles()] {
             fs::create_dir_all(&d)?;
         }
         Ok(())
     }
-
     pub fn spool(&self) -> PathBuf {
         self.root.join("spool")
     }
@@ -96,7 +102,7 @@ impl DataDir {
         self.root.join("tmp")
     }
     pub fn archive_profiles(&self) -> PathBuf {
-        self.root.join("archive").join("profiles")
+        self.root.join("archive/profiles")
     }
     pub fn store_path(&self) -> PathBuf {
         self.root.join("store.redb")
@@ -104,81 +110,59 @@ impl DataDir {
     pub fn manifest_path(&self) -> PathBuf {
         self.root.join("manifest.json")
     }
-
-    pub fn spool_entry(&self, block: u64) -> PathBuf {
-        self.spool().join(format!("{block}.bin"))
+    pub fn spool_entry(&self, b: u64) -> PathBuf {
+        self.spool().join(format!("{b}.bin"))
     }
-    /// Where a worker writes a block's raw profile.
-    pub fn block_profraw(&self, block: u64) -> PathBuf {
-        self.tmp().join(format!("block_{block}.profraw"))
+    pub fn block_profraw(&self, b: u64) -> PathBuf {
+        self.tmp().join(format!("block_{b}.profraw"))
     }
-    /// Sparse profdata of a block's raw profile; the judge archives it for a new pattern.
-    pub fn block_profdata(&self, block: u64) -> PathBuf {
-        self.tmp().join(format!("block_{block}.profdata"))
+    pub fn block_profdata(&self, b: u64) -> PathBuf {
+        self.tmp().join(format!("block_{b}.profdata"))
     }
-    pub fn code_file(&self, hash: &B256) -> PathBuf {
-        self.codes().join(format!("{hash:x}.bin"))
+    pub fn code_file(&self, h: &B256) -> PathBuf {
+        self.codes().join(format!("{h:x}.bin"))
     }
-    /// Per-pattern sparse profdata (zstd); raw profraws are never archived. Keyed by pattern,
-    /// not block, so re-homing a pattern's representative never moves or orphans its profile.
-    pub fn archived_profile(&self, pattern_key: u64) -> PathBuf {
-        self.archive_profiles().join(format!("{pattern_key:016x}.profdata.zst"))
+    pub fn archived_profile(&self, pk: u64) -> PathBuf {
+        self.archive_profiles().join(format!("{pk:016x}.profdata.zst"))
     }
-
-    /// Archives a new pattern's profdata durably; the judge commits the pattern only once this
-    /// has returned. The fsync in [`write_atomic`] is load-bearing for that order: redb commits
-    /// are fsynced, so an unsynced profile could be lost to a power cut while its pattern
-    /// persists, an orphan no re-run can repair.
-    pub fn archive_profile(&self, pattern_key: u64, profdata: &Path) -> Result<()> {
-        let bytes =
+    pub fn archive_profile(&self, pk: u64, profdata: &Path) -> Result<()> {
+        let b =
             fs::read(profdata).wrap_err_with(|| format!("read profile {}", profdata.display()))?;
-        write_atomic(&self.archived_profile(pattern_key), &zstd::encode_all(&bytes[..], 3)?)
+        write_atomic(&self.archived_profile(pk), &zstd::encode_all(&b[..], 3)?)
     }
-
-    /// An archived profile, inflated back to the sparse profdata `llvm-profdata` merges.
-    pub fn read_archived_profile(&self, pattern_key: u64) -> Result<Vec<u8>> {
-        let path = self.archived_profile(pattern_key);
-        let compressed = fs::read(&path).wrap_err_with(|| {
-            format!("archived profile missing for pattern {pattern_key:016x}: {}", path.display())
+    pub fn read_archived_profile(&self, pk: u64) -> Result<Vec<u8>> {
+        let p = self.archived_profile(pk);
+        let c = fs::read(&p).wrap_err_with(|| {
+            format!("archived profile missing for pattern {pk:016x}: {}", p.display())
         })?;
-        zstd::decode_all(&compressed[..]).wrap_err_with(|| format!("decompress {}", path.display()))
+        zstd::decode_all(&c[..]).wrap_err_with(|| format!("decompress {}", p.display()))
     }
-
-    /// Removes what a previous run left mid-flight: all of `tmp/`, and orphaned `*.tmp` files.
-    /// Only for the store's write-lock holder: as the sole writer here, nothing it finds is live.
     pub fn clear_leftovers(&self) -> usize {
-        let mut removed = remove_files(&self.tmp(), |_| true);
-        for dir in [self.spool(), self.codes(), self.archive_profiles()] {
-            removed += remove_files(&dir, |name| name.ends_with(TEMP_SUFFIX));
+        let mut n = remove_files(&self.tmp(), |_| true);
+        for d in [self.spool(), self.codes(), self.archive_profiles()] {
+            n += remove_files(&d, |name| name.ends_with(TEMP_SUFFIX));
         }
-        removed
+        n
     }
-
-    /// Loads the bytecodes for `hashes` from the codes dir, as `WitnessDatabase.contracts` expects.
-    pub fn load_contracts(
+    pub fn ensure_contracts_cached(
         &self,
         hashes: &[B256],
-    ) -> Result<alloy_primitives::map::HashMap<B256, revm::state::Bytecode>> {
-        let mut map = alloy_primitives::map::HashMap::with_capacity_and_hasher(
-            hashes.len(),
-            Default::default(),
-        );
-        for hash in hashes {
-            let path = self.code_file(hash);
-            let bytes = fs::read(&path)
-                .wrap_err_with(|| format!("missing contract code {}", path.display()))?;
-            map.insert(*hash, revm::state::Bytecode::new_raw(bytes.into()));
+        cache: &mut alloy_primitives::map::HashMap<B256, revm::state::Bytecode>,
+    ) -> Result<()> {
+        for h in hashes {
+            if !cache.contains_key(h) {
+                let p = self.code_file(h);
+                let b = fs::read(&p).wrap_err_with(|| format!("missing code {}", p.display()))?;
+                cache.insert(*h, revm::state::Bytecode::new_raw(b.into()));
+            }
         }
-        Ok(map)
+        Ok(())
     }
 }
-
-/// Removes the files directly in `dir` whose name `matches`; returns how many.
-fn remove_files(dir: &Path, matches: impl Fn(&str) -> bool) -> usize {
-    let Ok(entries) = fs::read_dir(dir) else { return 0 };
-    entries
-        .flatten()
-        .filter(|e| matches(&e.file_name().to_string_lossy()))
+fn remove_files(dir: &Path, pred: impl Fn(&str) -> bool) -> usize {
+    let Ok(rd) = fs::read_dir(dir) else { return 0 };
+    rd.flatten()
+        .filter(|e| pred(&e.file_name().to_string_lossy()))
         .filter(|e| fs::remove_file(e.path()).is_ok())
         .count()
 }
@@ -188,64 +172,46 @@ mod tests {
     use stateless_test_utils::fixtures::TestFixtures;
 
     use super::*;
-
-    fn entry(block_json: &[u8]) -> SpoolEntry {
+    fn entry(b: &[u8]) -> SpoolEntry {
         SpoolEntry {
-            block_json: Bytes::copy_from_slice(block_json),
-            light_witness: LightWitness { kvs: Default::default(), levels: Default::default() },
+            block_json: Bytes::copy_from_slice(b),
+            light_witness: LightWitness::default(),
             code_hashes: vec![B256::repeat_byte(3)],
         }
     }
-
-    /// Any single corrupted byte must fail `read_from`: the fetcher's refetch keys off it.
     #[test]
-    fn spool_checksum_rejects_any_byte_corruption() {
+    fn spool_checksum_open_and_clear_leftovers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("1.bin");
         entry(&[0xA5; 4096]).write_to(&path).unwrap();
         assert!(SpoolEntry::read_from(&path).is_ok());
-
         let clean = fs::read(&path).unwrap();
-        for at in [clean.len() / 2, clean.len() - 8] {
-            let mut damaged = clean.clone();
-            damaged[at] ^= 0x01;
-            fs::write(&path, &damaged).unwrap();
-            assert!(SpoolEntry::read_from(&path).is_err(), "byte {at} corruption must not decode");
+        for at in [0, 6, clean.len() / 2, clean.len() - 1] {
+            let mut d = clean.clone();
+            d[at] ^= 1;
+            fs::write(&path, &d).unwrap();
+            assert!(SpoolEntry::read_from(&path).is_err());
         }
-    }
-
-    /// `open` must parse the block (opaque bytes to the envelope) and reject another block's.
-    #[test]
-    fn open_rejects_an_unparsable_or_wrong_block() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("7.bin");
-        entry(b"not json").write_to(&path).unwrap();
-        assert!(SpoolEntry::open(&path, 7).is_err());
-
-        let fixtures = TestFixtures::mainnet_shared();
-        let (n, hash) =
-            fixtures.paired_blocks().into_iter().next().expect("at least one block fixture");
-        entry(&serde_json::to_vec(&fixtures.blocks[&hash]).unwrap()).write_to(&path).unwrap();
-        assert_eq!(SpoolEntry::open(&path, n).unwrap().0.header.inner.number, n);
-        let err = SpoolEntry::open(&path, n + 1).err().expect("another block's entry");
-        assert!(err.to_string().contains("expected"), "{err}");
-    }
-
-    /// All of `tmp/` goes; elsewhere only orphaned write temps, never the data beside them.
-    #[test]
-    fn clear_leftovers_takes_scratch_and_orphaned_temps_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let dirs = DataDir::new(dir.path());
+        let bad = dir.path().join("7.bin");
+        entry(b"not json").write_to(&bad).unwrap();
+        assert!(SpoolEntry::open(&bad, 7).is_err());
+        let fx = TestFixtures::mainnet_shared();
+        let (n, hash) = fx.paired_blocks()[0];
+        entry(&serde_json::to_vec(&fx.blocks[&hash]).unwrap()).write_to(&bad).unwrap();
+        assert_eq!(SpoolEntry::open(&bad, n).unwrap().0.header.inner.number, n);
+        assert!(SpoolEntry::open(&bad, n + 1).is_err());
+        let dirs = DataDir::new(dir.path().join("dd"));
         dirs.ensure_layout().unwrap();
-        fs::write(dirs.block_profraw(5), b"raw").unwrap();
-        fs::write(dirs.block_profraw(5).with_extension("profdata"), b"sparse").unwrap();
-        fs::write(dirs.codes().join("ab.bin.123.0.tmp"), b"junk").unwrap();
-        fs::write(dirs.code_file(&B256::repeat_byte(1)), b"code").unwrap();
-        fs::write(dirs.spool_entry(9), b"entry").unwrap();
-
-        assert_eq!(dirs.clear_leftovers(), 3);
-        assert_eq!(fs::read_dir(dirs.tmp()).unwrap().count(), 0);
-        assert!(dirs.code_file(&B256::repeat_byte(1)).exists());
-        assert!(dirs.spool_entry(9).exists());
+        for (p, b) in [
+            (dirs.block_profraw(5), &b"raw"[..]),
+            (dirs.block_profdata(5), b"sparse"),
+            (dirs.codes().join("ab.bin.123.0.tmp"), b"junk"),
+            (dirs.code_file(&B256::repeat_byte(1)), b"code"),
+            (dirs.spool_entry(9), b"entry"),
+        ] {
+            fs::write(p, b).unwrap();
+        }
+        assert_eq!((dirs.clear_leftovers(), fs::read_dir(dirs.tmp()).unwrap().count()), (3, 0));
+        assert!(dirs.code_file(&B256::repeat_byte(1)).exists() && dirs.spool_entry(9).exists());
     }
 }

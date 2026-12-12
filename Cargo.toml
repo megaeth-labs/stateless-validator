@@ -28,12 +28,7 @@ alloy-genesis = { version = "2.0.5", default-features = false }
 alloy-hardforks = { version = "0.4.7", default-features = false }
 alloy-network = "2.0.5"
 alloy-primitives = { version = "1.6.0", default-features = false }
-alloy-provider = { version = "2.0.5", features = [
-    "reqwest",
-    "reqwest-rustls-tls",
-], default-features = false }
 alloy-rlp = { version = "0.3.13", default-features = false }
-alloy-rpc-client = { version = "2.0.5", default-features = false }
 alloy-rpc-types-eth = { version = "2.0.5", default-features = false }
 alloy-rpc-types-trace = "2.0.5"
 alloy-serde = { version = "2.0.5", default-features = false }
@@ -42,7 +37,7 @@ alloy-trie = { version = "0.9.4", default-features = false }
 
 # mega
 mega-evm = { git = "https://github.com/megaeth-labs/mega-evm.git", tag = "v1.7.4", default-features = false }
-salt = { git = "https://github.com/megaeth-labs/salt.git", tag = "v1.1.0", default-features = false }
+salt = { git = "https://github.com/megaeth-labs/salt.git", branch = "flyq/salt-100x-tmp0", default-features = false }
 
 # op
 # Every crate below is pinned to the same Optimism monorepo revision as the mega-evm
@@ -88,8 +83,8 @@ jsonrpsee-types = "0.26"
 kanal = { version = "0.1", features = ["async"], default-features = false }
 libc = { version = "0.2", default-features = false }
 lz4_flex = { version = "0.13", default-features = false }
+memchr = "2"
 metrics = "0.24"
-metrics-derive = "0.1"
 metrics-exporter-prometheus = { version = "0.18", features = ["http-listener"], default-features = false }
 metrics-util = { version = "0.20", features = ["debugging"], default-features = false }
 num_cpus = "1.17"

@@ -1,10 +1,8 @@
 //! Drives the real worker binary as the dispatcher would: only protocol frames reach stdout.
-
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Command, Stdio},
 };
-
 #[test]
 fn a_worker_answers_on_stdout_with_one_frame_per_request() {
     let dir = tempfile::tempdir().unwrap();
@@ -28,12 +26,10 @@ fn a_worker_answers_on_stdout_with_one_frame_per_request() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn the worker");
-
     // No spool entry for this block: the worker must answer it as failed rather than die.
     let mut stdin = worker.stdin.take().unwrap();
     writeln!(stdin, r#"{{"block":7}}"#).unwrap();
     drop(stdin);
-
     let lines: Vec<String> =
         BufReader::new(worker.stdout.take().unwrap()).lines().map(Result::unwrap).collect();
     assert!(worker.wait().unwrap().success());

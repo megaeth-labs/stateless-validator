@@ -19,10 +19,10 @@ stateless-core = { path = "../stateless-core" }
 
 # misc
 bincode.workspace = true
-dashmap.workspace = true
 lz4_flex.workspace = true
 quick_cache.workspace = true
 redb.workspace = true
+rustc-hash.workspace = true
 serde.workspace = true
 tracing.workspace = true
 

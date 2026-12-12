@@ -1,28 +1,14 @@
-//! Shared witness wire-format helpers for RPC producers and consumers.
-//!
-//! This module encodes and decodes the temporary compatibility contract used by
-//! `mega_getBlockWitness`:
-//! `v0:base64(zstd(bincode-legacy((SaltWitness, MptWitness))))`.
-//! The zstd level is a producer choice (see [`WITNESS_ZSTD_LEVEL`]); decoding is level-agnostic.
-
-use std::io;
+//! Shared witness wire-format helpers: `v0:base64(zstd(bincode-legacy((SaltWitness,
+//! MptWitness))))`.
+use std::{cell::RefCell, io};
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use salt::SaltWitness;
-use stateless_core::{LightWitness, LightWitnessFromSalt, withdrawals::MptWitness};
-
-/// Version prefix for the RPC response format:
-/// `"v0:" + base64(zstd(bincode-legacy((SaltWitness, MptWitness))))`.
+use stateless_core::{LightWitness, LightWitnessExecutor, withdrawals::MptWitness};
+use zstd::stream::raw::{Decoder, Operation};
 pub const WITNESS_RESPONSE_VERSION_PREFIX: &str = "v0:";
-
-/// zstd compression level used when encoding a witness payload.
-///
-/// Level 1: a witness is ~half high-entropy SALT proof, so higher levels cost several times
-/// more CPU for a few percent less output (see `benches/witness_zstd_level.rs`), and the HTTP
-/// transport compression recovers most of that difference anyway.
 pub const WITNESS_ZSTD_LEVEL: i32 = 1;
-
-/// Errors produced while serializing or compressing a witness payload.
+const MAX_RETAINED_SCRATCH: usize = 4 * 1024 * 1024;
 #[derive(Debug, thiserror::Error)]
 pub enum WitnessEncodingError {
     #[error("failed to serialize witness: {0}")]
@@ -30,8 +16,6 @@ pub enum WitnessEncodingError {
     #[error("failed to compress witness payload: {0}")]
     Compress(#[from] io::Error),
 }
-
-/// Errors produced while decoding a witness payload or RPC response.
 #[derive(Debug, thiserror::Error)]
 pub enum WitnessDecodingError {
     #[error("witness response missing '{WITNESS_RESPONSE_VERSION_PREFIX}' prefix")]
@@ -43,91 +27,137 @@ pub enum WitnessDecodingError {
     #[error("failed to deserialize witness: {0}")]
     Deserialize(#[from] bincode::error::DecodeError),
 }
-
-/// Serializes and compresses the witness tuple into the binary payload carried by
-/// the versioned RPC response.
-///
-/// Returns `(uncompressed_size, compressed_payload)`. `uncompressed_size` is the length of
-/// the bincode-serialized tuple *before* zstd compression; producers use it on the upload
-/// path for compression-ratio statistics. [`encode_witness_response`] discards it.
-pub fn encode_witness_payload(
-    salt_witness: &SaltWitness,
-    withdrawal_witness: &MptWitness,
-) -> Result<(usize, Vec<u8>), WitnessEncodingError> {
-    let original_data = bincode::serde::encode_to_vec(
-        (salt_witness, withdrawal_witness),
-        bincode::config::legacy(),
-    )?;
-    let original_size = original_data.len();
-    let compressed = zstd::encode_all(original_data.as_slice(), WITNESS_ZSTD_LEVEL)?;
-    Ok((original_size, compressed))
+fn with_zstd_decompressed<T>(
+    compressed: &[u8],
+    f: impl FnOnce(&[u8]) -> Result<T, WitnessDecodingError>,
+) -> Result<T, WitnessDecodingError> {
+    thread_local! {
+        static ZSTD_STATE: RefCell<(Option<Decoder<'static>>, Vec<u8>)> =
+            const { RefCell::new((None, Vec::new())) };
+    }
+    ZSTD_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let (dec_opt, buf) = &mut *st;
+        let dec = match dec_opt.as_mut() {
+            Some(d) => {
+                d.reinit().map_err(WitnessDecodingError::Decompress)?;
+                d
+            }
+            None => dec_opt.insert(Decoder::new().map_err(WitnessDecodingError::Decompress)?),
+        };
+        let hint = zstd::zstd_safe::get_frame_content_size(compressed)
+            .ok()
+            .flatten()
+            .filter(|&n| n > 0 && n <= 256 * 1024 * 1024)
+            .map_or_else(|| (compressed.len() * 4).max(4096), |n| n as usize);
+        if buf.len() < hint {
+            buf.resize(hint, 0);
+        }
+        let (mut in_pos, mut out_pos) = (0usize, 0usize);
+        loop {
+            if out_pos == buf.len() {
+                buf.resize((buf.len() * 2).max(4096), 0);
+            }
+            let s = dec
+                .run_on_buffers(&compressed[in_pos..], &mut buf[out_pos..])
+                .map_err(WitnessDecodingError::Decompress)?;
+            in_pos += s.bytes_read;
+            out_pos += s.bytes_written;
+            if s.remaining == 0 && in_pos == compressed.len() {
+                break;
+            }
+            if s.bytes_read == 0 && s.bytes_written == 0 {
+                return Err(WitnessDecodingError::Decompress(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated zstd witness frame",
+                )));
+            }
+        }
+        let res = f(&buf[..out_pos]);
+        if buf.capacity() > MAX_RETAINED_SCRATCH {
+            buf.clear();
+            buf.shrink_to(MAX_RETAINED_SCRATCH);
+        }
+        res
+    })
 }
-
-/// Decompresses and deserializes the binary payload carried by the versioned RPC
-/// response.
+pub fn encode_witness_payload(
+    sw: &SaltWitness,
+    mw: &MptWitness,
+) -> Result<(usize, Vec<u8>), WitnessEncodingError> {
+    let raw = bincode::serde::encode_to_vec((sw, mw), bincode::config::legacy())?;
+    Ok((raw.len(), zstd::bulk::compress(&raw, WITNESS_ZSTD_LEVEL)?))
+}
+type SplitDecoder<T> = fn(&[u8]) -> Result<(T, usize), &'static str>;
+fn decode_split<T>(
+    compressed: &[u8],
+    dec_first: SplitDecoder<T>,
+) -> Result<(T, MptWitness), WitnessDecodingError> {
+    with_zstd_decompressed(compressed, |dec| {
+        let (first, n) = dec_first(dec).map_err(bincode::error::DecodeError::Other)?;
+        Ok((first, bincode::serde::decode_from_slice(&dec[n..], bincode::config::legacy())?.0))
+    })
+}
 pub fn decode_witness_payload(
     compressed: &[u8],
 ) -> Result<(SaltWitness, MptWitness), WitnessDecodingError> {
-    decode_payload_as(compressed)
+    with_zstd_decompressed(compressed, |dec| {
+        Ok(bincode::serde::decode_from_slice(dec, bincode::config::legacy())?.0)
+    })
 }
-
-/// Zero-validation counterpart of [`decode_witness_payload`]: decodes only the
-/// light witness (kvs + levels) from the same payload bytes, skipping all
-/// elliptic-curve work (see `stateless_core::light_witness` for the safety
-/// and performance model).
 pub fn decode_witness_payload_light(
     compressed: &[u8],
 ) -> Result<(LightWitness, MptWitness), WitnessDecodingError> {
-    let (light, mpt): (LightWitnessFromSalt, MptWitness) = decode_payload_as(compressed)?;
-    Ok((light.0, mpt))
+    decode_split(compressed, LightWitness::decode_legacy_from_salt_bytes)
 }
-
-/// Shared payload decode: zstd, then bincode-legacy into the caller-chosen target — the one
-/// place that fixes the wire config for both the full and the light payload decode.
-fn decode_payload_as<T: serde::de::DeserializeOwned>(
+pub fn decode_witness_payload_executor(
     compressed: &[u8],
-) -> Result<T, WitnessDecodingError> {
-    let decompressed = zstd::decode_all(compressed)?;
-    let (value, _) = bincode::serde::decode_from_slice(&decompressed, bincode::config::legacy())?;
-    Ok(value)
+) -> Result<(LightWitnessExecutor, MptWitness), WitnessDecodingError> {
+    decode_split(compressed, LightWitnessExecutor::decode_legacy_from_salt_bytes)
 }
-
-/// Encodes the witness tuple as a versioned RPC response string.
 pub fn encode_witness_response(
-    salt_witness: &SaltWitness,
-    withdrawal_witness: &MptWitness,
+    sw: &SaltWitness,
+    mw: &MptWitness,
 ) -> Result<String, WitnessEncodingError> {
-    let (_, compressed) = encode_witness_payload(salt_witness, withdrawal_witness)?;
-    Ok(format!("{WITNESS_RESPONSE_VERSION_PREFIX}{}", BASE64.encode(compressed)))
+    Ok(format!(
+        "{WITNESS_RESPONSE_VERSION_PREFIX}{}",
+        BASE64.encode(encode_witness_payload(sw, mw)?.1)
+    ))
 }
-
-/// Decodes a versioned RPC response string into the witness tuple.
-pub fn decode_witness_response(
-    response: &str,
-) -> Result<(SaltWitness, MptWitness), WitnessDecodingError> {
-    decode_response_with(response, decode_witness_payload)
+pub fn decode_witness_response(r: &str) -> Result<(SaltWitness, MptWitness), WitnessDecodingError> {
+    decode_response_with(r, decode_witness_payload)
 }
-
-/// Zero-validation counterpart of [`decode_witness_response`]: decodes only
-/// the light witness from a versioned RPC response.
 pub fn decode_witness_response_light(
-    response: &str,
+    r: &str,
 ) -> Result<(LightWitness, MptWitness), WitnessDecodingError> {
-    decode_response_with(response, decode_witness_payload_light)
+    decode_response_with(r, decode_witness_payload_light)
 }
-
-/// Shared response prologue: strip the version prefix and base64-decode, then hand the
-/// compressed payload to the caller-chosen decoder — the one place that fixes the response
-/// framing for both the full and the light decode.
+pub fn decode_witness_response_executor(
+    r: &str,
+) -> Result<(LightWitnessExecutor, MptWitness), WitnessDecodingError> {
+    decode_response_with(r, decode_witness_payload_executor)
+}
 fn decode_response_with<T>(
-    response: &str,
-    decode_payload: fn(&[u8]) -> Result<T, WitnessDecodingError>,
+    r: &str,
+    f: fn(&[u8]) -> Result<T, WitnessDecodingError>,
 ) -> Result<T, WitnessDecodingError> {
-    let payload = response
+    let p = r
         .strip_prefix(WITNESS_RESPONSE_VERSION_PREFIX)
         .ok_or(WitnessDecodingError::MissingPrefix)?;
-    let compressed = BASE64.decode(payload)?;
-    decode_payload(&compressed)
+    thread_local! {
+        static B64_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    B64_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        BASE64.decode_vec(p, &mut buf)?;
+        let res = f(&buf);
+        if buf.capacity() > MAX_RETAINED_SCRATCH {
+            buf.clear();
+            buf.shrink_to(MAX_RETAINED_SCRATCH);
+        }
+        res
+    })
 }
 
 #[cfg(test)]
@@ -135,114 +165,42 @@ mod tests {
     use stateless_test_utils::fixtures::TestFixtures;
 
     use super::*;
-
-    fn first_fixture_witness() -> (SaltWitness, MptWitness) {
-        TestFixtures::mainnet_shared().first_paired_witness()
-    }
-
     #[test]
-    fn encode_witness_payload_roundtrip() {
-        let (salt_witness, mpt_witness) = first_fixture_witness();
-
-        let (original_size, compressed) = encode_witness_payload(&salt_witness, &mpt_witness)
-            .expect("compression should succeed");
-        let decompressed =
-            zstd::decode_all(compressed.as_slice()).expect("decompression should succeed");
-        let (decoded, _): ((SaltWitness, MptWitness), usize) =
-            bincode::serde::decode_from_slice(&decompressed, bincode::config::legacy())
-                .expect("deserialization should succeed");
-
-        assert_eq!(original_size, decompressed.len());
-        assert_eq!(decoded.0, salt_witness);
-        assert_eq!(decoded.1, mpt_witness);
-    }
-
-    #[test]
-    fn encode_witness_response_roundtrip() {
-        let (salt_witness, mpt_witness) = first_fixture_witness();
-
-        let encoded =
-            encode_witness_response(&salt_witness, &mpt_witness).expect("encoding should succeed");
-        let decoded = decode_witness_response(&encoded).expect("decoding should succeed");
-
-        assert_eq!(decoded.0, salt_witness);
-        assert_eq!(decoded.1, mpt_witness);
-    }
-
-    /// Same payload bytes, light decode: equal to the light parts of the full
-    /// decode, without touching any curve point.
-    #[test]
-    fn decode_witness_payload_light_matches_full() {
-        let (salt_witness, mpt_witness) = first_fixture_witness();
-        let (_, compressed) = encode_witness_payload(&salt_witness, &mpt_witness)
-            .expect("compression should succeed");
-
-        let (light, mpt) =
-            decode_witness_payload_light(&compressed).expect("light decode should succeed");
-
-        assert_eq!(light, LightWitness::from(&salt_witness));
-        assert_eq!(mpt, mpt_witness);
-    }
-
-    /// Response-level light decode agrees with the full decode.
-    #[test]
-    fn decode_witness_response_light_matches_full() {
-        let (salt_witness, mpt_witness) = first_fixture_witness();
-        let encoded =
-            encode_witness_response(&salt_witness, &mpt_witness).expect("encoding should succeed");
-
-        let (light, mpt) =
-            decode_witness_response_light(&encoded).expect("light decode should succeed");
-
-        assert_eq!(light, LightWitness::from(&salt_witness));
-        assert_eq!(mpt, mpt_witness);
-    }
-
-    /// The committed real-mainnet payload (block 6906405, ~6.3 MiB
-    /// uncompressed, 65k commitments) light-decodes to exactly the light
-    /// parts of its full decode — the end-to-end ".zst → light witness" lock.
-    #[test]
-    fn big_mainnet_zst_light_decodes() {
-        let path =
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../test_data/mainnet/bench/6906405.zst");
-        let compressed = std::fs::read(path).expect("read committed bench payload");
-
-        let (full_salt, full_mpt) =
-            decode_witness_payload(&compressed).expect("full decode should succeed");
-        let (light, mpt) =
-            decode_witness_payload_light(&compressed).expect("light decode should succeed");
-
-        assert_eq!(light, LightWitness::from(&full_salt));
-        assert_eq!(mpt, full_mpt);
-        assert!(!light.kvs.is_empty());
-    }
-
-    #[test]
-    fn decode_witness_response_requires_prefix() {
-        let err = decode_witness_response("not-versioned").expect_err("missing prefix should fail");
-        assert!(matches!(err, WitnessDecodingError::MissingPrefix));
-    }
-
-    #[test]
-    fn decode_witness_response_invalid_base64() {
-        let err = decode_witness_response("v0:!!!").expect_err("invalid base64 should fail");
-        assert!(matches!(err, WitnessDecodingError::Base64(_)));
-    }
-
-    #[test]
-    fn decode_witness_response_invalid_payload() {
-        let err = decode_witness_response("v0:AAAA").expect_err("corrupt payload should fail");
-        assert!(matches!(err, WitnessDecodingError::Decompress(_)));
-    }
-
-    #[test]
-    fn decode_witness_response_invalid_witness() {
-        // Valid base64 and a valid zstd frame, but the decompressed bytes are not a
-        // bincode-encoded `(SaltWitness, MptWitness)` tuple.
-        let compressed =
-            zstd::encode_all(&b"not a witness"[..], 9).expect("compression should succeed");
-        let response = format!("{WITNESS_RESPONSE_VERSION_PREFIX}{}", BASE64.encode(compressed));
-        let err = decode_witness_response(&response).expect_err("corrupt witness should fail");
-        assert!(matches!(err, WitnessDecodingError::Deserialize(_)));
+    fn roundtrip_full_light_and_errors() {
+        let (salt_w, mpt_w) = TestFixtures::mainnet_shared().first_paired_witness();
+        let (orig_sz, compressed) = encode_witness_payload(&salt_w, &mpt_w).unwrap();
+        assert_eq!(orig_sz, zstd::decode_all(compressed.as_slice()).unwrap().len());
+        assert_eq!(decode_witness_payload(&compressed).unwrap(), (salt_w.clone(), mpt_w.clone()));
+        assert_eq!(
+            decode_witness_payload_light(&compressed).unwrap(),
+            (LightWitness::from(&salt_w), mpt_w.clone())
+        );
+        let encoded = encode_witness_response(&salt_w, &mpt_w).unwrap();
+        assert_eq!(decode_witness_response(&encoded).unwrap(), (salt_w.clone(), mpt_w.clone()));
+        assert_eq!(
+            decode_witness_response_light(&encoded).unwrap(),
+            (LightWitness::from(&salt_w), mpt_w)
+        );
+        // Large real-mainnet bench witness (65k commitments).
+        let big = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test_data/mainnet/bench/6906405.zst"
+        ))
+        .unwrap();
+        let (full_s, full_m) = decode_witness_payload(&big).unwrap();
+        let (light_s, light_m) = decode_witness_payload_light(&big).unwrap();
+        assert_eq!((light_s, light_m), (LightWitness::from(&full_s), full_m));
+        assert!(matches!(decode_witness_response("bad"), Err(WitnessDecodingError::MissingPrefix)));
+        assert!(matches!(decode_witness_response("v0:!!!"), Err(WitnessDecodingError::Base64(_))));
+        assert!(matches!(
+            decode_witness_response("v0:AAAA"),
+            Err(WitnessDecodingError::Decompress(_))
+        ));
+        let bad_zst = zstd::encode_all(&b"not a witness"[..], 1).unwrap();
+        let bad_resp = format!("{WITNESS_RESPONSE_VERSION_PREFIX}{}", BASE64.encode(bad_zst));
+        assert!(matches!(
+            decode_witness_response(&bad_resp),
+            Err(WitnessDecodingError::Deserialize(_))
+        ));
     }
 }

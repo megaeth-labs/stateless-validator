@@ -20,7 +20,6 @@ alloy-rpc-types-trace.workspace = true
 mega-evm.workspace = true
 
 # op
-op-alloy-consensus.workspace = true
 op-alloy-network.workspace = true
 op-alloy-rpc-types.workspace = true
 
@@ -45,11 +44,11 @@ http-body.workspace = true
 jsonrpsee.workspace = true
 libc.workspace = true
 metrics.workspace = true
-metrics-derive.workspace = true
 pin-project-lite.workspace = true
 quick_cache.workspace = true
 rayon.workspace = true
 redb.workspace = true
+rustc-hash.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true

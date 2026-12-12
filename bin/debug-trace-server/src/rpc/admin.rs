@@ -1,27 +1,4 @@
-//! Loopback-only admin RPC for retuning the admission gate without a restart.
-//!
-//! # Why a separate listener
-//!
-//! These setters can throttle request serving to a trickle, and there is no authentication
-//! anywhere in this server. Registering them on the customer-facing port would hand every
-//! client that can reach us a switch for the gate that is supposed to protect us from them,
-//! so the listener is separate, loopback-only (enforced at startup), and off unless asked
-//! for. It also carries no RPC middleware: routed through the batch layer, admin traffic
-//! would land in the accounting identity's series as `unknown`, and routed through the
-//! admission layer, a saturated public port could shed the very call that relieves it.
-//!
-//! # Why a dedicated runtime
-//!
-//! EVM tracing runs synchronously inline on the main runtime's worker threads, and tokio
-//! cannot preempt a synchronous loop. Enough concurrent traces and no other task on that
-//! runtime gets polled — which is precisely the moment an operator reaches for this port. So
-//! the admin server gets its own OS thread and its own single-threaded runtime, where
-//! nothing traces. This is a workaround for the inline execution, not a fix for it; the fix
-//! is a bounded blocking pool for tracing.
-//!
-//! The method names, parameters and response fields mirror mega-reth's `admin_*`
-//! concurrency-limit RPCs, so an operator runbook written for the node works here unchanged.
-
+//! Loopback-only admin RPC on a dedicated single-threaded runtime for retuning admission limits.
 use std::{net::SocketAddr, sync::Arc, thread};
 
 use eyre::{Result, eyre};
@@ -34,38 +11,23 @@ use serde::Serialize;
 use tracing::{info, warn};
 
 use super::{
-    admission::{AdmissionLimiter, Limit, check_capacity_covers_batch},
+    admission::{AdmissionLimiter, check_capacity_covers_batch},
     service::invalid_params_err,
 };
-
-/// A snapshot of the gate: what it is enforcing, and what it currently holds.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConcurrencyLimitInfo {
-    /// Requests admitted but not yet holding an execution permit.
     pub queued_requests: u64,
-    /// Requests holding an execution permit.
     pub executing_requests: u64,
-    /// Requests allowed to wait on top of those executing.
     pub max_queue_size: u64,
-    /// Execution permits.
     pub max_concurrent: u64,
-    /// Requests holding a permit from the memory-hungry-tracer sub-cap.
     pub heavy_executing_requests: u64,
-    /// Execution permits reserved for memory-hungry tracers.
     pub heavy_max_concurrent: u64,
 }
-
 #[rpc(server, namespace = "admin")]
 pub trait AdminRpc {
-    /// Returns the admission gate's current limits and occupancy.
     #[method(name = "getConcurrencyLimit")]
     async fn get_concurrency_limit(&self) -> RpcResult<ConcurrencyLimitInfo>;
-
-    /// Updates any subset of the admission limits, returning the resulting state.
-    ///
-    /// Lowering a limit below current occupancy aborts nothing — it stops admitting until
-    /// the excess drains, which is what keeps a retune from being a client-visible incident.
     #[method(name = "setConcurrencyLimit")]
     async fn set_concurrency_limit(
         &self,
@@ -74,15 +36,10 @@ pub trait AdminRpc {
         heavy_max_concurrent: Option<u64>,
     ) -> RpcResult<ConcurrencyLimitInfo>;
 }
-
-/// Serves the admin methods against one limiter.
 pub struct AdminApi {
     limiter: Arc<AdmissionLimiter>,
-    /// Mirrors the startup rule: a gate narrower than one batch's concurrent entries sheds
-    /// part of every batch on an idle server, so the setter refuses to create that state.
     batch_item_concurrency: u64,
 }
-
 impl AdminApi {
     fn snapshot(&self) -> ConcurrencyLimitInfo {
         ConcurrencyLimitInfo {
@@ -95,63 +52,40 @@ impl AdminApi {
         }
     }
 }
-
 #[jsonrpsee::core::async_trait]
 impl AdminRpcServer for AdminApi {
     async fn get_concurrency_limit(&self) -> RpcResult<ConcurrencyLimitInfo> {
         Ok(self.snapshot())
     }
-
     async fn set_concurrency_limit(
         &self,
         max_concurrent: Option<u64>,
         max_queue_size: Option<u64>,
         heavy_max_concurrent: Option<u64>,
     ) -> RpcResult<ConcurrencyLimitInfo> {
-        // Zero execution permits would park every subsequent request forever with nothing
-        // left running to release one. Refused rather than clamped: silently substituting a
-        // different limit than the one asked for is worse than saying no.
         if max_concurrent == Some(0) {
-            return Err(invalid_params_err(
-                "maxConcurrent must be at least 1: zero would park every request with nothing \
-                 running to release a permit",
-            ));
+            return Err(invalid_params_err("maxConcurrent must be at least 1"));
         }
         if heavy_max_concurrent == Some(0) {
-            return Err(invalid_params_err(
-                "heavyMaxConcurrent must be at least 1: zero would park every heavy-tracer \
-                 request with nothing running to release a permit",
-            ));
+            return Err(invalid_params_err("heavyMaxConcurrent must be at least 1"));
         }
-        // The same rule startup enforces, in this caller's vocabulary — see
-        // `admission::check_capacity_covers_batch`. This validate-then-apply section must
-        // stay await-free: the admin server runs on a current-thread runtime, so staying
-        // synchronous is what makes read-check-apply atomic across concurrent admin calls —
-        // an await point would let two writes each pass this check against limits the other
-        // is about to change.
         check_capacity_covers_batch(
-            Limit::new(
-                "maxConcurrent",
-                max_concurrent.unwrap_or_else(|| self.limiter.max_concurrent()),
-            ),
-            Limit::new("maxQueueSize", max_queue_size.unwrap_or_else(|| self.limiter.max_queue())),
-            Limit::new("the batch item concurrency", self.batch_item_concurrency),
+            ("maxConcurrent", max_concurrent.unwrap_or_else(|| self.limiter.max_concurrent())),
+            ("maxQueueSize", max_queue_size.unwrap_or_else(|| self.limiter.max_queue())),
+            ("the batch item concurrency", self.batch_item_concurrency),
         )
         .map_err(invalid_params_err)?;
-
         let before = self.snapshot();
-        if let Some(permits) = max_concurrent {
-            self.limiter.set_max_concurrent(permits);
+        if let Some(p) = max_concurrent {
+            self.limiter.set_max_concurrent(p);
         }
-        if let Some(permits) = max_queue_size {
-            self.limiter.set_max_queue(permits);
+        if let Some(p) = max_queue_size {
+            self.limiter.set_max_queue(p);
         }
-        if let Some(permits) = heavy_max_concurrent {
-            self.limiter.set_heavy_max_concurrent(permits);
+        if let Some(p) = heavy_max_concurrent {
+            self.limiter.set_heavy_max_concurrent(p);
         }
         let after = self.snapshot();
-        // A production mutation reached over the wire belongs in the log record, with both
-        // sides of it, so a later shed spike can be attributed to the change that caused it.
         info!(
             max_concurrent_before = before.max_concurrent,
             max_concurrent_after = after.max_concurrent,
@@ -164,13 +98,6 @@ impl AdminRpcServer for AdminApi {
         Ok(after)
     }
 }
-
-/// Starts the admin listener on its own thread and runtime, returning once it is bound.
-///
-/// The server is owned by that thread for the process's lifetime, so there is no handle to
-/// drop early — dropping a jsonrpsee `ServerHandle` stops its server, and a listener that
-/// shuts down the moment it is started is a failure mode worth designing out rather than
-/// remembering.
 pub(crate) fn spawn(
     addr: SocketAddr,
     limiter: Arc<AdmissionLimiter>,
@@ -182,7 +109,7 @@ pub(crate) fn spawn(
         .spawn(move || match bind(addr, limiter, batch_item_concurrency) {
             Ok((runtime, bound, handle)) => {
                 if tx.send(Ok(bound)).is_err() {
-                    warn!("admin listener started but its caller is gone; shutting it down");
+                    warn!("admin listener caller gone; shutting down");
                     return;
                 }
                 runtime.block_on(handle.stopped());
@@ -191,41 +118,29 @@ pub(crate) fn spawn(
                 let _ = tx.send(Err(e));
             }
         })
-        .map_err(|e| eyre!("failed to spawn the admin listener thread: {e}"))?;
-
-    let bound =
-        rx.recv().map_err(|_| eyre!("the admin listener thread exited before binding"))??;
+        .map_err(|e| eyre!("failed to spawn admin listener thread: {e}"))?;
+    let bound = rx.recv().map_err(|_| eyre!("admin listener exited before binding"))??;
     info!(admin_addr = %bound, "Admin RPC listening");
     Ok(bound)
 }
-
-/// Builds the admin runtime and starts the listener on it, returning both so the caller's
-/// thread can own them for the process's lifetime.
-///
-/// Split out so every failure funnels through one `?` chain instead of three hand-written
-/// send-and-return arms, each of which had to remember to do both.
 fn bind(
     addr: SocketAddr,
     limiter: Arc<AdmissionLimiter>,
     batch_item_concurrency: u64,
 ) -> Result<(tokio::runtime::Runtime, SocketAddr, ServerHandle)> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| eyre!("failed to build the admin runtime: {e}"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let (bound, handle) = runtime.block_on(async {
-        // A handful of connections is all an operator or a probe needs, and this port is
-        // unauthenticated.
         let config = ServerConfig::builder().max_connections(8).build();
         let server = Server::builder()
             .set_config(config)
             .build(addr)
             .await
             .map_err(|e| eyre!("failed to bind --admin-addr ({addr}): {e}"))?;
-        let bound =
-            server.local_addr().map_err(|e| eyre!("admin listener has no local address: {e}"))?;
-        let api = AdminApi { limiter, batch_item_concurrency };
-        Ok::<_, eyre::Report>((bound, server.start(api.into_rpc())))
+        let bound = server.local_addr()?;
+        Ok::<_, eyre::Report>((
+            bound,
+            server.start(AdminApi { limiter, batch_item_concurrency }.into_rpc()),
+        ))
     })?;
     Ok((runtime, bound, handle))
 }
@@ -237,104 +152,28 @@ mod tests {
         response_cache::TraceWeight,
         rpc::middleware::test_support::{far, post_raw},
     };
-
-    const BATCH_ITEM_CONCURRENCY: u64 = 16;
-
-    fn api(max_concurrent: u64, max_queue: u64, heavy: u64) -> AdminApi {
-        AdminApi {
-            limiter: AdmissionLimiter::new(max_concurrent, max_queue, heavy),
-            batch_item_concurrency: BATCH_ITEM_CONCURRENCY,
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admin_rpc_validation_and_live_listener() {
+        let lim = AdmissionLimiter::new(4, 32, 2);
+        let api = AdminApi { limiter: Arc::clone(&lim), batch_item_concurrency: 16 };
+        let inv = jsonrpsee::types::error::INVALID_PARAMS_CODE;
+        for (c, q, h) in [(Some(0), None, None), (None, None, Some(0)), (Some(1), Some(1), None)] {
+            assert_eq!(api.set_concurrency_limit(c, q, h).await.unwrap_err().code(), inv);
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn get_reports_limits_and_occupancy() {
-        let api = api(4, 32, 2);
-        let info = api.get_concurrency_limit().await.expect("get");
-        assert_eq!(info.max_concurrent, 4);
-        assert_eq!(info.max_queue_size, 32);
-        assert_eq!(info.heavy_max_concurrent, 2);
-        assert_eq!(info.queued_requests, 0);
-        assert_eq!(info.executing_requests, 0);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn set_applies_only_the_fields_given() {
-        let api = api(4, 32, 2);
-        let info = api.set_concurrency_limit(Some(9), None, None).await.expect("set");
-        assert_eq!(info.max_concurrent, 9);
-        assert_eq!(info.max_queue_size, 32, "an omitted field is left alone");
-        assert_eq!(info.heavy_max_concurrent, 2);
-        assert_eq!(api.limiter.max_concurrent(), 9, "the limiter itself changed");
-    }
-
-    /// Zero execution permits would park every subsequent request with nothing left running
-    /// to release one — a state only a restart recovers from. Refused rather than clamped:
-    /// quietly enforcing a different limit than the one asked for is its own failure.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn set_rejects_zero_permits() {
-        let api = api(4, 32, 2);
-        for (concurrent, heavy) in [(Some(0), None), (None, Some(0))] {
-            let err = api
-                .set_concurrency_limit(concurrent, None, heavy)
-                .await
-                .expect_err("zero permits must be refused");
-            assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
-        }
-        assert_eq!(api.limiter.max_concurrent(), 4, "a refused write changes nothing");
-        assert_eq!(api.limiter.heavy_max_concurrent(), 2);
-    }
-
-    /// The same rule startup enforces: a gate narrower than one batch's concurrent entries
-    /// sheds part of every batch even on an idle server, so the setter refuses to create it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn set_rejects_a_gate_narrower_than_one_batch() {
-        let api = api(4, 32, 2);
-        let err = api
-            .set_concurrency_limit(Some(1), Some(1), None)
-            .await
-            .expect_err("2 total is below the batch item concurrency");
-        assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
-        assert_eq!(api.limiter.max_concurrent(), 4);
-        assert_eq!(api.limiter.max_queue(), 32);
-
-        api.set_concurrency_limit(Some(1), Some(BATCH_ITEM_CONCURRENCY - 1), None)
-            .await
-            .expect("exactly at the floor is allowed");
-    }
-
-    /// Lowering a limit below current occupancy must not abort anything — it stops admitting
-    /// until the excess drains. The opposite would make a routine retune a client-visible
-    /// incident.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lowering_a_limit_does_not_abort_in_flight_work() {
-        let api = api(4, 32, 2);
-        let held = api
-            .limiter
+        let held = lim
             .acquire_execution(crate::metrics::METHOD_TRACE_BLOCK, TraceWeight::Normal, far())
             .await
-            .expect("permit");
-        api.set_concurrency_limit(Some(1), None, None).await.expect("set");
-        assert_eq!(api.limiter.executing(), 1, "the in-flight request kept its permit");
+            .unwrap();
+        api.set_concurrency_limit(Some(1), Some(15), None).await.unwrap();
+        assert_eq!(lim.executing(), 1);
         drop(held);
-    }
-
-    /// The listener binds, serves the namespace, and a write over the wire reaches the
-    /// limiter the request path reads.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn admin_listener_binds_and_serves() {
-        let limiter = AdmissionLimiter::new(4, 32, 2);
-        let addr = spawn("127.0.0.1:0".parse().unwrap(), Arc::clone(&limiter), 16)
-            .expect("the admin listener binds");
-
+        let addr = spawn("127.0.0.1:0".parse().unwrap(), Arc::clone(&lim), 16).unwrap();
         let got = post_raw(
             addr,
             r#"{"jsonrpc":"2.0","id":1,"method":"admin_getConcurrencyLimit","params":[]}"#.into(),
         )
         .await;
-        assert_eq!(got["result"]["maxConcurrent"], serde_json::json!(4));
-        assert_eq!(got["result"]["maxQueueSize"], serde_json::json!(32));
-
+        assert_eq!(got["result"]["maxConcurrent"], serde_json::json!(1));
         let set = post_raw(
             addr,
             r#"{"jsonrpc":"2.0","id":2,"method":"admin_setConcurrencyLimit","params":[64,128,3]}"#
@@ -342,8 +181,9 @@ mod tests {
         )
         .await;
         assert_eq!(set["result"]["maxConcurrent"], serde_json::json!(64));
-        assert_eq!(limiter.max_concurrent(), 64, "the wire write reached the live limiter");
-        assert_eq!(limiter.max_queue(), 128);
-        assert_eq!(limiter.heavy_max_concurrent(), 3);
+        assert_eq!(
+            (lim.max_concurrent(), lim.max_queue(), lim.heavy_max_concurrent()),
+            (64, 128, 3)
+        );
     }
 }

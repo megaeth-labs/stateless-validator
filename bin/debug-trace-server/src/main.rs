@@ -1,52 +1,8 @@
-//! Debug/Trace RPC Server
-//!
-//! # Overview
-//! A standalone RPC server for `debug_*` and `trace_*` methods using stateless execution.
-//! Data can be fetched from upstream RPC endpoints or from a local database with chain sync.
-//! With the `--r2-*` flags every request-serving witness fetch tries the R2 bucket first,
-//! falling back to the RPC chain; the chain itself routes by block age — historical blocks
-//! skip the internal generator endpoint (which only retains a small recent window) and go
-//! straight to the fallback endpoints. Chain-sync prefetch always uses the full chain.
-//!
-//! # Architecture
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────────┐
-//! │                        RPC Server                               │
-//! │  Receives external requests, invokes executor, returns traces   │
-//! │  ┌─────────────────────────────────────────────────────────┐   │
-//! │  │            HTTP Response Cache                           │   │
-//! │  │  Caches pre-serialized JSON responses (quick_cache)      │   │
-//! │  └─────────────────────────────────────────────────────────┘   │
-//! └─────────────────────────────────────────────────────────────────┘
-//!                              │
-//!                              ▼
-//! ┌─────────────────────────────────────────────────────────────────┐
-//! │                    Stateless Executor                           │
-//! │  Replays blocks using witness data to generate transaction traces│
-//! └─────────────────────────────────────────────────────────────────┘
-//!                              │
-//!                              ▼
-//! ┌─────────────────────────────────────────────────────────────────┐
-//! │                      DataProvider                               │
-//! │  Multi-level lookup: Local DB → Remote RPC (with single-flight) │
-//! └─────────────────────────────────────────────────────────────────┘
-//! ```
-//!
-//! # Supported RPC Methods
-//! - `debug_traceBlockByNumber` - Trace block execution by block number
-//! - `debug_traceBlockByHash` - Trace block execution by block hash
-//! - `debug_traceTransaction` - Trace a single transaction execution
-//! - `trace_block` - Parity-style block tracing (flat call traces)
-//! - `trace_transaction` - Parity-style transaction tracing
-//! - `debug_getCacheStatus` - Query current response cache status
-//!
-//! # Operating Modes
-//! - **Stateless mode**: Without `data_dir`, all data is fetched from remote RPC endpoints
-//! - **Local cache mode**: With `data_dir`, enables chain sync to pre-fetch blocks into local DB
-
+//! Standalone RPC server for `debug_*` and `trace_*` methods using stateless SALT witness replay.
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use alloy_genesis::Genesis;
@@ -64,28 +20,25 @@ use stateless_db::ContractCache;
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, warn};
-
 mod block_data_cache;
 mod chain_sync;
 mod cli;
 mod data_provider;
 mod metrics;
 mod middleware;
-mod r2_witness;
 mod raw_json;
 mod response_cache;
 mod rpc;
 mod server_db;
 mod tracing_executor;
-
 use block_data_cache::{BLOCK_DATA_CACHE_SHARDS, BlockDataCache};
+use chain_sync::{TraceFetcher, TraceHooks, TraceProcessor};
 use cli::{
     Args, MAX_REQUEST_BODY_SIZE, admin_bind_addr, old_block_witness_timeout_secs, validate_args,
     witness_endpoint_chain,
 };
 use data_provider::{DataProvider, NoopContractStore, WitnessFetchConfig};
-use r2_witness::R2WitnessSource;
-use response_cache::{ResponseCache, ResponseCacheConfig};
+use response_cache::ResponseCache;
 use rpc::{
     admin,
     admission::{self, AdmissionLimiter},
@@ -93,24 +46,14 @@ use rpc::{
     service::RpcContext,
 };
 use server_db::{BlockStore, ServerDB};
-
-use crate::chain_sync::{TraceFetcher, TraceHooks, TraceProcessor};
-
-/// jemalloc rather than the system allocator: under response- and block-data-cache churn, glibc
-/// malloc keeps freed memory in its per-thread arenas, so RSS climbs to several times the caches'
-/// accounted bytes while the live heap stays flat. `override_allocator_on_supported_platforms`
-/// routes the C dependencies (zstd, aws-lc) through it too. On Linux, `background_threads` purges
-/// freed pages off the request path; without it an arena only returns them while it keeps
-/// allocating, so memory freed by a burst stays resident in every arena that then goes quiet.
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-/// Logs the allocator configuration in force, whether or not metrics are enabled: `MALLOC_CONF`
-/// can override the compiled-in defaults at deploy time, and nothing else shows what took
-/// effect. A field jemalloc cannot report (background threads on macOS) is omitted.
+const TRACE_SERVER_DB_FILENAME: &str = "trace_server.redb";
+fn jemalloc_str(s: &'static str) -> &'static str {
+    s.trim_end_matches('\0')
+}
 fn log_allocator_config() {
     use tikv_jemalloc_ctl::{background_thread, config, opt, version};
-
     info!(
         version = version::read().ok().map(jemalloc_str),
         compiled_conf = config::malloc_conf::read().ok().map(jemalloc_str),
@@ -119,274 +62,146 @@ fn log_allocator_config() {
         "Allocator: jemalloc"
     );
 }
-
-/// Strips the NUL terminator `tikv-jemalloc-ctl`'s string reads keep from the C string.
-fn jemalloc_str(s: &'static str) -> &'static str {
-    s.trim_end_matches('\0')
-}
-
-/// Database filename for the trace server's local storage.
-const TRACE_SERVER_DB_FILENAME: &str = "trace_server.redb";
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let r2_config = validate_args(&args)?;
-    let r2_configured = r2_config.is_configured();
+    let r2_cfg = validate_args(&args)?;
     let _log_guard = args.log.init_tracing()?;
-
-    info!(
-        listen_addr = %args.addr,
-        "Debug-trace-server starting"
-    );
+    info!(listen_addr = %args.addr, "Debug-trace-server starting");
     log_allocator_config();
-    // The combined witness chain (generator first when configured) — the list actually fed to
-    // the RPC client, not just the fallback flag values.
+    if args.metrics_enabled {
+        metrics::init_metrics(std::net::SocketAddr::from(([0, 0, 0, 0], args.metrics_port)))?;
+        info!(metrics_port = args.metrics_port, "Metrics enabled");
+    }
     let witness_apis = witness_endpoint_chain(&args);
     let witness_cfg = WitnessFetchConfig {
-        witness_timeout: std::time::Duration::from_secs(args.witness_timeout),
-        old_block_witness_timeout: std::time::Duration::from_secs(old_block_witness_timeout_secs(
-            &args,
-        )),
+        witness_timeout: Duration::from_secs(args.witness_timeout),
+        old_block_witness_timeout: Duration::from_secs(old_block_witness_timeout_secs(&args)),
         local_window: args.witness_local_window,
         generator_first: args.witness_generator_endpoint.is_some(),
     };
-    debug!(
-        rpc_endpoints = ?args.rpc_endpoint,
-        witness_endpoints = ?witness_apis,
-        witness_generator_configured = witness_cfg.generator_first,
-        witness_timeout_secs = args.witness_timeout,
-        witness_old_block_timeout_secs = old_block_witness_timeout_secs(&args),
-        witness_local_window = args.witness_local_window,
-        r2_witness_configured = r2_configured,
-        tip_buffer = args.tip_buffer,
-        response_cache_disabled = args.response_cache_disabled,
-        response_cache_max_size = args.response_cache_max_size,
-        response_cache_estimated_items = args.response_cache_estimated_items,
-        response_compression_disabled = args.response_compression_disabled,
-        batch_item_concurrency = args.batch_item_concurrency,
-        admission_disabled = args.admission_disabled,
-        admission_max_concurrent = args.admission_max_concurrent,
-        admission_max_queue = args.admission_max_queue,
-        admission_heavy_max_concurrent = args.admission_heavy_max_concurrent,
-        max_response_size = args.max_response_size,
-        max_batch_response_size = args.max_batch_response_size,
-        admin_addr = ?args.admin_addr,
-        "Server configuration"
-    );
-
-    // Initialize metrics
-    if args.metrics_enabled {
-        let metrics_addr = std::net::SocketAddr::from(([0, 0, 0, 0], args.metrics_port));
-        match metrics::init_metrics(metrics_addr) {
-            Ok(_) => info!(metrics_port = args.metrics_port, "Metrics enabled"),
-            Err(e) => {
-                error!(error = %e, metrics_port = args.metrics_port, "Failed to initialize metrics");
-                return Err(e);
-            }
-        }
-    } else {
-        debug!("Metrics disabled");
-    }
-
-    // Initialize components
     let data_apis: Vec<&str> = args.rpc_endpoint.iter().map(String::as_str).collect();
-    let rpc_defaults = RpcClientConfig::trace_server();
-    let per_attempt_timeout = args
-        .rpc_per_attempt_timeout_ms
-        .map(std::time::Duration::from_millis)
-        .unwrap_or(rpc_defaults.per_attempt_timeout);
-    let rpc_retry = rpc_defaults.rpc_retry;
-    let rpc_config = RpcClientConfig {
+    let def = RpcClientConfig::trace_server();
+    let per_attempt =
+        args.rpc_per_attempt_timeout_ms.map_or(def.per_attempt_timeout, Duration::from_millis);
+    let rpc_retry = def.rpc_retry;
+    let rpc_cfg = RpcClientConfig {
         data_max_concurrent_requests: args.data_max_concurrent_requests,
         witness_max_concurrent_requests: args.witness_max_concurrent_requests,
-        per_attempt_timeout,
-        // Derived rather than flagged so it moves with --witness-timeout; a ceiling the
-        // per-entry halving normally undercuts — the full contract lives on
-        // `RpcClientConfig::witness_per_attempt_timeout`.
-        witness_per_attempt_timeout: Some(std::time::Duration::from_secs(args.witness_timeout) / 2),
-        ..rpc_defaults
+        per_attempt_timeout: per_attempt,
+        witness_per_attempt_timeout: Some(Duration::from_secs(args.witness_timeout) / 2),
+        ..def
     }
     .with_metrics(Arc::new(metrics::TraceRpcMetrics));
     let rpc_client =
-        Arc::new(RpcClient::new_with_config(&data_apis, &witness_apis, rpc_config, None)?);
-
-    // The same predicate `fetch_witness` evaluates per request: a declared generator plus at
-    // least one fallback in the combined chain. Also handed to the chain-sync fetcher as its
-    // frontier-routing switch.
-    let routing_configured = witness_cfg.generator_first && witness_apis.len() >= 2;
-    match (routing_configured, args.data_dir.is_some()) {
-        (true, true) => info!(
+        Arc::new(RpcClient::new_with_config(&data_apis, &witness_apis, rpc_cfg, None)?);
+    let routing = witness_cfg.generator_first && witness_apis.len() >= 2;
+    if routing && args.data_dir.is_some() {
+        info!(
             witness_local_window = args.witness_local_window,
-            // The credential-stripped label, not the raw URL — configured endpoint URLs
-            // may carry userinfo or token queries and this log line is info-level.
             skipped_endpoint = rpc_client.witness_provider_label(0).unwrap_or("<none>"),
-            "Historical witnesses (at least the local window below the tip) skip the \
-             internal generator endpoint"
-        ),
-        (true, false) => warn!(
-            "Witness generator plus fallback endpoints but no --data-dir: historical witness \
-             routing is inactive (block age is anchored to the local DB tip); all witness \
-             fetches use the full endpoint chain"
-        ),
-        (false, _) => debug!(
-            "No --witness-generator-endpoint (or no fallback endpoints); historical witness \
-             routing disabled — witness endpoints are plain failover"
-        ),
+            "Historical witnesses skip the internal generator endpoint"
+        );
+    } else if routing {
+        warn!("Witness generator + fallback without --data-dir: historical routing inactive");
     }
-
-    // Direct-from-R2 witness source — unsigned through a Cloudflare custom domain when
-    // configured (h2-multiplexed, edge-cacheable), otherwise SigV4-signed against the bare
-    // S3 endpoint. Which one, and with what values, is the verdict `validate_args` already
-    // reached: clap carries no constraint here, so the shared validator is what rejects a bad
-    // combination, by name. Shares the RPC path's per-attempt timeout and retry pacing.
-    let r2_timeouts = stateless_r2::fetch::FetchTimeouts {
-        per_attempt: per_attempt_timeout,
+    let r2_to = stateless_r2::fetch::FetchTimeouts {
+        per_attempt,
         connect: args
             .r2_connect_timeout_ms
-            .map_or(stateless_r2::fetch::DEFAULT_CONNECT_TIMEOUT, std::time::Duration::from_millis),
+            .map_or(stateless_r2::fetch::DEFAULT_CONNECT_TIMEOUT, Duration::from_millis),
     };
-    let r2_transport = R2WitnessTransport::from_config(
-        r2_config,
-        r2_timeouts,
+    let r2 = R2WitnessTransport::from_config(
+        r2_cfg,
+        r2_to,
         rpc_retry,
         Arc::new(metrics::TraceRpcMetrics),
     )?;
-    if let Some(transport) = &r2_transport {
-        info!(
-            target = transport.target_label(),
-            origin = %transport.origin(),
-            bucket = %args.r2_bucket.as_deref().unwrap_or("-"),
-            cf_access = args.r2_access_client_id.is_some(),
-            connections = transport.connections(),
-            "Historical witness source: R2, RPC chain as fallback"
-        );
+    if let Some(t) = &r2 {
+        info!(target = t.target_label(), origin = %t.origin(), bucket = %args.r2_bucket.as_deref().unwrap_or("-"), cf_access = args.r2_access_client_id.is_some(), connections = t.connections(), "Historical witness source: R2, RPC chain as fallback");
     }
-    let r2_witness_source = r2_transport.map(|t| Arc::new(R2WitnessSource::new(t)));
-
-    let validator_db = init_validator_db(&args, &rpc_client).await?;
-
-    // Keep concrete ServerDB for pipeline (needs Sized), and dyn BlockStore for data_provider
-    let server_db: Option<Arc<ServerDB>> = validator_db;
-    let block_store: Option<Arc<dyn BlockStore>> =
-        server_db.as_ref().map(|db| Arc::clone(db) as Arc<dyn BlockStore>);
-
-    // Contract cache: local-cache mode writes through to ServerDB, stateless mode is
-    // memory-only via `NoopContractStore`. Either way every RPC-fetched contract is
-    // cached for the lifetime of the process, so repeated trace requests skip RPC.
-    let contract_store: Arc<dyn ContractStore> = match server_db.as_ref() {
-        Some(db) => Arc::clone(db) as Arc<dyn ContractStore>,
-        None => Arc::new(NoopContractStore),
-    };
-    let contract_cache = Arc::new(ContractCache::new(contract_store));
-
-    let block_data_cache = if args.block_data_cache_max_size == 0 {
-        warn!("Block-data cache disabled (max size = 0); every request re-resolves block data");
+    let server_db = init_validator_db(&args, &rpc_client).await?;
+    let bstore: Option<Arc<dyn BlockStore>> =
+        server_db.as_ref().map(|d| Arc::clone(d) as Arc<dyn BlockStore>);
+    let cstore: Arc<dyn ContractStore> = server_db.as_ref().map_or_else(
+        || Arc::new(NoopContractStore) as Arc<dyn ContractStore>,
+        |d| Arc::clone(d) as Arc<dyn ContractStore>,
+    );
+    let bd_cache = if args.block_data_cache_max_size == 0 {
+        warn!("Block-data cache disabled (max size = 0)");
         None
     } else {
         debug!(
             max_bytes = args.block_data_cache_max_size,
             shards = BLOCK_DATA_CACHE_SHARDS,
-            per_shard_budget = args.block_data_cache_max_size / BLOCK_DATA_CACHE_SHARDS as u64,
-            "Block-data cache initialized; entries above the per-shard budget are never admitted"
+            "Block-data cache initialized"
         );
         Some(Arc::new(BlockDataCache::new(args.block_data_cache_max_size)))
     };
-
-    let data_provider = Arc::new(
+    let dp = Arc::new(
         DataProvider::new(
             rpc_client.clone(),
-            block_store.clone(),
-            block_data_cache,
-            contract_cache,
+            bstore,
+            bd_cache,
+            Arc::new(ContractCache::new(cstore)),
             witness_cfg,
-            std::time::Duration::from_secs(args.block_fetch_timeout),
+            Duration::from_secs(args.block_fetch_timeout),
             args.canonical_hash_memo_capacity as usize,
         )
-        .with_r2_witness(r2_witness_source),
+        .with_r2_witness(r2.map(Arc::new)),
     );
-
-    let chain_spec = load_chain_spec(&args)?;
-
-    let response_cache = if args.response_cache_disabled {
-        warn!(
-            "Response cache disabled (--response-cache-disabled); every trace response will \
-             be recomputed"
-        );
+    let spec = load_chain_spec(&args)?;
+    let rcache = if args.response_cache_disabled {
+        warn!("Response cache disabled");
         None
     } else {
-        let cache = ResponseCache::new(ResponseCacheConfig::new(
+        Some(ResponseCache::new(
             args.response_cache_max_size,
             args.response_cache_estimated_items as usize,
-        ));
-        debug!(
-            max_bytes = args.response_cache_max_size,
-            estimated_items = args.response_cache_estimated_items,
-            "Response cache initialized"
-        );
-        Some(cache)
+        ))
     };
-
-    // Spawn background chain sync pipeline (if database is configured)
     if let Some(db) = &server_db {
-        let shutdown = CancellationToken::new();
-        debug!("Starting chain sync pipeline");
-
-        // Spawn unified pipeline (fetch → process → advance with reorg restart).
-        // `#[non_exhaustive]` on `PipelineConfig` rules out struct-update syntax across
-        // the crate boundary; mutate a default instance instead.
-        let mut pipeline_cfg = PipelineConfig::default();
-        pipeline_cfg.concurrent_workers = 1;
-        pipeline_cfg.tip_buffer = args.tip_buffer;
-        pipeline_cfg.stale_reset_threshold = Some(args.blocks_to_keep);
-        let config = Arc::new(pipeline_cfg);
-        let processor = Arc::new(TraceProcessor);
+        let mut pcfg = PipelineConfig::default();
+        (pcfg.concurrent_workers, pcfg.tip_buffer, pcfg.stale_reset_threshold) =
+            (1, args.tip_buffer, Some(args.blocks_to_keep));
         let hooks = Arc::new(TraceHooks::new(
             Arc::clone(db) as Arc<dyn BlockStore>,
-            response_cache.clone(),
-            data_provider.canonical_hash_memo(),
+            rcache.clone(),
+            dp.canonical_hash_memo(),
         ));
-        let fetcher = Arc::new(TraceFetcher::new(Arc::clone(&rpc_client), routing_configured));
-        task::spawn({
-            let db = Arc::clone(db);
-            let shutdown = shutdown.clone();
-            async move {
-                if let Err(e) =
-                    run_pipeline(fetcher, db, processor, hooks, config, shutdown, BisectResolver)
-                        .await
-                {
-                    error!(error = %e, "Chain sync pipeline exited with error");
-                }
+        let (fetcher, db_sync) =
+            (Arc::new(TraceFetcher::new(Arc::clone(&rpc_client), routing)), Arc::clone(db));
+        task::spawn(async move {
+            if let Err(e) = run_pipeline(
+                fetcher,
+                db_sync,
+                Arc::new(TraceProcessor),
+                hooks,
+                Arc::new(pcfg),
+                CancellationToken::new(),
+                BisectResolver,
+            )
+            .await
+            {
+                error!(error = %e, "Chain sync pipeline exited with error");
             }
         });
-
-        // Spawn history pruner to prevent unbounded database growth
         let db_path =
             PathBuf::from(args.data_dir.as_deref().unwrap()).join(TRACE_SERVER_DB_FILENAME);
-        let pruner_metrics = metrics::ChainSyncMetrics::create();
-        task::spawn({
-            let db = Arc::clone(db);
-            let size_prune_min_retain = args.size_prune_min_retain;
-            async move {
-                if let Err(e) = history_pruner(
-                    db,
-                    args.blocks_to_keep,
-                    args.pruner_interval_secs,
-                    args.db_max_size,
-                    size_prune_min_retain,
-                    db_path,
-                    pruner_metrics,
-                )
-                .await
-                {
-                    error!(error = %e, "History pruner exited with error");
-                }
+        let (db_p, keep, intv, max_sz, min_ret) = (
+            Arc::clone(db),
+            args.blocks_to_keep,
+            Duration::from_secs(args.pruner_interval_secs),
+            args.db_max_size,
+            args.size_prune_min_retain,
+        );
+        task::spawn(async move {
+            loop {
+                run_prune_cycle(&db_p, keep, max_sz, min_ret, &db_path);
+                tokio::time::sleep(intv).await;
             }
         });
     }
-
-    // Inbound admission gate. `None` disables it entirely: no layer is installed and every
-    // request executes on arrival, as it did before this existed.
     let admission = (!args.admission_disabled).then(|| {
         AdmissionLimiter::new(
             args.admission_max_concurrent,
@@ -395,425 +210,183 @@ async fn main() -> Result<()> {
         )
     });
     match &admission {
-        // Pairing a concurrency cap with a response-size cap is what makes the worst case a
-        // number at all, and it is worth an operator seeing it at startup rather than
-        // discovering it under load. Both products are logged, because they answer different
-        // questions: the heavy one bounds the shapes that can actually reach the response cap,
-        // while the overall one is the theoretical ceiling if every admitted request returned
-        // a maximal body. Neither covers a tracer's intermediate allocations, which are not
-        // bounded by anything here.
-        Some(limiter) => info!(
-            max_concurrent = limiter.max_concurrent(),
-            max_queue = limiter.max_queue(),
-            heavy_max_concurrent = limiter.heavy_max_concurrent(),
-            max_permit_wait_ms = data_provider.max_permit_wait().as_millis() as u64,
+        Some(l) => info!(
+            max_concurrent = l.max_concurrent(),
+            max_queue = l.max_queue(),
+            heavy_max_concurrent = l.heavy_max_concurrent(),
+            max_permit_wait_ms = dp.max_permit_wait().as_millis() as u64,
             max_response_size = args.max_response_size,
             max_batch_response_size = args.max_batch_response_size,
             worst_case_heavy_response_bytes =
-                limiter.heavy_max_concurrent().saturating_mul(args.max_response_size),
-            worst_case_response_bytes =
-                limiter.max_concurrent().saturating_mul(args.max_response_size),
+                l.heavy_max_concurrent().saturating_mul(args.max_response_size),
+            worst_case_response_bytes = l.max_concurrent().saturating_mul(args.max_response_size),
             "Admission control enabled"
         ),
-        None => warn!(
-            "--admission-disabled: this process accepts unbounded concurrent work and has no \
-             upper bound on the memory a burst of large traces can pin"
-        ),
+        None => warn!("--admission-disabled: accepting unbounded concurrent work"),
     }
-
-    // Create RPC context and module
-    let ctx = RpcContext::new(
-        data_provider,
-        chain_spec,
-        response_cache,
-        admission.clone(),
-        args.max_response_size as usize,
+    let ctx = RpcContext::new(dp, spec, rcache, admission.clone(), args.max_response_size as usize);
+    let wd = ctx.watch_dog().clone();
+    task::spawn(
+        async move { wd.run_checker(Duration::from_secs(5), Duration::from_secs(15)).await },
     );
-
-    // Spawn watch dog checker to monitor long-running requests
-    let watch_dog = ctx.watch_dog().clone();
-    task::spawn(async move {
-        watch_dog
-            .run_checker(
-                std::time::Duration::from_secs(5),  // check interval
-                std::time::Duration::from_secs(15), // warn threshold
-            )
-            .await;
-    });
-
     let module = ctx.into_rpc_module()?;
     assert_admission_covers_module(&module);
-
-    // Start server. One value feeds the framework's cap and the batch layer's assembly cap —
-    // `rpc_middleware` requires those two to stay in step — while the per-response check at
-    // our own serialization point is the separate, tighter bound that stops a single body
-    // from ever being built up twice more.
-    let max_response_body_size = u32::try_from(args.max_batch_response_size).unwrap_or_else(|_| {
-        warn!(
-            requested = args.max_batch_response_size,
-            applied = u32::MAX,
-            "--max-batch-response-size exceeds the JSON-RPC framework's cap; clamping"
-        );
+    let max_body = u32::try_from(args.max_batch_response_size).unwrap_or_else(|_| {
+        warn!(requested = args.max_batch_response_size, applied = u32::MAX, "clamping batch cap");
         u32::MAX
     });
-    let config = ServerConfig::builder()
-        .max_response_body_size(max_response_body_size)
+    let cfg = ServerConfig::builder()
+        .max_response_body_size(max_body)
         .max_request_body_size(MAX_REQUEST_BODY_SIZE)
         .build();
-    // Order is load-bearing: the batch layer is outermost, so the admission layer below it
-    // sees single calls *and* every batch entry. Reversed, an N-entry batch would pass the
-    // gate as one unit — which is the traffic shape that has actually taken this server down.
-    // `batch_entries_are_individually_gated` fails if these are swapped.
-    let rpc_middleware = RpcServiceBuilder::new()
+    let rpc_mw = RpcServiceBuilder::new()
         .layer(rpc_middleware::ConcurrentBatchLayer::new(
             args.batch_item_concurrency as usize,
-            max_response_body_size as usize,
+            max_body as usize,
         ))
         .option_layer(admission.clone().map(admission::AdmissionLayer::new));
     let server = Server::builder()
-        .set_config(config)
-        .set_rpc_middleware(rpc_middleware)
+        .set_config(cfg)
+        .set_rpc_middleware(rpc_mw)
         .set_http_middleware(middleware::http_middleware(!args.response_compression_disabled))
         .build(&args.addr)
         .await?;
-    let addr = server.local_addr()?;
-    let handle = server.start(module);
-
-    // The bound admin address, kept only for the record; the listener itself is owned by its
-    // own thread for the process's lifetime (see `admin::spawn`).
+    let (addr, handle) = (server.local_addr()?, server.start(module));
     match (admin_bind_addr(&args)?, admission) {
-        (Some(admin_addr), Some(limiter)) => {
-            admin::spawn(admin_addr, limiter, u64::from(args.batch_item_concurrency))?;
+        (Some(a), Some(l)) => {
+            admin::spawn(a, l, u64::from(args.batch_item_concurrency))?;
         }
-        (Some(_), None) => {
-            warn!("--admin-addr is set but --admission-disabled: no limits to serve, skipping");
-        }
-        (None, _) => warn!(
-            "--admin-addr not set: admission limits are fixed for this process's lifetime and \
-             can only be changed by restarting"
-        ),
+        (Some(_), None) => warn!("--admin-addr set with --admission-disabled; skipping"),
+        (None, _) => {}
     }
-
     info!(listen_addr = %addr, "Server started");
     handle.stopped().await;
-
     Ok(())
 }
-
-/// Fails fast if a registered method escapes the admission gate's allowlist.
-///
-/// The allowlist is spelled by name, so a method added later would silently never be gated —
-/// the failure mode of an omission here is an unprotected endpoint, discovered under load.
-/// `debug_getCacheStatus` is the one deliberate exemption; see `metrics::GATE_EXEMPT_METHODS`.
 fn assert_admission_covers_module(module: &jsonrpsee::server::RpcModule<()>) {
     if let Some(name) = unregistered_method(module.method_names()) {
-        panic!(
-            "method {name} is registered on the RPC module but absent from \
-             metrics::ALL_METHODS, so admission control lets it through ungated and its \
-             metrics collapse onto the `unknown` label; add it there"
-        );
+        panic!("method {name} registered on RPC module is absent from metrics::ALL_METHODS");
     }
 }
-
-/// The first method registered on the module that `metrics` does not know about, if any.
-///
-/// Gating is derived — everything in `metrics::ALL_METHODS` is gated unless it is in
-/// `metrics::GATE_EXEMPT_METHODS` — so a registered method can no longer be *accidentally*
-/// ungated by omission from a second list. What can still happen is registering a method the
-/// metrics registry has never heard of, which both bypasses the gate and collapses its metrics
-/// onto `unknown`. That is the one condition worth failing startup over.
 fn unregistered_method<'a>(mut names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    names.find(|name| !metrics::is_registered(name))
+    names.find(|n| !metrics::is_registered(n))
 }
-
-/// Initializes the validator database if data_dir is provided.
-/// Returns the database if configured, None otherwise.
-/// Note: Chain tracker is spawned separately in main() to allow passing the response cache
-/// callback.
 #[instrument(skip_all, name = "init_db")]
-async fn init_validator_db(
-    args: &Args,
-    rpc_client: &Arc<RpcClient>,
-) -> Result<Option<Arc<ServerDB>>> {
-    let Some(data_dir) = &args.data_dir else {
-        debug!("Running in stateless mode, no local database");
-        return Ok(None);
-    };
-
-    debug!(data_dir = %data_dir, "Initializing local database");
-    let work_dir = PathBuf::from(data_dir);
-    std::fs::create_dir_all(&work_dir)
-        .map_err(|e| eyre::eyre!("Failed to create data dir {}: {e}", work_dir.display()))?;
-    let db = Arc::new(ServerDB::new(work_dir.join(TRACE_SERVER_DB_FILENAME))?);
-
-    // Check if we already have a local tip
+async fn init_validator_db(args: &Args, rpc: &Arc<RpcClient>) -> Result<Option<Arc<ServerDB>>> {
+    let Some(dir) = &args.data_dir else { return Ok(None) };
+    let wd = PathBuf::from(dir);
+    std::fs::create_dir_all(&wd)?;
+    let db = Arc::new(ServerDB::new(wd.join(TRACE_SERVER_DB_FILENAME))?);
     if db.get_local_tip()?.is_some() {
-        debug!("Continuing from existing canonical chain");
         return Ok(Some(db));
     }
-
-    // No local tip - need to initialize anchor block
-    // Use explicit start_block if provided, otherwise fetch latest.
-    //
-    // `get_header` retries transient failures forever at the RPC layer; the binary stays
-    // stuck here until the endpoint is reachable — a permanent misconfiguration surfaces via
-    // the "no forward progress" signal rather than a bounded-retry error.
-    let header = if let Some(start_block_str) = &args.start_block {
-        debug!(start_block = %start_block_str, "Initializing from specified start block");
-        let block_hash: BlockHash = start_block_str.parse()?;
-        rpc_client.get_header(BlockId::Hash(block_hash.into()), false).await
-    } else {
-        info!("No local tip found, fetching latest block as anchor");
-        rpc_client.get_header(BlockId::latest(), false).await
+    let id = match &args.start_block {
+        Some(s) => BlockId::Hash(s.parse::<BlockHash>()?.into()),
+        None => BlockId::latest(),
     };
-
-    let anchor = BlockMeta::try_from_header(&header)
-        .ok_or_else(|| eyre::eyre!("Block {} is missing withdrawals_root", header.hash))?;
-    ChainStore::reset_to_anchor(&*db, &anchor)
-        .map_err(|e| eyre::eyre!("Failed to reset anchor: {}", e))?;
-
-    info!(
-        block_hash = %header.hash,
-        block_number = header.number,
-        "Anchor block initialized"
-    );
-
+    let hdr = rpc.get_header(id, false).await;
+    let anchor = BlockMeta::try_from_header(&hdr)
+        .ok_or_else(|| eyre::eyre!("Block {} is missing withdrawals_root", hdr.hash))?;
+    ChainStore::reset_to_anchor(&*db, &anchor)?;
+    info!(block_hash = %hdr.hash, block_number = hdr.number, "Anchor block initialized");
     Ok(Some(db))
 }
-
-/// Loads the chain specification from genesis file or uses default.
 #[instrument(skip_all, name = "load_chain_spec")]
 fn load_chain_spec(args: &Args) -> Result<Arc<ChainSpec>> {
-    if let Some(genesis_path) = &args.genesis_file {
-        debug!(genesis_file = %genesis_path, "Loading genesis from file");
-        let genesis_content = std::fs::read_to_string(genesis_path)?;
-        let genesis: Genesis = serde_json::from_str(&genesis_content)?;
-        Ok(Arc::new(ChainSpec::from_genesis(genesis)))
-    } else {
-        debug!("Using default chain spec");
-        Ok(Arc::new(ChainSpec::default()))
-    }
-}
-
-/// Background task that periodically prunes old block bodies to prevent unbounded database
-/// growth. Runs [`run_prune_cycle`] every `interval_secs`.
-#[instrument(skip_all, name = "history_pruner")]
-async fn history_pruner(
-    db: Arc<ServerDB>,
-    blocks_to_keep: u64,
-    interval_secs: u64,
-    db_max_size: u64,
-    size_prune_min_retain: u64,
-    db_path: PathBuf,
-    chain_sync_metrics: metrics::ChainSyncMetrics,
-) -> Result<()> {
-    let interval = std::time::Duration::from_secs(interval_secs);
-    info!(
-        blocks_to_keep = blocks_to_keep,
-        interval_secs = interval_secs,
-        db_max_size = db_max_size,
-        size_prune_min_retain = size_prune_min_retain,
-        "Starting history pruner"
-    );
-
-    loop {
-        run_prune_cycle(
-            &db,
-            blocks_to_keep,
-            db_max_size,
-            size_prune_min_retain,
-            &db_path,
-            &chain_sync_metrics,
-        );
-        tokio::time::sleep(interval).await;
-    }
-}
-
-/// One pruning pass: count-based pruning, then size-based pruning down to the
-/// min-retain floor, then DB gauge updates.
-fn run_prune_cycle(
-    db: &ServerDB,
-    blocks_to_keep: u64,
-    db_max_size: u64,
-    size_prune_min_retain: u64,
-    db_path: &Path,
-    chain_sync_metrics: &metrics::ChainSyncMetrics,
-) {
-    /// Number of extra blocks to prune per iteration when DB file is over size limit.
-    const SIZE_PRUNE_BATCH: u64 = 100;
-
-    let Ok(Some(tip)) = db.get_canonical_tip() else {
-        return;
-    };
-    let current_tip = tip.block_number;
-    let mut prune_before = current_tip.saturating_sub(blocks_to_keep);
-    match db.prune_history(prune_before) {
-        Ok(blocks_pruned) if blocks_pruned > 0 => {
-            debug!(
-                blocks_pruned = blocks_pruned,
-                prune_before = prune_before,
-                "Pruned old blocks from database"
-            );
+    Ok(Arc::new(match &args.genesis_file {
+        Some(p) => {
+            ChainSpec::from_genesis(serde_json::from_str::<Genesis>(&std::fs::read_to_string(p)?)?)
         }
-        Err(e) => warn!(error = %e, "Failed to prune old block data"),
-        _ => {}
+        None => ChainSpec::default(),
+    }))
+}
+fn run_prune_cycle(db: &ServerDB, keep: u64, max_sz: u64, min_ret: u64, db_path: &Path) {
+    let Ok(Some(tip)) = db.get_canonical_tip() else { return };
+    let mut prune_before = tip.block_number.saturating_sub(keep);
+    if let Err(e) = db.prune_history(prune_before) {
+        warn!(error = %e, "Failed to prune old block data");
     }
-
-    // Size-based pruning: keep removing bodies until the DB file is under the limit or the
-    // minimum-retention floor is reached. redb files never shrink on their own, so a file
-    // that stays over the limit forever must not be allowed to eat every stored body.
-    if db_max_size > 0 {
-        let retain_floor = current_tip.saturating_sub(size_prune_min_retain);
-        loop {
-            let file_size = match std::fs::metadata(db_path) {
-                Ok(m) => m.len(),
-                Err(e) => {
-                    warn!(error = %e, "Failed to read DB file size");
-                    break;
-                }
-            };
-
-            if file_size <= db_max_size {
-                break;
-            }
-
-            prune_before = prune_before.saturating_add(SIZE_PRUNE_BATCH);
-            if prune_before >= retain_floor {
-                info!(
-                    file_size = file_size,
-                    db_max_size = db_max_size,
-                    retain_floor = retain_floor,
-                    "DB over size limit but at the minimum body-retention floor; not \
-                     pruning further"
-                );
-                break;
-            }
-
-            info!(
-                file_size = file_size,
-                db_max_size = db_max_size,
-                prune_before = prune_before,
-                "DB over size limit, pruning additional blocks"
-            );
-
-            match db.prune_history(prune_before) {
-                Ok(blocks_pruned) if blocks_pruned > 0 => {
-                    debug!(
-                        blocks_pruned = blocks_pruned,
-                        prune_before = prune_before,
-                        "Size-based prune completed"
-                    );
-                }
-                Ok(_) => break, // No more blocks to prune
-                Err(e) => {
-                    warn!(error = %e, "Failed to prune during size-based pruning");
-                    break;
-                }
-            }
-        }
+    if max_sz > 0 {
+        let floor = tip.block_number.saturating_sub(min_ret);
+        while let Ok(m) = std::fs::metadata(db_path) &&
+            m.len() > max_sz &&
+            {
+                prune_before = prune_before.saturating_add(100);
+                prune_before < floor
+            } &&
+            matches!(db.prune_history(prune_before), Ok(n) if n > 0)
+        {}
     }
-
-    // DB gauges: `db_earliest_block` is the canonical window's start and
-    // `db_body_earliest_block` the body-retention edge; pruning moves both together, but
-    // they can diverge transiently (e.g. right after a stale reset, when the fresh
-    // anchor row has no stored body and pre-reset bodies still await pruning).
-    let earliest = db.get_earliest().ok().flatten().map(|(n, _)| n).unwrap_or(0);
-    chain_sync_metrics.set_db_block_range(earliest, current_tip);
-    if let Ok(Some(body_earliest)) = db.get_earliest_block_record() {
-        chain_sync_metrics.set_db_body_earliest_block(body_earliest);
+    let earliest = db.get_earliest().ok().flatten().map_or(0, |(n, _)| n);
+    ::metrics::gauge!("debug_trace.db_earliest_block", "scope" => "chain_sync")
+        .set(earliest as f64);
+    ::metrics::gauge!("debug_trace.db_latest_block", "scope" => "chain_sync")
+        .set(tip.block_number as f64);
+    if let Ok(Some(b)) = db.get_earliest_block_record() {
+        ::metrics::gauge!("debug_trace.db_body_earliest_block", "scope" => "chain_sync")
+            .set(b as f64);
     }
     if let Ok(m) = std::fs::metadata(db_path) {
-        chain_sync_metrics.set_db_size(m.len());
+        ::metrics::gauge!("debug_trace.db_size_bytes", "scope" => "chain_sync").set(m.len() as f64);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Background purge threads are what return a burst's freed pages from arenas that then go
-    /// quiet, and nothing else would notice the `background_threads` feature going missing.
-    /// Linux only, like the feature. Reads the compiled-in default the feature sets rather than
-    /// the live setting, which the documented `MALLOC_CONF=background_thread:false` overrides.
     #[cfg(target_os = "linux")]
     #[test]
     fn jemalloc_purges_in_the_background() {
         let conf = jemalloc_str(tikv_jemalloc_ctl::config::malloc_conf::read().unwrap());
-        // jemalloc applies options left to right, so the last setting is the one in force.
-        let mut default = conf.split(',').filter_map(|opt| opt.strip_prefix("background_thread:"));
-        assert_eq!(default.next_back(), Some("true"), "compiled-in malloc_conf: {conf:?}");
+        let mut d = conf.split(',').filter_map(|o| o.strip_prefix("background_thread:"));
+        assert_eq!(d.next_back(), Some("true"), "compiled-in malloc_conf: {conf:?}");
     }
-
-    /// The admission allowlist is spelled by name, so a method added later would silently
-    /// never be gated — an unprotected endpoint, discovered under load.
     #[test]
-    fn every_registered_method_is_known_to_metrics() {
-        let registered: Vec<&str> = metrics::ALL_METHODS
+    fn admission_coverage_and_prune_floor() {
+        let reg: Vec<&str> = metrics::ALL_METHODS
             .iter()
             .copied()
-            .chain(metrics::TIMED_METHOD_ALIASES.iter().map(|(alias, _)| *alias))
+            .chain(metrics::TIMED_METHOD_ALIASES.iter().map(|(a, _)| *a))
             .collect();
-        assert_eq!(unregistered_method(registered.iter().copied()), None);
-
+        assert_eq!(unregistered_method(reg.iter().copied()), None);
         assert_eq!(
-            unregistered_method(["debug_traceBlockByNumber", "debug_newThing"].into_iter()),
-            Some("debug_newThing"),
-            "a method metrics has never heard of must be reported, not silently ungated"
+            unregistered_method(["debug_traceBlockByNumber", "debug_new"].into_iter()),
+            Some("debug_new")
         );
-
-        // Gating is derived, so the exemption is spelled once and both spellings resolve alike.
         assert!(metrics::is_gated(metrics::METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER));
-        for name in
+        for e in
             [metrics::METHOD_DEBUG_GET_CACHE_STATUS, metrics::TIMED_METHOD_DEBUG_GET_CACHE_STATUS]
         {
-            assert!(!metrics::is_gated(metrics::method_label(name)), "{name} stays exempt");
+            assert!(!metrics::is_gated(metrics::method_label(e)));
         }
-    }
-
-    /// Size-based pruning stops at the min-retain floor: with a DB file permanently over
-    /// `db_max_size` (redb files never shrink), bodies within `tip - size_prune_min_retain`
-    /// survive every cycle instead of being pruned to nothing.
-    #[test]
-    fn run_prune_cycle_respects_min_retain_floor() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join(TRACE_SERVER_DB_FILENAME);
         let db = ServerDB::new(&db_path).unwrap();
-
         use crate::server_db::test_support::{empty_light_witness, make_test_block};
-
-        let block_hash = |n: u64| BlockHash::from(alloy_primitives::U256::from(n).to_be_bytes());
-        let blocks: Vec<_> = (1..=500u64)
-            .map(|n| (make_test_block(n, block_hash(n)), empty_light_witness()))
-            .collect();
+        let bh = |n: u64| BlockHash::from(alloy_primitives::U256::from(n).to_be_bytes());
+        let blocks: Vec<_> =
+            (1..=500u64).map(|n| (make_test_block(n, bh(n)), empty_light_witness())).collect();
         let pairs: Vec<_> = blocks.iter().map(|(b, w)| (b, w)).collect();
         db.store_block_data(&pairs).unwrap();
-        let metas: Vec<BlockMeta> = (1..=500u64)
+        let metas: Vec<_> = (1..=500u64)
             .map(|n| BlockMeta {
                 block_number: n,
-                block_hash: block_hash(n),
+                block_hash: bh(n),
                 post_state_root: Default::default(),
                 post_withdrawals_root: Default::default(),
             })
             .collect();
         ChainStore::advance_chain(&db, &metas).unwrap();
-
-        // db_max_size = 1 byte: permanently over the limit. blocks_to_keep exceeds the
-        // chain length, so only size-based pruning can remove anything.
-        let metrics = metrics::ChainSyncMetrics::create();
-        run_prune_cycle(&db, 1_000, 1, 250, &db_path, &metrics);
-
-        // The contract: bodies at or above tip - min_retain = 250 always survive.
+        run_prune_cycle(&db, 1_000, 1, 250, &db_path);
         for n in [250u64, 300, 500] {
-            assert!(db.get_block_and_witness(block_hash(n)).is_ok(), "body {n} must survive");
+            assert!(
+                db.get_block_and_witness(bh(n)).is_ok() &&
+                    ChainStore::get_block_hash(&db, n).unwrap().is_some()
+            );
         }
-        // Pruning did happen below the floor, chain rows included; the retained window
-        // still answers.
-        assert!(db.get_block_and_witness(block_hash(1)).is_err(), "body 1 must be pruned");
-        for n in [1u64, 100] {
-            assert_eq!(ChainStore::get_block_hash(&db, n).unwrap(), None, "chain row {n}");
-        }
-        for n in [250u64, 500] {
-            assert!(ChainStore::get_block_hash(&db, n).unwrap().is_some(), "window row {n}");
-        }
+        assert!(
+            db.get_block_and_witness(bh(1)).is_err() &&
+                ChainStore::get_block_hash(&db, 100).unwrap().is_none()
+        );
     }
 }

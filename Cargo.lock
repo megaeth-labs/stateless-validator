@@ -522,7 +522,7 @@ dependencies = [
  "alloy-rlp",
  "alloy-serde",
  "alloy-sol-types",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "serde",
  "serde_json",
  "serde_with",
@@ -686,7 +686,7 @@ checksum = "f0b7b1f0e528ae788d05937f5b351afae3b4c1e08f17a061d868bd28e56aa9e3"
 dependencies = [
  "alloy-json-rpc",
  "alloy-transport",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "reqwest",
  "serde_json",
  "tower",
@@ -1271,7 +1271,7 @@ dependencies = [
 [[package]]
 name = "banderwagon"
 version = "0.1.0"
-source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.1.0#ff7afcb81a82d11b36d8a6977d242f934d57099e"
+source = "git+https://github.com/megaeth-labs/salt.git?branch=flyq%2Fsalt-100x-tmp0#309269a1b8c6e1a1c100c6b46fc562e47862b82a"
 dependencies = [
  "ark-ec 0.5.0 (git+https://github.com/megaeth-labs/algebra.git?rev=80ca69c37f79d5d00750edc1602af81b5f456695)",
  "ark-ed-on-bls12-381-bandersnatch",
@@ -1861,6 +1861,7 @@ dependencies = [
  "bincode",
  "clap",
  "eyre",
+ "flate2",
  "kanal",
  "libc",
  "mega-evm",
@@ -1875,6 +1876,7 @@ dependencies = [
  "stateless-core",
  "stateless-test-utils",
  "tempfile",
+ "tikv-jemallocator",
  "tokio",
  "tracing",
  "tracing-subscriber 0.3.23",
@@ -2117,9 +2119,7 @@ dependencies = [
  "libc",
  "mega-evm",
  "metrics",
- "metrics-derive",
  "metrics-util",
- "op-alloy-consensus",
  "op-alloy-network",
  "op-alloy-rpc-types",
  "pin-project-lite",
@@ -2129,6 +2129,7 @@ dependencies = [
  "reqwest",
  "revm",
  "revm-inspectors",
+ "rustc-hash",
  "serde",
  "serde_json",
  "stateless-common",
@@ -3190,14 +3191,12 @@ dependencies = [
 [[package]]
 name = "ipa-multipoint"
 version = "0.1.0"
-source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.1.0#ff7afcb81a82d11b36d8a6977d242f934d57099e"
+source = "git+https://github.com/megaeth-labs/salt.git?branch=flyq%2Fsalt-100x-tmp0#309269a1b8c6e1a1c100c6b46fc562e47862b82a"
 dependencies = [
  "banderwagon",
  "hashbrown 0.16.1",
  "hex",
- "itertools 0.10.5",
  "rayon",
- "rustc-hash",
  "salt-macros",
  "sha2 0.9.9",
  "thiserror 2.0.20",
@@ -3606,18 +3605,6 @@ checksum = "25dea7ac8057892855ec285c440160265225438c3c45072613c25a4b26e98ef5"
 dependencies = [
  "ahash",
  "portable-atomic",
-]
-
-[[package]]
-name = "metrics-derive"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3dbdd96ed57d565ec744cba02862d707acf373c5772d152abae6ec5c4e24f6c"
-dependencies = [
- "proc-macro2",
- "quote",
- "regex",
- "syn 2.0.117",
 ]
 
 [[package]]
@@ -4586,18 +4573,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "regex"
-version = "1.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "843bc0191f75f3e22651ae5f1e72939ab2f72a4bc30fa80a066bd66edefc24d4"
-dependencies = [
- "aho-corasick",
- "memchr",
- "regex-automata",
- "regex-syntax",
-]
-
-[[package]]
 name = "regex-automata"
 version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5309,7 +5284,7 @@ checksum = "dd29631678d6fb0903b69223673e122c32e9ae559d0960a38d574695ebc0ea15"
 [[package]]
 name = "salt"
 version = "1.1.0"
-source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.1.0#ff7afcb81a82d11b36d8a6977d242f934d57099e"
+source = "git+https://github.com/megaeth-labs/salt.git?branch=flyq%2Fsalt-100x-tmp0#309269a1b8c6e1a1c100c6b46fc562e47862b82a"
 dependencies = [
  "auto_impl",
  "banderwagon",
@@ -5330,7 +5305,7 @@ dependencies = [
 [[package]]
 name = "salt-macros"
 version = "0.1.0"
-source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.1.0#ff7afcb81a82d11b36d8a6977d242f934d57099e"
+source = "git+https://github.com/megaeth-labs/salt.git?branch=flyq%2Fsalt-100x-tmp0#309269a1b8c6e1a1c100c6b46fc562e47862b82a"
 dependencies = [
  "rayon",
 ]
@@ -5641,6 +5616,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest 0.10.7",
+ "sha2-asm",
+]
+
+[[package]]
+name = "sha2-asm"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b845214d6175804686b2bd482bcffe96651bb2d1200742b712003504a2dac1ab"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -5814,21 +5799,24 @@ name = "stateless-common"
 version = "2.2.0"
 dependencies = [
  "alloy-consensus",
+ "alloy-eips",
  "alloy-primitives",
- "alloy-provider",
- "alloy-rpc-client",
  "alloy-rpc-types-eth",
  "alloy-trie",
  "base64",
  "bincode",
+ "bytes",
  "clap",
  "eyre",
  "futures",
  "jsonrpsee",
  "kanal",
+ "memchr",
  "metrics-exporter-prometheus",
+ "op-alloy-consensus",
  "op-alloy-network",
  "op-alloy-rpc-types",
+ "rayon",
  "reqwest",
  "revm",
  "rolling-file",
@@ -5872,6 +5860,7 @@ dependencies = [
  "num_cpus",
  "op-alloy-consensus",
  "op-alloy-rpc-types",
+ "rayon",
  "reth-ethereum-forks",
  "reth-optimism-chainspec",
  "revm",
@@ -5892,11 +5881,11 @@ version = "2.2.0"
 dependencies = [
  "alloy-primitives",
  "bincode",
- "dashmap",
  "lz4_flex",
  "quick_cache",
  "redb",
  "revm",
+ "rustc-hash",
  "serde",
  "stateless-core",
  "tempfile",
@@ -5968,6 +5957,7 @@ dependencies = [
  "stateless-test-utils",
  "tempfile",
  "thiserror 2.0.20",
+ "tikv-jemallocator",
  "tokio",
  "tokio-util",
  "tracing",

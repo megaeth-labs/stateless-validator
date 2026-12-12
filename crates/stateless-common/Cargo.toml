@@ -10,9 +10,8 @@ exclude.workspace = true
 [dependencies]
 # alloy
 alloy-consensus.workspace = true
+alloy-eips.workspace = true
 alloy-primitives.workspace = true
-alloy-provider.workspace = true
-alloy-rpc-client.workspace = true
 alloy-rpc-types-eth.workspace = true
 alloy-trie.workspace = true
 
@@ -20,6 +19,7 @@ alloy-trie.workspace = true
 salt.workspace = true
 
 # op
+op-alloy-consensus.workspace = true
 op-alloy-network.workspace = true
 op-alloy-rpc-types.workspace = true
 
@@ -33,14 +33,17 @@ stateless-r2 = { path = "../stateless-r2" }
 # misc
 base64.workspace = true
 bincode.workspace = true
+bytes.workspace = true
 clap.workspace = true
 eyre.workspace = true
 futures.workspace = true
+memchr.workspace = true
 metrics-exporter-prometheus = { workspace = true, optional = true }
-# Also enables gzip/brotli on the shared reqwest client (Cargo feature unification) for witness/data fetches.
-reqwest = { workspace = true, features = ["gzip", "brotli"] }
+rayon.workspace = true
+reqwest = { workspace = true, features = ["brotli", "gzip", "rustls"] }
 rolling-file.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -51,13 +54,10 @@ zstd.workspace = true
 [dev-dependencies]
 jsonrpsee.workspace = true
 kanal.workspace = true
-serde_json.workspace = true
 stateless-test-utils = { path = "../stateless-test-utils", features = ["mock-rpc"] }
 tokio-util.workspace = true
 
 [features]
-# The Prometheus exporter installer; on only in the binaries, so library consumers
-# (mega-reth) do not build the exporter for a function they never call.
 prometheus-exporter = ["dep:metrics-exporter-prometheus"]
 
 [[bench]]
