@@ -243,8 +243,17 @@ where
         let fut = self.service.call(request);
         async move {
             let guard = CancelGuard::new(method);
-            let (rp, reported) = crate::metrics::track_handler_errors(fut).await;
+            let off_thread_cpu = Arc::new(AtomicU64::new(0));
+            let (mut rp, reported) = crate::middleware::timing::scope_off_thread_cpu(
+                Arc::clone(&off_thread_cpu),
+                crate::metrics::track_handler_errors(fut),
+            )
+            .await;
             settle_response(&rp, reported, guard);
+            let cpu = off_thread_cpu.load(Ordering::Relaxed);
+            if cpu > 0 {
+                rp.extensions_mut().insert(SpawnedCpuNanos(cpu));
+            }
             rp
         }
     }
@@ -288,12 +297,16 @@ where
                             let method = crate::metrics::method_label(req.method_name());
                             let server_abort = server_abort.clone();
                             let req = owned_request(req);
+                            let entry_cpu_for_offload = Arc::clone(&entry_cpu);
                             tasks.spawn(CpuSampled::new(
                                 async move {
                                     let guard = CancelGuard::for_entry(method, server_abort);
                                     let (rp, reported) =
-                                        crate::metrics::track_handler_errors(service.call(req))
-                                            .await;
+                                        crate::middleware::timing::scope_off_thread_cpu(
+                                            entry_cpu_for_offload,
+                                            crate::metrics::track_handler_errors(service.call(req)),
+                                        )
+                                        .await;
                                     settle_response(&rp, reported, guard);
                                     Some(rp)
                                 },

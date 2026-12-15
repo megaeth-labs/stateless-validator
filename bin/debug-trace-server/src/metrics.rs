@@ -169,6 +169,11 @@ pub enum ErrorReason {
     InvalidParams,
     /// The tracer ran and failed, or its output could not be serialized.
     TraceFailed,
+    /// Per-request trace execution exceeded its configured wall-clock timeout.
+    TraceTimeout,
+    /// Trace execution exceeded a configured resource limit (call frames, logs, or struct-log
+    /// bytes).
+    TraceLimitExceeded,
     /// Transport decode, DB, or another internal fault.
     Internal,
     /// Answered by the framework before the handler ran (unknown method, malformed
@@ -196,6 +201,8 @@ impl ErrorReason {
             Self::NotFound => "not_found",
             Self::InvalidParams => "invalid_params",
             Self::TraceFailed => "trace_failed",
+            Self::TraceTimeout => "trace_timeout",
+            Self::TraceLimitExceeded => "trace_limit_exceeded",
             Self::Internal => "internal",
             Self::Rejected => "rejected",
             Self::Overloaded => "overloaded",
@@ -210,6 +217,8 @@ impl ErrorReason {
         Self::NotFound,
         Self::InvalidParams,
         Self::TraceFailed,
+        Self::TraceTimeout,
+        Self::TraceLimitExceeded,
         Self::Internal,
         Self::Rejected,
         Self::Overloaded,
