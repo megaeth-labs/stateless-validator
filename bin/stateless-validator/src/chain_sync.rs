@@ -1,7 +1,7 @@
 //! Validator-specific pipeline components.
 //!
-//! Provides [`ValidatorProcessor`] (block validation via [`validate_block`]) and
-//! [`ValidatorHooks`] (metrics integration) for the shared pipeline in
+//! Provides [`ValidatorProcessor`] (block validation via [`validate_block_with_verified_witness`])
+//! and [`ValidatorHooks`] (metrics integration) for the shared pipeline in
 //! [`stateless_core::pipeline::run_pipeline`].
 
 use std::sync::{
@@ -18,9 +18,8 @@ use salt::SaltWitness;
 use stateless_common::{CodeFetchError, RpcClient};
 use stateless_core::{
     chain_spec::ChainSpec,
-    data_types::collect_code_hashes,
     db::BlockMeta,
-    executor::validate_block,
+    executor::{BlockInput, VerifiedWitness, validate_block_with_verified_witness},
     pipeline::{BlockFetcher, BlockProcessor, ErrorAction, PipelineHooks, ProcessedBlock},
     withdrawals::MptWitness,
 };
@@ -193,10 +192,11 @@ impl BlockProcessor for ValidatorProcessor {
         &self,
         task: ValidationTask,
     ) -> std::result::Result<ValidatedBlock, ValidationFailure> {
-        let block_number = task.block.header.number;
-        let block_hash = task.block.header.hash;
-        let tx_count = task.block.transactions.len() as u64;
-        let gas_used = task.block.header.gas_used;
+        let ValidationTask { block, salt_witness, mpt_witness } = task;
+        let block_number = block.header.number;
+        let block_hash = block.header.hash;
+        let tx_count = block.transactions.len() as u64;
+        let gas_used = block.header.gas_used;
         let start = std::time::Instant::now();
 
         let fail = |error: String, transient: bool| ValidationFailure {
@@ -206,9 +206,35 @@ impl BlockProcessor for ValidatorProcessor {
             transient,
         };
 
+        // Fail fast on header/block completeness before paying witness verification cost.
+        if !block.is_complete() {
+            return Err(fail(
+                "Expecting full transaction data, only found hashes".to_string(),
+                false,
+            ));
+        }
+        let parent_hash = block.header.parent_hash;
+        let post_state_root = block.header.state_root;
+        let pre_withdrawals_root = mpt_witness.storage_root;
+        let post_withdrawals_root = block
+            .header
+            .withdrawals_root
+            .ok_or_else(|| fail("Withdrawals root not found in block".to_string(), false))?;
+
+        // Verify the witness strictly before extracting code hashes or fetching bytecodes.
+        let verified = task::spawn_blocking(move || VerifiedWitness::verify(salt_witness))
+            .await
+            .map_err(|e| fail(format!("Witness verification task panicked: {e}"), false))?
+            .map_err(|e| {
+                error!(block_number, error = %e, "Failed to validate block");
+                fail(e.to_string(), false)
+            })?;
+
+        let pre_state_root = verified.state_root();
+
         // Resolve contract codes via the shared three-tier chain. Memory/disk hits
         // are trusted; the RPC tier verifies each bytecode's hash inside `get_codes`.
-        let codehashes: Vec<B256> = collect_code_hashes(&task.salt_witness.kvs);
+        let codehashes: Vec<B256> = verified.code_hashes();
         let (mut contracts, missing_contracts) = self
             .contract_cache
             .get(&codehashes)
@@ -241,29 +267,14 @@ impl BlockProcessor for ValidatorProcessor {
             contracts.extend(new_bytecodes);
         }
 
-        // Extract fields before moving data into spawn_blocking
-        let parent_hash = task.block.header.parent_hash;
-        let pre_state_root = B256::from(
-            task.salt_witness
-                .state_root()
-                .map_err(|e| fail(format!("Failed to compute state root: {e}"), false))?,
-        );
-        let post_state_root = task.block.header.state_root;
-        let pre_withdrawals_root = task.mpt_witness.storage_root;
-        let post_withdrawals_root = task
-            .block
-            .header
-            .withdrawals_root
-            .ok_or_else(|| fail("Withdrawals root not found in block".to_string(), false))?;
-
-        // Validate in a blocking thread
+        // Replay and validate against the already-verified witness in a blocking thread
         let chain_spec = self.chain_spec.clone();
         let validation_result = task::spawn_blocking(move || {
-            validate_block(
+            validate_block_with_verified_witness(
                 &chain_spec,
-                &task.block,
-                task.salt_witness,
-                task.mpt_witness,
+                &block,
+                verified,
+                mpt_witness,
                 &contracts,
             )
         })
@@ -379,5 +390,65 @@ mod tests {
         };
         let err = validated.verify_continuity(&tip).unwrap_err();
         assert!(err.to_string().contains("Withdrawals root mismatch"));
+    }
+
+    /// `ValidatorProcessor::process` must verify the `SaltWitness` before extracting code hashes
+    /// or issuing any `eth_getCodeByHash` RPC calls.
+    #[tokio::test]
+    async fn processor_verifies_witness_before_fetching_codes() {
+        use std::sync::atomic::AtomicUsize;
+
+        use jsonrpsee::server::ServerConfigBuilder;
+        use jsonrpsee_types::error::ErrorObject;
+        use salt::{METADATA_KEYS_RANGE, SaltValue};
+        use stateless_core::ContractStore;
+        use stateless_test_utils::{fixtures::TestFixtures, mock_rpc::serve_with_config};
+
+        let fx = TestFixtures::mainnet_shared();
+        let (_, hash) = *fx.paired_blocks().first().expect("paired mainnet fixtures");
+        let mut tampered = fx.salt_witnesses[&hash].clone();
+        let entry = tampered
+            .kvs
+            .iter_mut()
+            .filter(|(k, _)| !METADATA_KEYS_RANGE.contains(k))
+            .find_map(|(_, v)| v.as_mut().filter(|sv| !sv.value().is_empty()))
+            .unwrap();
+        let mut v = entry.value().to_vec();
+        v[0] ^= 0x01;
+        *entry = SaltValue::new(entry.key(), &v);
+        assert!(!stateless_core::collect_code_hashes(&tampered.kvs).is_empty());
+
+        let code_requests = Arc::new(AtomicUsize::new(0));
+        let (handle, url) = serve_with_config(
+            ServerConfigBuilder::default().build(),
+            Arc::clone(&code_requests),
+            |module| {
+                module
+                    .register_method("eth_getCodeByHash", |_, counter, _| {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Ok::<alloy_primitives::Bytes, ErrorObject<'static>>(Default::default())
+                    })
+                    .unwrap();
+            },
+        )
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::ValidatorDB::new(tmp.path().join("validator.redb")).unwrap());
+        let processor = ValidatorProcessor {
+            chain_spec: Arc::new(ChainSpec::from_genesis(fx.load_genesis().unwrap())),
+            contract_cache: Arc::new(ContractCache::new(db as Arc<dyn ContractStore>)),
+            rpc_client: Arc::new(RpcClient::new(&[url.as_str()], &[url.as_str()]).unwrap()),
+        };
+
+        let task = ValidationTask {
+            block: fx.blocks[&hash].clone(),
+            salt_witness: tampered,
+            mpt_witness: fx.mpt_witness(&hash),
+        };
+        let err = processor.process(task).await.unwrap_err();
+        assert!(!err.transient, "bad witness must be a deterministic failure: {err:?}");
+        assert_eq!(code_requests.load(Ordering::SeqCst), 0);
+        handle.stop().unwrap();
     }
 }

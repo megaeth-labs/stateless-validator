@@ -30,7 +30,7 @@
 //! The module integrates with the Salt witness system for state reconstruction
 //! and uses Revm for transaction execution.
 
-use std::{boxed::Box, collections::BTreeMap, fmt::Debug, vec::Vec};
+use std::{boxed::Box, collections::BTreeMap, fmt::Debug, format, string::ToString, vec::Vec};
 
 use alloy_consensus::{TxReceipt, proofs::calculate_receipt_root, transaction::Recovered};
 use alloy_evm::{EvmEnv, block::BlockExecutor};
@@ -56,13 +56,16 @@ use revm::{
     primitives::{B256, KECCAK_EMPTY, U256, eip4844::BLOB_BASE_FEE_UPDATE_FRACTION_CANCUN},
     state::Bytecode,
 };
-use salt::{EphemeralSaltState, SaltValue, SaltWitness, StateRoot, StateUpdates, Witness};
+use salt::{
+    BucketMeta, EphemeralSaltState, METADATA_KEYS_RANGE, SaltValue, SaltWitness, StateRoot,
+    StateUpdates, Witness, constant::MIN_BUCKET_SIZE,
+};
 use thiserror::Error;
 use tracing::debug;
 
 use crate::{
     chain_spec::ChainSpec,
-    data_types::{Account, PlainKey, PlainValue},
+    data_types::{Account, PlainKey, PlainValue, collect_code_hashes, is_valid_plain_kv},
     evm_database::{WitnessDatabase, WitnessDatabaseError, WitnessExternalEnv},
     withdrawals::{self, ADDRESS_L2_TO_L1_MESSAGE_PASSER, MptWitness},
 };
@@ -453,6 +456,14 @@ impl BlockInput for Block<OpTransaction> {
 /// 5. Applies post-execution changes
 /// 6. Merges state transitions into bundle state
 /// 7. Returns bundle accounts and execution output (receipts root, logs bloom, gas used)
+///
+/// # Security
+///
+/// Low-level replay helper that trusts `db` and `env_oracle` without verifying witness proofs or
+/// header post-roots. Callers consuming untrusted witnesses MUST verify them first via
+/// [`VerifiedWitness::verify`] (or use [`validate_block`],
+/// [`validate_block_with_verified_witness`], or [`validate_block_deriving_updates`]) — otherwise
+/// pass a witness from a trusted source.
 pub fn replay_block<B, DB, ENV, E>(
     chain_spec: &ChainSpec,
     block: &B,
@@ -673,8 +684,76 @@ fn timed<T, E>(f: impl FnOnce() -> Result<T, E>) -> Result<(T, f64), E> {
     Ok((result, elapsed))
 }
 
-/// Output of [`verify_and_replay`], the stages shared by [`validate_block`] and
-/// [`validate_block_deriving_updates`].
+/// A SALT [`Witness`] that has passed cryptographic proof verification ([`Witness::verify_with`]
+/// with [`is_valid_plain_kv`]) and EVM metadata capacity floor checks.
+///
+/// The inner [`Witness`] is private so callers that inspect the witness before full block replay
+/// (e.g. extracting code hashes to fetch bytecodes asynchronously) call [`Self::verify`] once and
+/// pass the token into [`validate_block_with_verified_witness`] without re-running IPA
+/// verification.
+#[derive(Debug, Clone)]
+pub struct VerifiedWitness {
+    witness: Witness,
+    state_root: B256,
+    verification_time: f64,
+}
+
+impl VerifiedWitness {
+    /// Verifies `salt_witness` cryptographically and structurally before any consumer reads its
+    /// metadata, code hashes, or EVM state entries.
+    pub fn verify(salt_witness: SaltWitness) -> Result<Self, ValidationError> {
+        let ((witness, state_root), verification_time) = timed(|| {
+            let witness = Witness::from(salt_witness);
+            witness
+                .verify_with(is_valid_plain_kv)
+                .map_err(ValidationError::WitnessVerificationFailed)?;
+            validate_metadata_capacities(&witness.salt_witness)
+                .map_err(ValidationError::WitnessVerificationFailed)?;
+            let state_root = B256::from(
+                witness.state_root().map_err(ValidationError::WitnessVerificationFailed)?,
+            );
+            Ok::<_, ValidationError>((witness, state_root))
+        })?;
+
+        Ok(Self { witness, state_root, verification_time })
+    }
+
+    /// Returns the root commitment this witness proved against.
+    ///
+    /// Proof verification establishes that the witnessed entries are consistent with this root,
+    /// not that the root belongs to the canonical chain; callers MUST bind it to the canonical
+    /// parent block (e.g., via a continuity check or [`ParentAnchor`]).
+    pub const fn state_root(&self) -> B256 {
+        self.state_root
+    }
+
+    /// Returns distinct, sorted contract code hashes referenced by verified account entries.
+    pub fn code_hashes(&self) -> Vec<B256> {
+        collect_code_hashes(&self.witness.salt_witness.kvs)
+    }
+}
+
+/// Validates the EVM-layer metadata invariant that `salt` is agnostic to: every metadata bucket
+/// capacity must be at least `MIN_BUCKET_SIZE` (required by `mega-evm`).
+fn validate_metadata_capacities(salt_witness: &SaltWitness) -> Result<(), salt::ProofError> {
+    for (&key, opt_val) in salt_witness.kvs.range(METADATA_KEYS_RANGE) {
+        let Some(val) = opt_val else { continue };
+        let meta = BucketMeta::try_from(val)
+            .map_err(|e| salt::ProofError::StateReadError { reason: e.to_string() })?;
+        if meta.capacity < MIN_BUCKET_SIZE as u64 {
+            return Err(salt::ProofError::StateReadError {
+                reason: format!(
+                    "bucket capacity {} below MIN_BUCKET_SIZE at {key:?}",
+                    meta.capacity
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Output of [`replay_verified`], the replay stage shared by
+/// [`validate_block_with_verified_witness`] and [`validate_block_deriving_updates`].
 struct VerifiedReplay {
     /// The proof-verified witness the block was replayed over.
     witness: Witness,
@@ -687,27 +766,21 @@ struct VerifiedReplay {
     stats: ValidationStats,
 }
 
-/// Verifies the witness IPA proof and replays the block's transactions over it — the front
-/// half shared by [`validate_block`] and [`validate_block_deriving_updates`]. Callers gate on
+/// Constructs the external environment and replays the block's transactions over an already
+/// [`VerifiedWitness`], enforcing strict verify-before-consume ordering. Callers gate on
 /// [`BlockInput::is_complete`] first.
-fn verify_and_replay<B: BlockInput>(
+fn replay_verified<B: BlockInput>(
     chain_spec: &ChainSpec,
     block: &B,
-    salt_witness: SaltWitness,
+    verified: VerifiedWitness,
     contracts: &HashMap<B256, Bytecode>,
 ) -> Result<VerifiedReplay, ValidationError> {
     let header = block.consensus_header();
+    let VerifiedWitness { witness, verification_time: witness_verification_time, .. } = verified;
 
-    // Create external environment oracle from salt witness
-    let ext_env = WitnessExternalEnv::new(&salt_witness, header.number)
+    // Construct external environment oracle strictly after witness verification.
+    let ext_env = WitnessExternalEnv::new(&witness.salt_witness, header.number)
         .map_err(ValidationError::EnvOracleConstructionFailed)?;
-
-    // Verify witness proof against its internal state root
-    let (witness, witness_verification_time) = timed(|| {
-        let witness = Witness::from(salt_witness);
-        witness.verify().map_err(ValidationError::WitnessVerificationFailed)?;
-        Ok::<_, ValidationError>(witness)
-    })?;
 
     // Replay block transactions
     let ((accounts, output), block_replay_time) = timed(|| {
@@ -759,11 +832,28 @@ pub fn validate_block<B: BlockInput>(
     if !block.is_complete() {
         return Err(ValidationError::BlockIncomplete);
     }
+
+    let verified = VerifiedWitness::verify(salt_witness)?;
+    validate_block_with_verified_witness(chain_spec, block, verified, mpt_witness, contracts)
+}
+
+/// Validates a block using an already-[`VerifiedWitness`], avoiding a second IPA verification
+/// after callers verify the witness to extract contract code hashes.
+pub fn validate_block_with_verified_witness<B: BlockInput>(
+    chain_spec: &ChainSpec,
+    block: &B,
+    verified: VerifiedWitness,
+    mpt_witness: MptWitness,
+    contracts: &HashMap<B256, Bytecode>,
+) -> Result<ValidationStats, ValidationError> {
+    if !block.is_complete() {
+        return Err(ValidationError::BlockIncomplete);
+    }
     let header = block.consensus_header();
 
-    // Verify the witness proof and replay the block's transactions over it
+    // Replay the block's transactions over the verified witness
     let VerifiedReplay { witness, accounts, output, mut stats } =
-        verify_and_replay(chain_spec, block, salt_witness, contracts)?;
+        replay_verified(chain_spec, block, verified, contracts)?;
 
     // Extract and hash storage updates (only changed values)
     let withdrawal_storage = withdrawal_storage(&accounts);
@@ -851,8 +941,9 @@ pub fn validate_block_deriving_updates<B: BlockInput>(
     }
 
     // Verify the witness proof and replay the block's transactions over it
+    let verified = VerifiedWitness::verify(salt_witness)?;
     let VerifiedReplay { witness, accounts, output, mut stats } =
-        verify_and_replay(chain_spec, block, salt_witness, contracts)?;
+        replay_verified(chain_spec, block, verified, contracts)?;
 
     // Check the header's claims (withdrawals root, receipts root, logs bloom, gas used)
     // before the more expensive state-update derivation.
@@ -867,8 +958,11 @@ pub fn validate_block_deriving_updates<B: BlockInput>(
 
 #[cfg(test)]
 mod tests {
-    use salt::METADATA_KEYS_RANGE;
-    use stateless_test_utils::{fixtures::TestFixtures, logging::init_test_logging};
+    use alloy_primitives::Address;
+    use salt::{ProofError, SaltKey, bucket_metadata_key, hasher};
+    use stateless_test_utils::fixtures::TestFixtures;
+    #[cfg(not(feature = "test-bucket-resize"))]
+    use stateless_test_utils::logging::init_test_logging;
 
     use super::*;
 
@@ -1007,6 +1101,7 @@ mod tests {
 
     /// Asserts that replay-derived `updates` reproduce the block header's state root when fed
     /// through the SALT trie update (read directly off the borrowed witness).
+    #[cfg(not(feature = "test-bucket-resize"))]
     fn assert_updates_reproduce_state_root(
         salt_witness: &SaltWitness,
         updates: &StateUpdates,
@@ -1069,6 +1164,7 @@ mod tests {
     /// consensus surface against real headers — the post-state root, plus the withdrawals
     /// root, receipts root, logs bloom and `gas_used` that `verify_replay_outputs` checks —
     /// so a replayed value that stops matching what a mainnet header claims fails here.
+    #[cfg(not(feature = "test-bucket-resize"))]
     #[test]
     fn validate_block_mainnet_fixtures() {
         let _logging = init_test_logging("stateless_core");
@@ -1087,6 +1183,7 @@ mod tests {
     /// returned updates must reproduce the header's state root when fed through the SALT trie
     /// update, locking its equivalence with the `validate_block` path the helpers were
     /// extracted from.
+    #[cfg(not(feature = "test-bucket-resize"))]
     #[test]
     fn validate_block_deriving_updates_mainnet_fixtures() {
         let _logging = init_test_logging("stateless_core");
@@ -1224,5 +1321,341 @@ mod tests {
 
         let err = run_block(fx, block, tampered_witness(fx, hash), hash).unwrap_err();
         assert!(matches!(err, ValidationError::WitnessVerificationFailed(_)), "{err:?}");
+    }
+
+    /// Verify-before-consume ordering:
+    /// - A tampered witness with `None` metadata must fail with `WitnessVerificationFailed`, never
+    ///   `EnvOracleConstructionFailed`, proving `WitnessExternalEnv` runs strictly after
+    ///   verification.
+    /// - An IPA-valid witness with `capacity = 1` (`< MIN_BUCKET_SIZE`) must pass `Witness::verify`
+    ///   yet be rejected by `VerifiedWitness::verify` (`StateReadError`) before reaching
+    ///   `WitnessExternalEnv`.
+    #[test]
+    fn verify_before_consume_rejects_unverified_witness_before_env_oracle() {
+        let fx = TestFixtures::mainnet_shared();
+        let (_, hash) = *fx.paired_blocks().first().expect("paired mainnet fixtures");
+        let block = &fx.blocks[&hash];
+        let meta_key =
+            *fx.salt_witnesses[&hash].kvs.keys().find(|k| k.is_in_meta_bucket()).unwrap();
+
+        let mut missing_meta = tampered_witness(fx, hash);
+        missing_meta.kvs.insert(meta_key, None);
+        assert!(matches!(
+            run_block(fx, block, missing_meta.clone(), hash),
+            Err(ValidationError::WitnessVerificationFailed(_))
+        ));
+        assert!(matches!(
+            run_updates(fx, block, missing_meta, hash, ValidationOptions::unanchored()),
+            Err(ValidationError::WitnessVerificationFailed(_))
+        ));
+
+        let low_cap = ipa_valid_witness(&[(
+            meta_key,
+            BucketMeta { nonce: 0, capacity: 1, used: None }.into(),
+        )]);
+        assert!(Witness::from(low_cap.clone()).verify().is_ok());
+        assert!(matches!(
+            run_block(fx, block, low_cap.clone(), hash),
+            Err(ValidationError::WitnessVerificationFailed(ProofError::StateReadError { .. }))
+        ));
+        assert!(matches!(
+            run_updates(fx, block, low_cap, hash, ValidationOptions::unanchored()),
+            Err(ValidationError::WitnessVerificationFailed(ProofError::StateReadError { .. }))
+        ));
+    }
+
+    /// Injecting an out-of-range metadata slot `(M, (1<<32)|r)`
+    /// or level-1 data slot `(B, 256+s)` into a real witness with an intact IPA proof must fail
+    /// with `ProofError::InvalidSaltKey`.
+    #[test]
+    fn rejects_out_of_range_metadata_and_data_slots() {
+        let fx = TestFixtures::mainnet_shared();
+        let (_, hash) = *fx.paired_blocks().first().expect("paired mainnet fixtures");
+        let block = &fx.blocks[&hash];
+        let base = &fx.salt_witnesses[&hash];
+
+        // Trace B: metadata slot aliasing `(1u64 << 32) | r`.
+        let &meta_key = base.kvs.keys().find(|k| k.is_in_meta_bucket()).unwrap();
+        let forged_meta_key =
+            SaltKey::from((meta_key.bucket_id(), (1u64 << 32) | meta_key.slot_id()));
+        let mut meta_witness = base.clone();
+        meta_witness.kvs.insert(
+            forged_meta_key,
+            Some(BucketMeta { nonce: 0, capacity: 4096, used: None }.into()),
+        );
+        assert!(matches!(
+            VerifiedWitness::verify(meta_witness.clone()),
+            Err(ValidationError::WitnessVerificationFailed(ProofError::InvalidSaltKey { key, .. }))
+                if key == forged_meta_key
+        ));
+        assert!(matches!(
+            run_block(fx, block, meta_witness.clone(), hash),
+            Err(ValidationError::WitnessVerificationFailed(_))
+        ));
+        assert!(matches!(
+            run_updates(fx, block, meta_witness, hash, ValidationOptions::unanchored()),
+            Err(ValidationError::WitnessVerificationFailed(_))
+        ));
+
+        // Trace A: level-1 data slot `256 + s` aliasing real slot `s`.
+        let &data_key = base
+            .kvs
+            .keys()
+            .find(|k| !k.is_in_meta_bucket() && base.proof.levels.get(&k.bucket_id()) == Some(&1))
+            .unwrap();
+        let forged_data_key = SaltKey::from((data_key.bucket_id(), 256 + data_key.slot_id()));
+        let mut data_witness = base.clone();
+        data_witness.kvs.insert(forged_data_key, None);
+        assert!(matches!(
+            VerifiedWitness::verify(data_witness.clone()),
+            Err(ValidationError::WitnessVerificationFailed(ProofError::InvalidSaltKey { key, .. }))
+                if key == forged_data_key
+        ));
+        assert!(matches!(
+            run_block(fx, block, data_witness, hash),
+            Err(ValidationError::WitnessVerificationFailed(_))
+        ));
+    }
+
+    /// Re-slicing real witnessed entries in place (preserving `blake3(key || value)` so the IPA
+    /// proof still verifies!) must be rejected for both cross-bucket and same-bucket re-slices:
+    /// - Cross-bucket on mainnet fixtures: storage `(52, 32) -> (20, 64)` and contract `(20, 72) ->
+    ///   (52, 40)` are caught by `salt`'s bucket-ownership check
+    ///   (`ProofError::InvalidLookupTable`).
+    /// - Same-bucket on an honest IPA witness: a precomputed `(ADDR, SLOT)` collision with
+    ///   `bucket_id(ADDR) == bucket_id(ADDR || SLOT)` re-sliced `(52, 32) -> (20, 64)` bypasses
+    ///   policy-free `salt::Witness::verify()` yet is caught by `VerifiedWitness::verify` via
+    ///   `Witness::verify_with(is_valid_plain_kv)`.
+    #[test]
+    fn rejects_kv_hash_reslicing_on_real_witnesses() {
+        let fx = TestFixtures::mainnet_shared();
+        for (orig_k, orig_v, split) in [(52usize, 32usize, 20usize), (20, 72, 52)] {
+            let hash = fx
+                .paired_blocks()
+                .into_iter()
+                .map(|(_, h)| h)
+                .find(|h| {
+                    fx.salt_witnesses[h].kvs.iter().any(|(k, v)| {
+                        !k.is_in_meta_bucket() &&
+                            v.as_ref().is_some_and(|sv| {
+                                sv.key().len() == orig_k && sv.value().len() == orig_v
+                            })
+                    })
+                })
+                .expect("fixture witness must contain matching entry");
+            let mut witness = fx.salt_witnesses[&hash].clone();
+            let entry = witness
+                .kvs
+                .iter_mut()
+                .filter(|(k, _)| !k.is_in_meta_bucket())
+                .find_map(|(_, v)| {
+                    v.as_mut().filter(|sv| sv.key().len() == orig_k && sv.value().len() == orig_v)
+                })
+                .unwrap();
+            let mut combined = Vec::with_capacity(orig_k + orig_v);
+            combined.extend_from_slice(entry.key());
+            combined.extend_from_slice(entry.value());
+            *entry = SaltValue::new(&combined[..split], &combined[split..]);
+
+            // `kv_hash` survived re-slicing, so the raw IPA proof still verifies.
+            assert!(witness.verify_proof().is_ok());
+
+            assert!(matches!(
+                VerifiedWitness::verify(witness.clone()),
+                Err(ValidationError::WitnessVerificationFailed(
+                    ProofError::InvalidLookupTable { .. }
+                ))
+            ));
+            assert!(matches!(
+                run_block(fx, &fx.blocks[&hash], witness, hash),
+                Err(ValidationError::WitnessVerificationFailed(
+                    ProofError::InvalidLookupTable { .. }
+                ))
+            ));
+        }
+
+        // Same-bucket re-slicing: precomputed `(ADDR, SLOT)` collision where
+        // `hasher::bucket_id(&ADDR) == hasher::bucket_id(&(ADDR || SLOT))`.
+        const ADDR: [u8; 20] = [0x11; 20];
+        const SLOT: [u8; 32] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0x02, 0x0b, 0x4f, 0xec,
+        ];
+        let full_key = PlainKey::Storage(Address::from(ADDR), B256::from(SLOT)).encode();
+        let bucket_id = hasher::bucket_id(&full_key);
+        assert_eq!(hasher::bucket_id(&ADDR), bucket_id);
+
+        let val32 = PlainValue::Storage(U256::from(0x22u64)).encode();
+        let salt_key = SaltKey::from((bucket_id, 0));
+        let mut forged = ipa_valid_witness(&[(salt_key, SaltValue::new(&full_key, &val32))]);
+        assert!(VerifiedWitness::verify(forged.clone()).is_ok());
+
+        // Re-slice `SaltValue(ADDR || SLOT, val32)` in place into `SaltValue(ADDR, SLOT || val32)`.
+        let mut resliced_val = Vec::with_capacity(64);
+        resliced_val.extend_from_slice(&SLOT);
+        resliced_val.extend_from_slice(&val32);
+        forged.kvs.insert(salt_key, Some(SaltValue::new(&ADDR, &resliced_val)));
+
+        // Policy-free `salt::Witness::verify` accepts it (same bucket + valid lookup bijection).
+        assert!(Witness::from(forged.clone()).verify().is_ok());
+        // `VerifiedWitness::verify` rejects it via `Witness::verify_with(is_valid_plain_kv)`.
+        assert!(matches!(
+            VerifiedWitness::verify(forged),
+            Err(ValidationError::WitnessVerificationFailed(ProofError::StateReadError { reason }))
+                if reason.contains("(key_len=20, value_len=64) rejected by policy")
+        ));
+    }
+
+    /// Non-zero trailing `SaltValue` padding must be rejected during proof query
+    /// construction, preventing dirty padding bytes (which `kv_hash` ignores) from passing
+    /// `VerifiedWitness::verify` and leaking into `validate_block_deriving_updates`.
+    #[test]
+    fn rejects_nonzero_salt_value_padding_on_real_witness() {
+        let fx = TestFixtures::mainnet_shared();
+        let hash = fx
+            .paired_blocks()
+            .into_iter()
+            .map(|(_, h)| h)
+            .find(|h| {
+                fx.salt_witnesses[h].kvs.iter().any(|(k, v)| {
+                    !k.is_in_meta_bucket() &&
+                        v.as_ref().is_some_and(|sv| sv.data_len() < salt::MAX_SALT_VALUE_BYTES)
+                })
+            })
+            .expect("fixture witness must contain a padded non-metadata entry");
+        let mut witness = fx.salt_witnesses[&hash].clone();
+        let entry = witness
+            .kvs
+            .iter_mut()
+            .filter(|(k, _)| !k.is_in_meta_bucket())
+            .find_map(|(_, v)| v.as_mut().filter(|sv| sv.data_len() < salt::MAX_SALT_VALUE_BYTES))
+            .unwrap();
+        entry.data[93] = 0xFF;
+
+        assert!(matches!(
+            VerifiedWitness::verify(witness.clone()),
+            Err(ValidationError::WitnessVerificationFailed(ProofError::StateReadError { reason }))
+                if reason.contains("Malformed SaltValue")
+        ));
+        assert!(matches!(
+            run_updates(fx, &fx.blocks[&hash], witness, hash, ValidationOptions::unanchored()),
+            Err(ValidationError::WitnessVerificationFailed(ProofError::StateReadError { .. }))
+        ));
+    }
+
+    /// Builds a cryptographically valid (IPA-verified) `SaltWitness` over `MemStore`.
+    fn ipa_valid_witness(entries: &[(SaltKey, SaltValue)]) -> SaltWitness {
+        let store = salt::MemStore::new();
+        let updates = StateUpdates {
+            data: entries
+                .iter()
+                .map(|(k, v)| {
+                    let old = k.is_in_meta_bucket().then(|| BucketMeta::default().into());
+                    (*k, (old, Some(v.clone())))
+                })
+                .collect(),
+        };
+        store.update_state(updates.clone());
+        let (_, trie_updates) = StateRoot::new(&store).update_fin(&updates).unwrap();
+        store.update_trie(trie_updates);
+        let keys: Vec<SaltKey> = entries.iter().map(|(k, _)| *k).collect();
+        SaltWitness::create(&keys, &store).unwrap()
+    }
+
+    /// End-to-end IPA-valid witnesses proving:
+    /// 1. Same-bucket `kv_hash` re-slicing `(20, 64)`, `(52, 40)`, `(20, 32)` passes `salt`'s
+    ///    `Witness::verify` yet is rejected by `VerifiedWitness::verify`.
+    /// 2. Metadata `capacity = 1` (`< MIN_BUCKET_SIZE`) passes `Witness::verify` yet is rejected by
+    ///    `VerifiedWitness::verify`.
+    /// 3. Wrong-bucket `plain_key` and duplicate `plain_key` pass `SaltProof::check` yet are
+    ///    rejected by `VerifiedWitness::verify` with `InvalidLookupTable`.
+    #[test]
+    fn verified_witness_enforces_evm_and_lookup_invariants() {
+        let addr = Address::from([0x11; 20]);
+        let acct_key = PlainKey::Account(addr).encode();
+        let eoa_val =
+            PlainValue::Account(Account { nonce: 1, balance: U256::from(10u64), codehash: None })
+                .encode();
+        let storage_key = PlainKey::Storage(addr, B256::from([0x22; 32])).encode();
+        let storage_val = PlainValue::Storage(U256::from(42u64)).encode();
+
+        let acct_bucket = hasher::bucket_id(&acct_key);
+        let storage_bucket = hasher::bucket_id(&storage_key);
+
+        // Baseline valid witness passes `VerifiedWitness::verify`.
+        let valid = ipa_valid_witness(&[(
+            SaltKey::from((acct_bucket, 0)),
+            SaltValue::new(&acct_key, &eoa_val),
+        )]);
+        assert!(VerifiedWitness::verify(valid).is_ok());
+
+        // 1. Same-bucket invalid `(PlainKey, PlainValue)` layouts: `Witness::verify` passes,
+        //    `VerifiedWitness::verify` rejects via `Witness::verify_with(is_valid_plain_kv)`.
+        for (bucket, k, v, expected_reason) in [
+            (
+                acct_bucket,
+                acct_key.as_slice(),
+                [0xABu8; 64].as_slice(),
+                "(key_len=20, value_len=64) rejected by policy",
+            ),
+            (
+                storage_bucket,
+                storage_key.as_slice(),
+                eoa_val.as_slice(),
+                "(key_len=52, value_len=40) rejected by policy",
+            ),
+            (
+                acct_bucket,
+                acct_key.as_slice(),
+                storage_val.as_slice(),
+                "(key_len=20, value_len=32) rejected by policy",
+            ),
+        ] {
+            let w = ipa_valid_witness(&[(SaltKey::from((bucket, 0)), SaltValue::new(k, v))]);
+            assert!(Witness::from(w.clone()).verify().is_ok());
+            assert!(matches!(
+                VerifiedWitness::verify(w),
+                Err(ValidationError::WitnessVerificationFailed(ProofError::StateReadError {
+                    reason,
+                })) if reason.contains(expected_reason)
+            ));
+        }
+
+        // 2. Metadata capacity below MIN_BUCKET_SIZE: `Witness::verify` passes,
+        //    `VerifiedWitness::verify` rejects via `validate_metadata_capacities`.
+        let low_cap = ipa_valid_witness(&[(
+            bucket_metadata_key(acct_bucket),
+            BucketMeta { nonce: 0, capacity: 1, used: None }.into(),
+        )]);
+        assert!(Witness::from(low_cap.clone()).verify().is_ok());
+        assert!(matches!(
+            VerifiedWitness::verify(low_cap),
+            Err(ValidationError::WitnessVerificationFailed(ProofError::StateReadError { reason }))
+                if reason.contains("below MIN_BUCKET_SIZE")
+        ));
+
+        // 3. Wrong-bucket plain_key and duplicate plain_key: rejected as `InvalidLookupTable`.
+        let other_bucket = if acct_bucket == salt::constant::NUM_META_BUCKETS as u32 {
+            acct_bucket + 1
+        } else {
+            salt::constant::NUM_META_BUCKETS as u32
+        };
+        let wrong_bucket = ipa_valid_witness(&[(
+            SaltKey::from((other_bucket, 0)),
+            SaltValue::new(&acct_key, &eoa_val),
+        )]);
+        assert!(matches!(
+            VerifiedWitness::verify(wrong_bucket),
+            Err(ValidationError::WitnessVerificationFailed(ProofError::InvalidLookupTable { .. }))
+        ));
+
+        let dup_key = ipa_valid_witness(&[
+            (SaltKey::from((acct_bucket, 0)), SaltValue::new(&acct_key, &eoa_val)),
+            (SaltKey::from((acct_bucket, 1)), SaltValue::new(&acct_key, &eoa_val)),
+        ]);
+        assert!(matches!(
+            VerifiedWitness::verify(dup_key),
+            Err(ValidationError::WitnessVerificationFailed(ProofError::InvalidLookupTable { .. }))
+        ));
     }
 }
