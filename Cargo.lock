@@ -1262,7 +1262,7 @@ dependencies = [
 [[package]]
 name = "banderwagon"
 version = "0.1.0"
-source = "git+https://github.com/megaeth-labs/salt.git?rev=00fcc9f6fb9337074920c1e167a7472ebcd8328c#00fcc9f6fb9337074920c1e167a7472ebcd8328c"
+source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.1.1#28f19b527699023c9243aea9737937724527f51e"
 dependencies = [
  "ark-ec 0.5.0 (git+https://github.com/megaeth-labs/algebra.git?rev=80ca69c37f79d5d00750edc1602af81b5f456695)",
  "ark-ed-on-bls12-381-bandersnatch",
@@ -2915,7 +2915,7 @@ dependencies = [
 [[package]]
 name = "ipa-multipoint"
 version = "0.1.0"
-source = "git+https://github.com/megaeth-labs/salt.git?rev=00fcc9f6fb9337074920c1e167a7472ebcd8328c#00fcc9f6fb9337074920c1e167a7472ebcd8328c"
+source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.1.1#28f19b527699023c9243aea9737937724527f51e"
 dependencies = [
  "banderwagon",
  "hashbrown 0.16.1",
@@ -4980,8 +4980,8 @@ dependencies = [
 
 [[package]]
 name = "salt"
-version = "1.1.0"
-source = "git+https://github.com/megaeth-labs/salt.git?rev=00fcc9f6fb9337074920c1e167a7472ebcd8328c#00fcc9f6fb9337074920c1e167a7472ebcd8328c"
+version = "1.1.1"
+source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.1.1#28f19b527699023c9243aea9737937724527f51e"
 dependencies = [
  "auto_impl",
  "banderwagon",
@@ -5002,7 +5002,7 @@ dependencies = [
 [[package]]
 name = "salt-macros"
 version = "0.1.0"
-source = "git+https://github.com/megaeth-labs/salt.git?rev=00fcc9f6fb9337074920c1e167a7472ebcd8328c#00fcc9f6fb9337074920c1e167a7472ebcd8328c"
+source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.1.1#28f19b527699023c9243aea9737937724527f51e"
 dependencies = [
  "rayon",
 ]

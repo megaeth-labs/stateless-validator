@@ -42,7 +42,7 @@ alloy-trie = { version = "0.9.4", default-features = false }
 
 # mega
 mega-evm = { git = "https://github.com/megaeth-labs/mega-evm.git", tag = "v1.7.4", default-features = false }
-salt = { git = "https://github.com/megaeth-labs/salt.git", rev = "00fcc9f6fb9337074920c1e167a7472ebcd8328c", default-features = false }
+salt = { git = "https://github.com/megaeth-labs/salt.git", tag = "v1.1.1", default-features = false }
 
 # op
 # Every crate below is pinned to the same Optimism monorepo revision as the mega-evm
