@@ -1,6 +1,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use alloy_consensus::{Transaction as _, transaction::Recovered};
+use alloy_primitives::{Sealed, TxKind, b256};
+use alloy_rpc_types_eth::BlockTransactions;
 use jsonrpsee::{server::ServerHandle, types::ErrorObjectOwned};
+use op_alloy_consensus::{OpTxEnvelope, TxDeposit};
+use op_alloy_network::TransactionResponse;
+use stateless_core::chain_spec::ChainSpec;
 use stateless_test_utils::{
     fixtures::TestFixtures,
     mock_rpc::{consistent_header, serve},
@@ -23,6 +29,57 @@ pub(crate) fn noop_contract_cache() -> Arc<ContractCache> {
 }
 
 pub(crate) use crate::block_data_cache::test_support::{fixture_block_data, fixture_parts};
+
+/// A captured mainnet block and the index of its successful keyless deployment.
+pub(crate) fn keyless_fixture() -> (ChainSpec, BlockData, usize) {
+    let fixtures = TestFixtures::mainnet_shared();
+    let block_hash = fixtures.block_numbers[&7_487_457];
+    let block = fixtures.blocks[&block_hash].clone();
+    let tx_hash = b256!("6e5db13e705447ed3c5d8bb8a875a3429a532e583abbfb1390b0ece26d17081e");
+    let tx_index = block
+        .transactions
+        .as_transactions()
+        .expect("full fixture transactions")
+        .iter()
+        .position(|tx| tx.inner.tx_hash() == tx_hash)
+        .expect("keyless deployment in fixture");
+
+    let witness = LightWitness::from(&fixtures.salt_witnesses[&block_hash]);
+    let data = BlockData::new(block, witness, fixtures.contracts.clone());
+    let chain_spec = ChainSpec::from_genesis(fixtures.load_genesis().expect("fixture genesis"));
+    (chain_spec, data, tx_index)
+}
+
+/// [`keyless_fixture`]'s block reduced to `copies` of its deployment, as deposits so they carry no
+/// nonce to advance. The first one deploys. The others find the address occupied and are turned
+/// down before their constructor starts.
+pub(crate) fn keyless_deployments(copies: u8) -> (ChainSpec, BlockData) {
+    let (chain_spec, mut data, tx_index) = keyless_fixture();
+    let BlockTransactions::Full(txs) = &mut data.block.transactions else {
+        panic!("full fixture transactions");
+    };
+    let captured = txs.swap_remove(tx_index);
+    let sender = captured.inner.inner.signer();
+    let deposit = |copy| {
+        let hash = B256::with_last_byte(copy);
+        let deposit = TxDeposit {
+            source_hash: hash,
+            from: sender,
+            to: TxKind::Call(captured.inner.to().expect("a call to KeylessDeploy")),
+            gas_limit: captured.inner.gas_limit(),
+            input: captured.inner.input().clone(),
+            ..Default::default()
+        };
+        let mut tx = captured.clone();
+        tx.inner.inner = Recovered::new_unchecked(
+            OpTxEnvelope::Deposit(Sealed::new_unchecked(deposit, hash)),
+            sender,
+        );
+        tx
+    };
+    *txs = (0..copies).map(deposit).collect();
+    (chain_spec, data)
+}
 
 /// The first paired synthetic block — the one [`fixture_block_data`] uses — as
 /// `(number, hash, wire response, light witness)`, encoded with the production wire

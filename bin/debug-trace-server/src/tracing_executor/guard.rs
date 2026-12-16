@@ -1,8 +1,12 @@
 //! Per-request execution bounds ([`GuardInspector`]) and dedicated blocking worker pool
 //! ([`TracePool`]) for EVM tracing.
 
+mod sandbox;
+
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -10,10 +14,12 @@ use std::{
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_rpc_types_trace::geth::GethDefaultTracingOptions;
 use eyre::Result;
+use mega_evm::{ExternalEnvFactory, MegaContext};
 use revm::{
     Inspector, JournalEntry,
     bytecode::opcode,
     context_interface::ContextTr,
+    database::State,
     handler::FrameResult,
     inspector::JournalExt,
     interpreter::{
@@ -23,9 +29,15 @@ use revm::{
     },
     primitives::Log,
 };
+use revm_inspectors::tracing::{FourByteInspector, TracingInspector};
+use stateless_core::{
+    evm_database::WitnessExternalEnv,
+    executor::{BlockExecutionEnv, EnvExecutor, ValidationError},
+};
 use tokio::sync::{Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use self::sandbox::SandboxGuard;
 use super::TraceError;
 
 pub const DEFAULT_TRACE_TIMEOUT_SECS: u64 = 60;
@@ -285,10 +297,23 @@ impl StructLogBudget {
     }
 }
 
-/// Wraps any [`revm::Inspector`] to enforce per-tx frame/log caps and per-request struct-log,
-/// deadline, and cancellation bounds.
-pub(super) struct GuardInspector<I> {
-    inner: I,
+/// What the bounds decide about a frame or log that is about to happen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    /// The trace is aborted: halt or skip it.
+    Refuse,
+    /// Let it run without recording it.
+    Unrecorded,
+    /// Let it run and record it.
+    Record,
+}
+
+/// The bounds of one trace request: its limits, what it has used of them, and its first abort.
+///
+/// A [`GuardInspector`] and its [`SandboxGuard`] hold the same instance, so the outer execution and
+/// a keyless sandbox nested in it draw on one set of budgets, and an abort raised by either stops
+/// both. The `enter_*` and `admit` decisions say whether the caller's recorder sees the event.
+struct TraceBounds {
     ctx: TraceExecutionContext,
     active: bool,
     steps: u64,
@@ -298,71 +323,18 @@ pub(super) struct GuardInspector<I> {
     abort: Option<TraceAbort>,
 }
 
-impl<I> GuardInspector<I> {
-    pub(super) fn new(
-        inner: I,
-        ctx: TraceExecutionContext,
-        struct_log_opts: Option<GethDefaultTracingOptions>,
-        active: bool,
-    ) -> Self {
-        let struct_log_budget =
-            struct_log_opts.map(|o| StructLogBudget::new(o, ctx.limits.max_struct_log_bytes));
-        Self {
-            inner,
-            ctx,
-            active,
-            steps: 0,
-            call_frames: 0,
-            logs: 0,
-            struct_log_budget,
-            abort: None,
-        }
-    }
-
-    pub(super) fn activate(&mut self) {
-        self.active = true;
-    }
-
-    /// Checks runtime bounds, runs `build` with shared access to the wrapped inspector and
-    /// bounds context, and re-checks runtime bounds before returning so an aborted or expired
-    /// trace never builds or returns `Ok`.
-    pub(super) fn build_with<T, E: From<TraceAbort>>(
-        &self,
-        build: impl FnOnce(&I, &TraceExecutionContext) -> Result<T, E>,
-    ) -> Result<T, E> {
-        if let Some(abort) = &self.abort {
-            return Err(abort.clone().into());
-        }
-        self.ctx.check_runtime()?;
-        let out = build(&self.inner, &self.ctx)?;
-        self.ctx.check_runtime()?;
-        Ok(out)
-    }
-
-    /// Checks runtime bounds, runs `build` with mutable access to the wrapped inspector and
-    /// bounds context, and re-checks runtime bounds before returning.
-    pub(super) fn build_with_mut<T, E: From<TraceAbort>>(
-        &mut self,
-        build: impl FnOnce(&mut I, &TraceExecutionContext) -> Result<T, E>,
-    ) -> Result<T, E> {
-        self.checkpoint()?;
-        let out = build(&mut self.inner, &self.ctx)?;
-        self.checkpoint()?;
-        Ok(out)
-    }
-
-    /// Replaces the inner inspector between transactions, resetting per-tx counters while carrying
-    /// the request-wide struct-log budget, deadline, and cancel token.
-    pub(super) fn replace_inner(&mut self, next: I) -> I {
+impl TraceBounds {
+    /// Resets the per-transaction counters, carrying the request-wide struct-log budget, deadline,
+    /// and cancel token.
+    fn reset_tx(&mut self) {
         self.call_frames = 0;
         self.logs = 0;
         if let Some(budget) = &mut self.struct_log_budget {
             budget.reset_tx();
         }
-        core::mem::replace(&mut self.inner, next)
     }
 
-    pub(super) fn checkpoint(&mut self) -> Result<(), TraceAbort> {
+    fn checkpoint(&mut self) -> Result<(), TraceAbort> {
         self.tripped();
         self.abort.clone().map_or(Ok(()), Err)
     }
@@ -398,50 +370,57 @@ impl<I> GuardInspector<I> {
             false
         }
     }
-}
 
-fn aborted_result() -> InterpreterResult {
-    InterpreterResult::new(InstructionResult::OutOfGas, Bytes::new(), Gas::new(0))
-}
-
-impl<CTX, I> Inspector<CTX> for GuardInspector<I>
-where
-    CTX: ContextTr<Journal: JournalExt>,
-    I: Inspector<CTX>,
-{
-    fn initialize_interp(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        if self.tripped() {
-            interp.halt(InstructionResult::OutOfGas);
+    fn admit(&mut self, is_log: bool) -> Admission {
+        if self.tripped() || (self.active && self.bump_cap(is_log)) {
+            Admission::Refuse
         } else if self.active {
-            self.inner.initialize_interp(interp, context);
+            Admission::Record
+        } else {
+            Admission::Unrecorded
         }
     }
 
-    fn step(&mut self, interp: &mut Interpreter, context: &mut CTX) {
+    fn enter_interp(&mut self, interp: &mut Interpreter) -> bool {
+        if self.tripped() {
+            interp.halt(InstructionResult::OutOfGas);
+            return false;
+        }
+        self.active
+    }
+
+    #[inline]
+    fn enter_step<CTX: ContextTr<Journal: JournalExt>>(
+        &mut self,
+        interp: &mut Interpreter,
+        context: &CTX,
+    ) -> bool {
         let check = self.steps & RUNTIME_CHECK_STEP_MASK == 0;
         self.steps = self.steps.wrapping_add(1);
         if self.abort.is_some() || (check && self.tripped()) {
             interp.halt(InstructionResult::OutOfGas);
-            return;
+            return false;
         }
         if !self.active {
-            return;
+            return false;
         }
         if let Some(budget) = &mut self.struct_log_budget &&
             let Err(abort) = budget.charge_step(interp, context)
         {
             self.abort = Some(abort);
             interp.halt(InstructionResult::OutOfGas);
-            return;
+            return false;
         }
-        self.inner.step(interp, context);
+        true
     }
 
-    fn step_end(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        if !self.forwarding() {
-            return;
-        }
-        self.inner.step_end(interp, context);
+    /// Charges what the step just recorded, once the recorder has seen its end.
+    #[inline]
+    fn leave_step<CTX: ContextTr<Journal: JournalExt>>(
+        &mut self,
+        interp: &mut Interpreter,
+        context: &CTX,
+    ) {
         if let Some(budget) = &mut self.struct_log_budget &&
             let Err(abort) = budget.charge_storage_access(context)
         {
@@ -450,58 +429,237 @@ where
         }
     }
 
+    fn enter_log(&mut self, interp: &mut Interpreter) -> bool {
+        let admission = self.admit(true);
+        if admission == Admission::Refuse {
+            interp.halt(InstructionResult::OutOfGas);
+        }
+        admission == Admission::Record
+    }
+}
+
+fn aborted_result() -> InterpreterResult {
+    InterpreterResult::new(InstructionResult::OutOfGas, Bytes::new(), Gas::new(0))
+}
+
+fn aborted_call(inputs: &CallInputs) -> CallOutcome {
+    CallOutcome::new(aborted_result(), inputs.return_memory_offset.clone())
+}
+
+fn aborted_create() -> CreateOutcome {
+    CreateOutcome::new(aborted_result(), None)
+}
+
+/// An inspector that may record into a [`TracingInspector`] arena, the place the frames of a
+/// keyless sandbox belong.
+pub(super) trait TraceRecorder {
+    /// The arena-backed recorder, if this inspector has one.
+    fn tracing_mut(&mut self) -> Option<&mut TracingInspector>;
+}
+
+impl TraceRecorder for TracingInspector {
+    fn tracing_mut(&mut self) -> Option<&mut TracingInspector> {
+        Some(self)
+    }
+}
+
+impl TraceRecorder for FourByteInspector {
+    fn tracing_mut(&mut self) -> Option<&mut TracingInspector> {
+        None
+    }
+}
+
+/// Wraps any [`revm::Inspector`] to enforce per-tx frame/log caps and per-request struct-log,
+/// deadline, and cancellation bounds, on the transaction and on the keyless sandbox it may run.
+///
+/// The sandbox is a separate EVM whose hooks never reach this inspector, so
+/// [`Self::start_executor`] attaches a [`SandboxGuard`] to it, and [`Self::finish_tx`] grafts the
+/// frames that one recorded into the wrapped inspector.
+pub(super) struct GuardInspector<I> {
+    inner: I,
+    bounds: Rc<RefCell<TraceBounds>>,
+    sandbox: Rc<RefCell<SandboxGuard>>,
+}
+
+impl<I: TraceRecorder> GuardInspector<I> {
+    pub(super) fn new(
+        mut inner: I,
+        ctx: TraceExecutionContext,
+        struct_log_opts: Option<GethDefaultTracingOptions>,
+        active: bool,
+    ) -> Self {
+        let struct_log_budget =
+            struct_log_opts.map(|o| StructLogBudget::new(o, ctx.limits.max_struct_log_bytes));
+        let bounds = Rc::new(RefCell::new(TraceBounds {
+            ctx,
+            active,
+            steps: 0,
+            call_frames: 0,
+            logs: 0,
+            struct_log_budget,
+            abort: None,
+        }));
+        let config = inner.tracing_mut().map(|tracing| *tracing.config());
+        let sandbox = Rc::new(RefCell::new(SandboxGuard::new(Rc::clone(&bounds), config)));
+        Self { inner, bounds, sandbox }
+    }
+
+    /// Starts a block executor over `state` with this inspector, and puts the keyless sandboxes its
+    /// transactions run under the same bounds.
+    pub(super) fn start_executor<'a, DB>(
+        self,
+        env: &BlockExecutionEnv<WitnessExternalEnv>,
+        state: &'a mut State<DB>,
+    ) -> Result<EnvExecutor<'a, DB, Self, WitnessExternalEnv>, ValidationError>
+    where
+        DB: alloy_evm::Database + 'a,
+        I: Inspector<
+                MegaContext<
+                    &'a mut State<DB>,
+                    <WitnessExternalEnv as ExternalEnvFactory>::EnvTypes,
+                >,
+            > + 'a,
+    {
+        let sandbox = Rc::clone(&self.sandbox);
+        let mut executor = env.start_executor_with_inspector(state, self)?;
+        executor.set_keyless_sandbox_hook(sandbox);
+        Ok(executor)
+    }
+
+    /// Ends the execution of a recorded transaction: surfaces the abort that stopped it, or grafts
+    /// the sandbox it ran under the outer call that started it.
+    ///
+    /// The graft pairs the two by that call's recorded inputs, so this runs before anything
+    /// rewrites them, such as `set_transaction_gas_limit`.
+    pub(super) fn finish_tx(&mut self) -> Result<(), TraceAbort> {
+        self.checkpoint()?;
+        if let Some(tracing) = self.inner.tracing_mut() {
+            self.sandbox.borrow_mut().splice_into(tracing);
+        }
+        Ok(())
+    }
+}
+
+impl<I> GuardInspector<I> {
+    pub(super) fn activate(&mut self) {
+        self.bounds.borrow_mut().active = true;
+    }
+
+    /// Checks runtime bounds, runs `build` with shared access to the wrapped inspector and
+    /// bounds context, and re-checks runtime bounds before returning so an aborted or expired
+    /// trace never builds or returns `Ok`.
+    pub(super) fn build_with<T, E: From<TraceAbort>>(
+        &self,
+        build: impl FnOnce(&I, &TraceExecutionContext) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.checkpoint()?;
+        let out = build(&self.inner, &self.bounds.borrow().ctx)?;
+        self.checkpoint()?;
+        Ok(out)
+    }
+
+    /// Checks runtime bounds, runs `build` with mutable access to the wrapped inspector and
+    /// bounds context, and re-checks runtime bounds before returning.
+    pub(super) fn build_with_mut<T, E: From<TraceAbort>>(
+        &mut self,
+        build: impl FnOnce(&mut I, &TraceExecutionContext) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.checkpoint()?;
+        let out = build(&mut self.inner, &self.bounds.borrow().ctx)?;
+        self.checkpoint()?;
+        Ok(out)
+    }
+
+    /// Replaces the inner inspector between transactions, resetting per-tx counters while carrying
+    /// the request-wide struct-log budget, deadline, and cancel token.
+    pub(super) fn replace_inner(&mut self, next: I) -> I {
+        self.bounds.borrow_mut().reset_tx();
+        core::mem::replace(&mut self.inner, next)
+    }
+
+    pub(super) fn checkpoint(&self) -> Result<(), TraceAbort> {
+        self.bounds.borrow_mut().checkpoint()
+    }
+}
+
+impl<CTX, I> Inspector<CTX> for GuardInspector<I>
+where
+    CTX: ContextTr<Journal: JournalExt>,
+    I: Inspector<CTX>,
+{
+    fn initialize_interp(&mut self, interp: &mut Interpreter, context: &mut CTX) {
+        if self.bounds.borrow_mut().enter_interp(interp) {
+            self.inner.initialize_interp(interp, context);
+        }
+    }
+
+    fn step(&mut self, interp: &mut Interpreter, context: &mut CTX) {
+        if self.bounds.borrow_mut().enter_step(interp, context) {
+            self.inner.step(interp, context);
+        }
+    }
+
+    fn step_end(&mut self, interp: &mut Interpreter, context: &mut CTX) {
+        if self.bounds.borrow().forwarding() {
+            self.inner.step_end(interp, context);
+            self.bounds.borrow_mut().leave_step(interp, context);
+        }
+    }
+
     fn log(&mut self, context: &mut CTX, log: Log) {
-        if !self.tripped() && self.active && !self.bump_cap(true) {
+        if self.bounds.borrow_mut().admit(true) == Admission::Record {
             self.inner.log(context, log);
         }
     }
 
     fn log_full(&mut self, interp: &mut Interpreter, context: &mut CTX, log: Log) {
-        if self.tripped() || (self.active && self.bump_cap(true)) {
-            interp.halt(InstructionResult::OutOfGas);
-        } else if self.active {
+        if self.bounds.borrow_mut().enter_log(interp) {
             self.inner.log_full(interp, context, log);
         }
     }
 
     fn frame_start(&mut self, ctx: &mut CTX, input: &mut FrameInput) -> Option<FrameResult> {
-        self.forwarding().then(|| self.inner.frame_start(ctx, input)).flatten()
+        self.bounds.borrow().forwarding().then(|| self.inner.frame_start(ctx, input)).flatten()
     }
 
     fn frame_end(&mut self, ctx: &mut CTX, input: &FrameInput, result: &mut FrameResult) {
-        if self.forwarding() {
+        if self.bounds.borrow().forwarding() {
             self.inner.frame_end(ctx, input, result);
         }
     }
 
     fn call(&mut self, ctx: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
-        if self.tripped() || (self.active && self.bump_cap(false)) {
-            return Some(CallOutcome::new(aborted_result(), inputs.return_memory_offset.clone()));
+        let admission = self.bounds.borrow_mut().admit(false);
+        match admission {
+            Admission::Refuse => Some(aborted_call(inputs)),
+            Admission::Unrecorded => None,
+            Admission::Record => self.inner.call(ctx, inputs),
         }
-        self.active.then(|| self.inner.call(ctx, inputs)).flatten()
     }
 
     fn call_end(&mut self, ctx: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
-        if self.forwarding() {
+        if self.bounds.borrow().forwarding() {
             self.inner.call_end(ctx, inputs, outcome);
         }
     }
 
     fn create(&mut self, ctx: &mut CTX, inputs: &mut CreateInputs) -> Option<CreateOutcome> {
-        if self.tripped() || (self.active && self.bump_cap(false)) {
-            return Some(CreateOutcome::new(aborted_result(), None));
+        let admission = self.bounds.borrow_mut().admit(false);
+        match admission {
+            Admission::Refuse => Some(aborted_create()),
+            Admission::Unrecorded => None,
+            Admission::Record => self.inner.create(ctx, inputs),
         }
-        self.active.then(|| self.inner.create(ctx, inputs)).flatten()
     }
 
     fn create_end(&mut self, ctx: &mut CTX, inputs: &CreateInputs, outcome: &mut CreateOutcome) {
-        if self.forwarding() {
+        if self.bounds.borrow().forwarding() {
             self.inner.create_end(ctx, inputs, outcome);
         }
     }
 
     fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
-        if self.forwarding() {
+        if self.bounds.borrow().forwarding() {
             self.inner.selfdestruct(contract, target, value);
         }
     }
