@@ -4,7 +4,7 @@
 mod sandbox;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, OnceCell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
     sync::Arc,
@@ -313,131 +313,137 @@ enum Admission {
 /// A [`GuardInspector`] and its [`SandboxGuard`] hold the same instance, so the outer execution and
 /// a keyless sandbox nested in it draw on one set of budgets, and an abort raised by either stops
 /// both. The `enter_*` and `admit` decisions say whether the caller's recorder sees the event.
+///
+/// Every opcode consults the bounds, so each field carries its own interior mutability and only the
+/// struct-log budget, which prices a step anyway, pays for a [`RefCell`] borrow.
 struct TraceBounds {
     ctx: TraceExecutionContext,
-    active: bool,
-    steps: u64,
-    call_frames: u64,
-    logs: u64,
-    struct_log_budget: Option<StructLogBudget>,
-    abort: Option<TraceAbort>,
+    active: Cell<bool>,
+    steps: Cell<u64>,
+    call_frames: Cell<u64>,
+    logs: Cell<u64>,
+    struct_log_budget: Option<RefCell<StructLogBudget>>,
+    abort: OnceCell<TraceAbort>,
 }
 
 impl TraceBounds {
     /// Resets the per-transaction counters, carrying the request-wide struct-log budget, deadline,
     /// and cancel token.
-    fn reset_tx(&mut self) {
-        self.call_frames = 0;
-        self.logs = 0;
-        if let Some(budget) = &mut self.struct_log_budget {
-            budget.reset_tx();
+    fn reset_tx(&self) {
+        self.call_frames.set(0);
+        self.logs.set(0);
+        if let Some(budget) = &self.struct_log_budget {
+            budget.borrow_mut().reset_tx();
         }
     }
 
-    fn checkpoint(&mut self) -> Result<(), TraceAbort> {
-        self.tripped();
-        self.abort.clone().map_or(Ok(()), Err)
+    /// Ends the trace with `reason`, unless an earlier abort already has.
+    fn abort_with(&self, reason: TraceAbort) {
+        let _ = self.abort.set(reason);
     }
 
     #[inline]
-    fn tripped(&mut self) -> bool {
-        if self.abort.is_none() &&
+    fn aborted(&self) -> bool {
+        self.abort.get().is_some()
+    }
+
+    fn checkpoint(&self) -> Result<(), TraceAbort> {
+        self.tripped();
+        self.abort.get().cloned().map_or(Ok(()), Err)
+    }
+
+    #[inline]
+    fn tripped(&self) -> bool {
+        if !self.aborted() &&
             let Err(reason) = self.ctx.check_runtime()
         {
-            self.abort = Some(reason);
+            self.abort_with(reason);
         }
-        self.abort.is_some()
+        self.aborted()
     }
 
     #[inline]
     fn forwarding(&self) -> bool {
-        self.active && self.abort.is_none()
+        self.active.get() && !self.aborted()
     }
 
-    fn bump_cap(&mut self, is_log: bool) -> bool {
+    fn bump_cap(&self, is_log: bool) -> bool {
         let (counter, limit, abort) = if is_log {
             let l = self.ctx.limits.max_logs;
-            (&mut self.logs, l, TraceAbort::LogLimit { limit: l })
+            (&self.logs, l, TraceAbort::LogLimit { limit: l })
         } else {
             let l = self.ctx.limits.max_call_frames;
-            (&mut self.call_frames, l, TraceAbort::CallFrameLimit { limit: l })
+            (&self.call_frames, l, TraceAbort::CallFrameLimit { limit: l })
         };
-        *counter += 1;
-        if *counter > limit {
-            self.abort = Some(abort);
+        counter.set(counter.get() + 1);
+        if counter.get() > limit {
+            self.abort_with(abort);
             true
         } else {
             false
         }
     }
 
-    fn admit(&mut self, is_log: bool) -> Admission {
-        if self.tripped() || (self.active && self.bump_cap(is_log)) {
+    fn admit(&self, is_log: bool) -> Admission {
+        if self.tripped() || (self.active.get() && self.bump_cap(is_log)) {
             Admission::Refuse
-        } else if self.active {
+        } else if self.active.get() {
             Admission::Record
         } else {
             Admission::Unrecorded
         }
     }
 
-    fn enter_interp(&mut self, interp: &mut Interpreter) -> bool {
+    fn enter_interp(&self, interp: &mut Interpreter) -> bool {
         if self.tripped() {
             interp.halt(InstructionResult::OutOfGas);
             return false;
         }
-        self.active
+        self.active.get()
     }
 
     #[inline]
     fn enter_step<CTX: ContextTr<Journal: JournalExt>>(
-        &mut self,
+        &self,
         interp: &mut Interpreter,
         context: &CTX,
     ) -> bool {
-        let check = self.steps & RUNTIME_CHECK_STEP_MASK == 0;
-        self.steps = self.steps.wrapping_add(1);
-        if self.abort.is_some() || (check && self.tripped()) {
+        let steps = self.steps.get();
+        self.steps.set(steps.wrapping_add(1));
+        let check = steps & RUNTIME_CHECK_STEP_MASK == 0;
+        if self.aborted() || (check && self.tripped()) {
             interp.halt(InstructionResult::OutOfGas);
             return false;
         }
-        if !self.active {
+        if !self.active.get() {
             return false;
         }
-        if let Some(budget) = &mut self.struct_log_budget &&
-            let Err(abort) = budget.charge_step(interp, context)
+        if let Some(budget) = &self.struct_log_budget &&
+            let Err(abort) = budget.borrow_mut().charge_step(interp, context)
         {
-            self.abort = Some(abort);
+            self.abort_with(abort);
             interp.halt(InstructionResult::OutOfGas);
             return false;
         }
         true
     }
 
-    /// Whether the recorder sees the end of a step, and whether [`Self::leave_step`] then has a
-    /// budget to charge. Answered together so that a step without a struct-log budget ends on a
-    /// single shared borrow of the bounds.
-    #[inline]
-    fn ending_step(&self) -> (bool, bool) {
-        (self.forwarding(), self.struct_log_budget.is_some())
-    }
-
     /// Charges what the step just recorded, once the recorder has seen its end.
     #[inline]
     fn leave_step<CTX: ContextTr<Journal: JournalExt>>(
-        &mut self,
+        &self,
         interp: &mut Interpreter,
         context: &CTX,
     ) {
-        if let Some(budget) = &mut self.struct_log_budget &&
-            let Err(abort) = budget.charge_storage_access(context)
+        if let Some(budget) = &self.struct_log_budget &&
+            let Err(abort) = budget.borrow_mut().charge_storage_access(context)
         {
-            self.abort = Some(abort);
+            self.abort_with(abort);
             interp.halt(InstructionResult::OutOfGas);
         }
     }
 
-    fn enter_log(&mut self, interp: &mut Interpreter) -> bool {
+    fn enter_log(&self, interp: &mut Interpreter) -> bool {
         let admission = self.admit(true);
         if admission == Admission::Refuse {
             interp.halt(InstructionResult::OutOfGas);
@@ -485,7 +491,7 @@ impl TraceRecorder for FourByteInspector {
 /// frames that one recorded into the wrapped inspector.
 pub(super) struct GuardInspector<I> {
     inner: I,
-    bounds: Rc<RefCell<TraceBounds>>,
+    bounds: Rc<TraceBounds>,
     sandbox: Rc<RefCell<SandboxGuard>>,
 }
 
@@ -496,17 +502,17 @@ impl<I: TraceRecorder> GuardInspector<I> {
         struct_log_opts: Option<GethDefaultTracingOptions>,
         active: bool,
     ) -> Self {
-        let struct_log_budget =
-            struct_log_opts.map(|o| StructLogBudget::new(o, ctx.limits.max_struct_log_bytes));
-        let bounds = Rc::new(RefCell::new(TraceBounds {
+        let struct_log_budget = struct_log_opts
+            .map(|o| RefCell::new(StructLogBudget::new(o, ctx.limits.max_struct_log_bytes)));
+        let bounds = Rc::new(TraceBounds {
             ctx,
-            active,
-            steps: 0,
-            call_frames: 0,
-            logs: 0,
+            active: Cell::new(active),
+            steps: Cell::new(0),
+            call_frames: Cell::new(0),
+            logs: Cell::new(0),
             struct_log_budget,
-            abort: None,
-        }));
+            abort: OnceCell::new(),
+        });
         let config = inner.tracing_mut().map(|tracing| *tracing.config());
         let sandbox = Rc::new(RefCell::new(SandboxGuard::new(Rc::clone(&bounds), config)));
         Self { inner, bounds, sandbox }
@@ -550,7 +556,7 @@ impl<I: TraceRecorder> GuardInspector<I> {
 
 impl<I> GuardInspector<I> {
     pub(super) fn activate(&mut self) {
-        self.bounds.borrow_mut().active = true;
+        self.bounds.active.set(true);
     }
 
     /// Checks runtime bounds, runs `build` with shared access to the wrapped inspector and
@@ -561,7 +567,7 @@ impl<I> GuardInspector<I> {
         build: impl FnOnce(&I, &TraceExecutionContext) -> Result<T, E>,
     ) -> Result<T, E> {
         self.checkpoint()?;
-        let out = build(&self.inner, &self.bounds.borrow().ctx)?;
+        let out = build(&self.inner, &self.bounds.ctx)?;
         self.checkpoint()?;
         Ok(out)
     }
@@ -573,7 +579,7 @@ impl<I> GuardInspector<I> {
         build: impl FnOnce(&mut I, &TraceExecutionContext) -> Result<T, E>,
     ) -> Result<T, E> {
         self.checkpoint()?;
-        let out = build(&mut self.inner, &self.bounds.borrow().ctx)?;
+        let out = build(&mut self.inner, &self.bounds.ctx)?;
         self.checkpoint()?;
         Ok(out)
     }
@@ -581,12 +587,12 @@ impl<I> GuardInspector<I> {
     /// Replaces the inner inspector between transactions, resetting per-tx counters while carrying
     /// the request-wide struct-log budget, deadline, and cancel token.
     pub(super) fn replace_inner(&mut self, next: I) -> I {
-        self.bounds.borrow_mut().reset_tx();
+        self.bounds.reset_tx();
         core::mem::replace(&mut self.inner, next)
     }
 
     pub(super) fn checkpoint(&self) -> Result<(), TraceAbort> {
-        self.bounds.borrow_mut().checkpoint()
+        self.bounds.checkpoint()
     }
 }
 
@@ -596,51 +602,48 @@ where
     I: Inspector<CTX>,
 {
     fn initialize_interp(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        if self.bounds.borrow_mut().enter_interp(interp) {
+        if self.bounds.enter_interp(interp) {
             self.inner.initialize_interp(interp, context);
         }
     }
 
     fn step(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        if self.bounds.borrow_mut().enter_step(interp, context) {
+        if self.bounds.enter_step(interp, context) {
             self.inner.step(interp, context);
         }
     }
 
     fn step_end(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        let (forwarding, budgeted) = self.bounds.borrow().ending_step();
-        if forwarding {
+        if self.bounds.forwarding() {
             self.inner.step_end(interp, context);
-            if budgeted {
-                self.bounds.borrow_mut().leave_step(interp, context);
-            }
+            self.bounds.leave_step(interp, context);
         }
     }
 
     fn log(&mut self, context: &mut CTX, log: Log) {
-        if self.bounds.borrow_mut().admit(true) == Admission::Record {
+        if self.bounds.admit(true) == Admission::Record {
             self.inner.log(context, log);
         }
     }
 
     fn log_full(&mut self, interp: &mut Interpreter, context: &mut CTX, log: Log) {
-        if self.bounds.borrow_mut().enter_log(interp) {
+        if self.bounds.enter_log(interp) {
             self.inner.log_full(interp, context, log);
         }
     }
 
     fn frame_start(&mut self, ctx: &mut CTX, input: &mut FrameInput) -> Option<FrameResult> {
-        self.bounds.borrow().forwarding().then(|| self.inner.frame_start(ctx, input)).flatten()
+        self.bounds.forwarding().then(|| self.inner.frame_start(ctx, input)).flatten()
     }
 
     fn frame_end(&mut self, ctx: &mut CTX, input: &FrameInput, result: &mut FrameResult) {
-        if self.bounds.borrow().forwarding() {
+        if self.bounds.forwarding() {
             self.inner.frame_end(ctx, input, result);
         }
     }
 
     fn call(&mut self, ctx: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
-        let admission = self.bounds.borrow_mut().admit(false);
+        let admission = self.bounds.admit(false);
         match admission {
             Admission::Refuse => Some(aborted_call(inputs)),
             Admission::Unrecorded => None,
@@ -649,13 +652,13 @@ where
     }
 
     fn call_end(&mut self, ctx: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
-        if self.bounds.borrow().forwarding() {
+        if self.bounds.forwarding() {
             self.inner.call_end(ctx, inputs, outcome);
         }
     }
 
     fn create(&mut self, ctx: &mut CTX, inputs: &mut CreateInputs) -> Option<CreateOutcome> {
-        let admission = self.bounds.borrow_mut().admit(false);
+        let admission = self.bounds.admit(false);
         match admission {
             Admission::Refuse => Some(aborted_create()),
             Admission::Unrecorded => None,
@@ -664,13 +667,13 @@ where
     }
 
     fn create_end(&mut self, ctx: &mut CTX, inputs: &CreateInputs, outcome: &mut CreateOutcome) {
-        if self.bounds.borrow().forwarding() {
+        if self.bounds.forwarding() {
             self.inner.create_end(ctx, inputs, outcome);
         }
     }
 
     fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
-        if self.bounds.borrow().forwarding() {
+        if self.bounds.forwarding() {
             self.inner.selfdestruct(contract, target, value);
         }
     }

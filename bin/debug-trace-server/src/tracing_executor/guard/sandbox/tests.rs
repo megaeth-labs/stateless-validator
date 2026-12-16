@@ -291,6 +291,35 @@ fn sandbox_frames_and_logs_count_toward_the_transaction_caps() {
     }
 }
 
+/// An abort raised in a sandbox or outside it stops the code that raised it at its next step, and
+/// keeps the other execution from starting.
+#[test]
+fn an_abort_stops_the_sandbox_and_the_outer_execution() {
+    let call = [PUSH0, PUSH0, PUSH0, PUSH0, PUSH0, PUSH0, PUSH0, CALL, POP];
+    let code = [call.repeat(2), read_balance(LATE_PROBE)].concat();
+    // Reached by the first inner call of a constructor and by the second of a plain contract.
+    let limits = TraceLimits { max_call_frames: 2, ..Default::default() };
+
+    for spec in SPECS {
+        for sandbox_first in [true, false] {
+            let mut evm = guarded_evm(spec, &code, limits, None, true);
+
+            for in_sandbox in [sandbox_first, !sandbox_first] {
+                let res = if in_sandbox {
+                    deploy(&mut evm, &code)
+                } else {
+                    run(&mut evm, CONTRACT, Vec::new())
+                };
+
+                let case = format!("{spec:?} sandbox_first={sandbox_first} in={in_sandbox}");
+                assert_eq!(res, Err(TraceAbort::CallFrameLimit { limit: 2 }), "{case}");
+                let reads = &evm.ctx.journaled_state.database.reads;
+                assert!(!reads.contains(&LATE_PROBE), "{case}: ran past the abort");
+            }
+        }
+    }
+}
+
 /// Struct logs of a sandbox and of the next transaction draw on one request-wide budget, at the
 /// same price: running the same code in both costs exactly twice what it costs alone.
 #[test]
@@ -314,7 +343,7 @@ fn sandbox_steps_spend_the_request_struct_log_budget() {
 
         let mut direct = evm(u64::MAX);
         assert_eq!(run(&mut direct, CONTRACT, Vec::new()), Ok(()), "{spec:?}");
-        let price = direct.inspector.bounds.borrow().struct_log_budget.as_ref().unwrap().used;
+        let price = direct.inspector.bounds.struct_log_budget.as_ref().unwrap().borrow().used;
 
         assert_eq!(deploy_then_run(2 * price), Ok(()), "{spec:?}");
         assert_eq!(deploy_then_run(2 * price - 1), exceeded(2 * price - 1), "{spec:?}");

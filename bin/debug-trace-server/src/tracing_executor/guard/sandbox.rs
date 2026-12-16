@@ -4,7 +4,7 @@
 //! intercepted call, so an inspector on the outer EVM sees that call and nothing beneath it.
 //! [`SandboxGuard`] is the hook mega-evm drives from inside the sandbox.
 
-use std::{cell::RefCell, rc::Rc};
+use std::rc::Rc;
 
 use alloy_primitives::{Address, U256};
 use mega_evm::{
@@ -26,17 +26,14 @@ use super::{Admission, TraceBounds, aborted_call, aborted_create};
 /// The sandbox counterpart of [`GuardInspector`](super::GuardInspector): enforces the same
 /// [`TraceBounds`] on every sandbox step, frame, and log, and records what they admit.
 pub(in crate::tracing_executor) struct SandboxGuard {
-    bounds: Rc<RefCell<TraceBounds>>,
+    bounds: Rc<TraceBounds>,
     /// Absent when the outer inspector has no arena to graft sandbox frames into.
     tracer: Option<SandboxTracer>,
 }
 
 impl SandboxGuard {
     /// `config` is the configuration of the arena the recording is grafted into.
-    pub(super) fn new(
-        bounds: Rc<RefCell<TraceBounds>>,
-        config: Option<TracingInspectorConfig>,
-    ) -> Self {
+    pub(super) fn new(bounds: Rc<TraceBounds>, config: Option<TracingInspectorConfig>) -> Self {
         Self { bounds, tracer: config.map(SandboxTracer::new) }
     }
 
@@ -49,7 +46,7 @@ impl SandboxGuard {
 
     /// The recorder, while the bounds let events through to it.
     fn forwarding(&mut self) -> Option<&mut SandboxTracer> {
-        if self.bounds.borrow().forwarding() { self.tracer.as_mut() } else { None }
+        if self.bounds.forwarding() { self.tracer.as_mut() } else { None }
     }
 }
 
@@ -59,7 +56,7 @@ impl<E: ExternalEnvTypes> SandboxInspector<E> for SandboxGuard {
         interp: &mut Interpreter,
         context: &mut MegaContext<SandboxDb<'_>, E>,
     ) {
-        if self.bounds.borrow_mut().enter_interp(interp) &&
+        if self.bounds.enter_interp(interp) &&
             let Some(tracer) = &mut self.tracer
         {
             tracer.initialize_interp(interp, context);
@@ -67,7 +64,7 @@ impl<E: ExternalEnvTypes> SandboxInspector<E> for SandboxGuard {
     }
 
     fn step(&mut self, interp: &mut Interpreter, context: &mut MegaContext<SandboxDb<'_>, E>) {
-        if self.bounds.borrow_mut().enter_step(interp, context) &&
+        if self.bounds.enter_step(interp, context) &&
             let Some(tracer) = &mut self.tracer
         {
             tracer.step(interp, context);
@@ -75,19 +72,16 @@ impl<E: ExternalEnvTypes> SandboxInspector<E> for SandboxGuard {
     }
 
     fn step_end(&mut self, interp: &mut Interpreter, context: &mut MegaContext<SandboxDb<'_>, E>) {
-        let (forwarding, budgeted) = self.bounds.borrow().ending_step();
-        if forwarding {
+        if self.bounds.forwarding() {
             if let Some(tracer) = &mut self.tracer {
                 tracer.step_end(interp, context);
             }
-            if budgeted {
-                self.bounds.borrow_mut().leave_step(interp, context);
-            }
+            self.bounds.leave_step(interp, context);
         }
     }
 
     fn log(&mut self, context: &mut MegaContext<SandboxDb<'_>, E>, log: Log) {
-        if self.bounds.borrow_mut().admit(true) == Admission::Record &&
+        if self.bounds.admit(true) == Admission::Record &&
             let Some(tracer) = &mut self.tracer
         {
             tracer.log(context, log);
@@ -100,7 +94,7 @@ impl<E: ExternalEnvTypes> SandboxInspector<E> for SandboxGuard {
         context: &mut MegaContext<SandboxDb<'_>, E>,
         log: Log,
     ) {
-        if self.bounds.borrow_mut().enter_log(interp) &&
+        if self.bounds.enter_log(interp) &&
             let Some(tracer) = &mut self.tracer
         {
             tracer.log_full(interp, context, log);
@@ -131,7 +125,7 @@ impl<E: ExternalEnvTypes> SandboxInspector<E> for SandboxGuard {
         context: &mut MegaContext<SandboxDb<'_>, E>,
         inputs: &mut CallInputs,
     ) -> Option<CallOutcome> {
-        let admission = self.bounds.borrow_mut().admit(false);
+        let admission = self.bounds.admit(false);
         match admission {
             Admission::Refuse => Some(aborted_call(inputs)),
             Admission::Unrecorded => None,
@@ -155,7 +149,7 @@ impl<E: ExternalEnvTypes> SandboxInspector<E> for SandboxGuard {
         context: &mut MegaContext<SandboxDb<'_>, E>,
         inputs: &mut CreateInputs,
     ) -> Option<CreateOutcome> {
-        let admission = self.bounds.borrow_mut().admit(false);
+        let admission = self.bounds.admit(false);
         match admission {
             Admission::Refuse => Some(aborted_create()),
             Admission::Unrecorded => None,
