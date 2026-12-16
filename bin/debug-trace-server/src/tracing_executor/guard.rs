@@ -314,8 +314,8 @@ enum Admission {
 /// a keyless sandbox nested in it draw on one set of budgets, and an abort raised by either stops
 /// both. The `enter_*` and `admit` decisions say whether the caller's recorder sees the event.
 ///
-/// Every opcode consults the bounds, so each field carries its own interior mutability and only the
-/// struct-log budget, which prices a step anyway, pays for a [`RefCell`] borrow.
+/// Each field carries its own interior mutability, so a step borrows a [`RefCell`] only when there
+/// is a struct-log budget to charge.
 struct TraceBounds {
     ctx: TraceExecutionContext,
     active: Cell<bool>,
@@ -402,7 +402,9 @@ impl TraceBounds {
         self.active.get()
     }
 
-    #[inline]
+    /// Runs on every opcode, from every guarded inspector and the sandbox. With that many callers
+    /// the compiler keeps it out of line unless forced, and the calls show in replay time.
+    #[inline(always)]
     fn enter_step<CTX: ContextTr<Journal: JournalExt>>(
         &self,
         interp: &mut Interpreter,
@@ -428,8 +430,9 @@ impl TraceBounds {
         true
     }
 
-    /// Charges what the step just recorded, once the recorder has seen its end.
-    #[inline]
+    /// Charges what the step just recorded, once the recorder has seen its end. Forced inline for
+    /// the same reason as [`Self::enter_step`].
+    #[inline(always)]
     fn leave_step<CTX: ContextTr<Journal: JournalExt>>(
         &self,
         interp: &mut Interpreter,
