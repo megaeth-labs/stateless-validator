@@ -212,22 +212,51 @@ impl Account {
     }
 }
 
+/// Returns whether `(key, value)` is a valid, variant-matched EVM state record:
+/// - Account key (20 B) with an EOA (40 B) or contract/delegated (72 B) account value (60 B or 92
+///   B)
+/// - Storage key (52 B) with a storage slot value (32 B) (84 B)
+///
+/// The total lengths `{60, 84, 92}` are pairwise distinct, so no valid SALT data entry committed
+/// under `blake3(key || value)` can be re-sliced across the key/value boundary into another valid
+/// pair.
+///
+/// # Cross-repo consensus/liveness invariant (`mega-reth`)
+///
+/// Because [`crate::executor::VerifiedWitness::verify`] enforces this whitelist on every occupied
+/// SALT data slot, every SALT data-bucket record written by `mega-reth` MUST conform to
+/// `{(20, 40), (20, 72), (52, 32)}`. If a future hardfork in `mega-reth` introduces any new data
+/// record layout, this predicate must be updated (hardfork-gated, while keeping total lengths
+/// pairwise distinct to prevent `kv_hash` re-slicing) **before** activation; otherwise validators
+/// will reject witnesses containing the new layout and halt.
+#[inline]
+pub(crate) const fn is_valid_plain_kv(key: &[u8], value: &[u8]) -> bool {
+    matches!(
+        (key.len(), value.len()),
+        (ACCOUNT_ADDRESS_LEN, EOA_ACCOUNT_LEN | CONTRACT_ACCOUNT_LEN) |
+            (STORAGE_SLOT_KEY_LEN, STORAGE_VALUE_LEN)
+    )
+}
+
 /// Returns an iterator over distinct contract code hashes referenced by the witness kvs.
 ///
-/// Yields each account's `codehash` (filtering out EOAs and [`KECCAK_EMPTY`]). The iterator
-/// may yield duplicates when the same codehash appears in multiple accounts — callers that
-/// need uniqueness should collect into a `HashSet` or sort-and-dedup.
+/// Yields each account's `codehash` (filtering out metadata buckets, EOAs, and
+/// [`KECCAK_EMPTY`]). The iterator may yield duplicates when the same codehash appears in
+/// multiple accounts — callers that need uniqueness should collect into a `HashSet` or
+/// sort-and-dedup.
 pub fn iter_code_hashes(
     kvs: &BTreeMap<SaltKey, Option<SaltValue>>,
 ) -> impl Iterator<Item = B256> + '_ {
-    kvs.values().filter_map(|salt_val| salt_val.as_ref()).filter_map(|val| {
-        match (PlainKey::decode(val.key()), PlainValue::decode(val.value())) {
+    kvs.iter()
+        .filter(|(key, _)| !key.is_in_meta_bucket())
+        .filter_map(|(_, salt_val)| salt_val.as_ref())
+        .filter(|val| val.data_len() <= salt::MAX_SALT_VALUE_BYTES)
+        .filter_map(|val| match (PlainKey::decode(val.key()), PlainValue::decode(val.value())) {
             (PlainKey::Account(_), PlainValue::Account(acc)) => {
                 acc.codehash.filter(|&codehash| codehash != KECCAK_EMPTY)
             }
             _ => None,
-        }
-    })
+        })
 }
 
 /// [`iter_code_hashes`], deduplicated and sorted for stable ordering — the
@@ -258,7 +287,12 @@ mod tests {
     }
 
     fn kvs(entries: Vec<Option<SaltValue>>) -> BTreeMap<SaltKey, Option<SaltValue>> {
-        entries.into_iter().enumerate().map(|(i, v)| (SaltKey::from((0u32, i as u64)), v)).collect()
+        let data_bucket = salt::constant::NUM_META_BUCKETS as u32;
+        entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (SaltKey::from((data_bucket, i as u64)), v))
+            .collect()
     }
 
     /// Both forms of each key encoding must produce one specific byte layout: the witness read
@@ -378,5 +412,50 @@ mod tests {
         ]);
         assert_eq!(iter_code_hashes(&map).collect::<Vec<_>>(), vec![hi, lo, hi]);
         assert_eq!(collect_code_hashes(&map), vec![lo, hi]);
+    }
+
+    #[test]
+    fn test_iter_code_hashes_skips_metadata_buckets() {
+        let ch = B256::from([0xDD; 32]);
+        let mut map = BTreeMap::new();
+        map.insert(SaltKey::from((0u32, 0u64)), Some(account_kv(1, Some(ch))));
+        assert!(collect_code_hashes(&map).is_empty());
+    }
+
+    #[test]
+    fn test_iter_code_hashes_skips_overrunning_salt_value() {
+        let ch = B256::from([0xEF; 32]);
+        let mut overrun = account_kv(1, Some(ch));
+        overrun.data[0] = salt::MAX_SALT_VALUE_BYTES as u8;
+        assert!(overrun.data_len() > salt::MAX_SALT_VALUE_BYTES);
+
+        let map = kvs(vec![Some(overrun), Some(account_kv(2, Some(ch)))]);
+        assert_eq!(iter_code_hashes(&map).collect::<Vec<_>>(), vec![ch]);
+    }
+
+    /// Valid `(PlainKey, PlainValue)` pairs match `decode` and cannot re-slice into each other.
+    #[test]
+    fn test_plain_kv_encoding_non_overlap() {
+        let buf = [0xAAu8; 96];
+        for key_len in 0..=94 {
+            for val_len in 0..=(94 - key_len) {
+                let (k, v) = (&buf[..key_len], &buf[..val_len]);
+                let decoded_valid = matches!(
+                    (PlainKey::decode(k), PlainValue::decode(v)),
+                    (PlainKey::Account(_), PlainValue::Account(_)) |
+                        (PlainKey::Storage(_, _), PlainValue::Storage(_))
+                );
+                assert_eq!(is_valid_plain_kv(k, v), decoded_valid, "({key_len}, {val_len})");
+            }
+        }
+        for (orig_k, orig_v) in [(20, 40), (20, 72), (52, 32)] {
+            let total = orig_k + orig_v;
+            for split in 0..=total {
+                assert_eq!(
+                    is_valid_plain_kv(&buf[..split], &buf[..total - split]),
+                    split == orig_k
+                );
+            }
+        }
     }
 }
