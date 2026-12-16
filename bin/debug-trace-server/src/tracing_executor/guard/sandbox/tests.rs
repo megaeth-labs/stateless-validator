@@ -7,7 +7,7 @@ use std::convert::Infallible;
 
 use alloy_consensus::{Signed, TxLegacy, transaction::RlpEcdsaEncodableTx};
 use alloy_primitives::{B256, Bytes, Signature, TxKind, address};
-use alloy_rpc_types_trace::geth::GethDefaultTracingOptions;
+use alloy_rpc_types_trace::geth::{CallConfig, CallLogFrame, GethDefaultTracingOptions};
 use mega_evm::{
     EmptyExternalEnv, IKeylessDeploy, KEYLESS_DEPLOY_ADDRESS, MegaEvm, MegaSpecId, MegaTransaction,
     MegaTransactionNew as _, alloy_sol_types::SolCall,
@@ -15,8 +15,8 @@ use mega_evm::{
 use revm::{
     Database,
     bytecode::opcode::{
-        BALANCE, CALL, DUP1, JUMPDEST, JUMPI, LOG0, POP, PUSH0, PUSH1, PUSH2, PUSH20, SLOAD,
-        SSTORE, STOP, SUB, SWAP1,
+        BALANCE, CALL, DUP1, GAS, JUMPDEST, JUMPI, LOG0, LOG1, POP, PUSH0, PUSH1, PUSH2, PUSH20,
+        SELFDESTRUCT, SLOAD, SSTORE, STOP, SUB, SWAP1,
     },
     context::TxEnv,
     database::{CacheDB, EmptyDB},
@@ -27,7 +27,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::tracing_executor::{
-    TraceAbort, TraceExecutionContext, TraceLimits, guard::GuardInspector,
+    TraceAbort, TraceExecutionContext, TraceLimits, builder::build_call_frame,
+    guard::GuardInspector,
 };
 
 const SPECS: [MegaSpecId; 5] =
@@ -39,6 +40,9 @@ const CONTRACT: Address = address!("0000000000000000000000000000000000200000");
 const CANCEL_PROBE: Address = address!("0000000000000000000000000000000000300000");
 /// Read only by code that keeps running after the cancellation.
 const LATE_PROBE: Address = address!("0000000000000000000000000000000000400000");
+const BENEFICIARY: Address = address!("0000000000000000000000000000000000500000");
+/// What every deployment sends to its constructor.
+const ENDOWMENT: U256 = U256::from_limbs([7, 0, 0, 0]);
 
 /// In-memory state that logs account reads and cancels the trace on [`CANCEL_PROBE`].
 #[derive(Debug)]
@@ -120,6 +124,7 @@ fn deploy(evm: &mut TestEvm, init_code: &[u8]) -> Result<(), TraceAbort> {
     let tx = TxLegacy {
         gas_limit: 50_000_000,
         to: TxKind::Create,
+        value: ENDOWMENT,
         input: Bytes::copy_from_slice(init_code),
         ..Default::default()
     };
@@ -174,6 +179,69 @@ fn sandbox_frames_are_grafted_under_the_intercepted_call() {
                 Ok::<_, TraceAbort>(())
             })
             .expect("a live trace");
+    }
+}
+
+/// A constructor's logs, the logs of what it calls, and its self-destruct are rendered where they
+/// happened.
+#[test]
+fn sandbox_logs_and_selfdestruct_are_rendered_in_place() {
+    let log = |topic| [PUSH1, topic, PUSH0, PUSH0, LOG1];
+    let logging_contract = [&log(2)[..], &[STOP]].concat();
+    let init_code = [
+        &log(1)[..],
+        &[PUSH0, PUSH0, PUSH0, PUSH0, PUSH0, PUSH20],
+        CONTRACT.as_slice(),
+        &[GAS, CALL, POP],
+        &log(3),
+        &[PUSH20],
+        BENEFICIARY.as_slice(),
+        &[SELFDESTRUCT],
+    ]
+    .concat();
+
+    for spec in SPECS {
+        let mut evm = guarded_evm(spec, &logging_contract, TraceLimits::default(), None, true);
+
+        deploy(&mut evm, &init_code).expect("within bounds");
+
+        let root = evm
+            .inspector
+            .build_with(|tracing, ctx| {
+                let opts = CallConfig { with_log: Some(true), ..Default::default() };
+                build_call_frame(tracing.traces().nodes(), opts, 0, ctx)
+            })
+            .expect("a live trace");
+        let [constructor] = &root.calls[..] else { panic!("{spec:?}: {root:?}") };
+        let [call, selfdestruct] = &constructor.calls[..] else { panic!("{spec:?}: {root:?}") };
+        let contract = constructor.from.create(0);
+        assert_eq!((&*constructor.typ, constructor.to), ("CREATE", Some(contract)), "{spec:?}");
+        assert_eq!((&*call.typ, call.to), ("CALL", Some(CONTRACT)), "{spec:?}");
+
+        assert_eq!(selfdestruct.typ, "SELFDESTRUCT", "{spec:?}");
+        assert_eq!(selfdestruct.from, contract, "{spec:?}");
+        assert_eq!(selfdestruct.to, Some(BENEFICIARY), "{spec:?}");
+        assert_eq!(selfdestruct.value, Some(ENDOWMENT), "{spec:?}");
+
+        // `position` counts the calls the frame made before the log. This constructor leaves no
+        // code behind, and before REX5 such a deployment keeps no logs, so none are rendered.
+        let logged = |address, topic, position, index| CallLogFrame {
+            address: Some(address),
+            topics: Some(vec![B256::with_last_byte(topic)]),
+            data: Some(Bytes::new()),
+            position: Some(position),
+            index: Some(index),
+        };
+        let (by_constructor, by_call) = if spec.is_enabled(MegaSpecId::REX5) {
+            (
+                vec![logged(contract, 1, 0, 0), logged(contract, 3, 1, 2)],
+                vec![logged(CONTRACT, 2, 0, 1)],
+            )
+        } else {
+            Default::default()
+        };
+        assert_eq!(constructor.logs, by_constructor, "{spec:?}");
+        assert_eq!(call.logs, by_call, "{spec:?}");
     }
 }
 
