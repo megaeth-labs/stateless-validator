@@ -193,9 +193,10 @@ pub struct CommandLineArgs {
     /// Replay exactly the block numbers in this file (one per line; blank lines and lines
     /// starting with `#` are skipped, so a candidate-pool file works as is), then exit.
     /// Each block is fetched and validated on its own: the canonical chain is never touched,
-    /// nothing is reported upstream, and the witness pre-state is not checked against the
-    /// parent block. A block that does not validate is recorded and the run goes on; the exit
-    /// status is non-zero if any did. Use a fresh `--data-dir`.
+    /// nothing is reported upstream, and blocks are not chained across heights in the local DB
+    /// (each witness's pre-state root is still anchored to its parent header's `state_root`).
+    /// A block that does not validate is recorded and the run goes on; the exit status is non-zero
+    /// if any did. Use a fresh `--data-dir`.
     /// Needs `--genesis-file`, which then always overrides any genesis stored in the data dir,
     /// so a stale one cannot silently validate blocks past a hardfork it does not know.
     #[clap(

@@ -737,7 +737,11 @@ impl VerifiedWitness {
 /// capacity must be at least `MIN_BUCKET_SIZE` (required by `mega-evm`).
 fn validate_metadata_capacities(salt_witness: &SaltWitness) -> Result<(), salt::ProofError> {
     for (&key, opt_val) in salt_witness.kvs.range(METADATA_KEYS_RANGE) {
-        let Some(val) = opt_val else { continue };
+        let Some(val) = opt_val else {
+            return Err(salt::ProofError::StateReadError {
+                reason: format!("missing metadata value at {key:?}"),
+            });
+        };
         let meta = BucketMeta::try_from(val)
             .map_err(|e| salt::ProofError::StateReadError { reason: e.to_string() })?;
         if meta.capacity < MIN_BUCKET_SIZE as u64 {
@@ -1656,6 +1660,22 @@ mod tests {
         assert!(matches!(
             VerifiedWitness::verify(dup_key),
             Err(ValidationError::WitnessVerificationFailed(ProofError::InvalidLookupTable { .. }))
+        ));
+    }
+
+    /// `validate_metadata_capacities` must fail closed if a metadata slot maps to `None` rather
+    /// than silently skipping it.
+    #[test]
+    fn validate_metadata_capacities_rejects_none_entry() {
+        let fx = TestFixtures::mainnet_shared();
+        let (_, hash) = *fx.paired_blocks().first().expect("paired mainnet fixtures");
+        let mut witness = fx.salt_witnesses[&hash].clone();
+        let meta_key = *witness.kvs.keys().find(|k| k.is_in_meta_bucket()).unwrap();
+        witness.kvs.insert(meta_key, None);
+
+        assert!(matches!(
+            validate_metadata_capacities(&witness),
+            Err(ProofError::StateReadError { reason }) if reason.contains("missing metadata value")
         ));
     }
 }
