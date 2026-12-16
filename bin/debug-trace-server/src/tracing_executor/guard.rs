@@ -414,6 +414,14 @@ impl TraceBounds {
         true
     }
 
+    /// Whether the recorder sees the end of a step, and whether [`Self::leave_step`] then has a
+    /// budget to charge. Answered together so that a step without a struct-log budget ends on a
+    /// single shared borrow of the bounds.
+    #[inline]
+    fn ending_step(&self) -> (bool, bool) {
+        (self.forwarding(), self.struct_log_budget.is_some())
+    }
+
     /// Charges what the step just recorded, once the recorder has seen its end.
     #[inline]
     fn leave_step<CTX: ContextTr<Journal: JournalExt>>(
@@ -600,9 +608,12 @@ where
     }
 
     fn step_end(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        if self.bounds.borrow().forwarding() {
+        let (forwarding, budgeted) = self.bounds.borrow().ending_step();
+        if forwarding {
             self.inner.step_end(interp, context);
-            self.bounds.borrow_mut().leave_step(interp, context);
+            if budgeted {
+                self.bounds.borrow_mut().leave_step(interp, context);
+            }
         }
     }
 

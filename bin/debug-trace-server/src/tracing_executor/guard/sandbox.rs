@@ -75,13 +75,15 @@ impl<E: ExternalEnvTypes> SandboxInspector<E> for SandboxGuard {
     }
 
     fn step_end(&mut self, interp: &mut Interpreter, context: &mut MegaContext<SandboxDb<'_>, E>) {
-        if !self.bounds.borrow().forwarding() {
-            return;
+        let (forwarding, budgeted) = self.bounds.borrow().ending_step();
+        if forwarding {
+            if let Some(tracer) = &mut self.tracer {
+                tracer.step_end(interp, context);
+            }
+            if budgeted {
+                self.bounds.borrow_mut().leave_step(interp, context);
+            }
         }
-        if let Some(tracer) = &mut self.tracer {
-            tracer.step_end(interp, context);
-        }
-        self.bounds.borrow_mut().leave_step(interp, context);
     }
 
     fn log(&mut self, context: &mut MegaContext<SandboxDb<'_>, E>, log: Log) {
