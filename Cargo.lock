@@ -3270,7 +3270,7 @@ dependencies = [
 [[package]]
 name = "mega-evm"
 version = "1.7.4"
-source = "git+https://github.com/megaeth-labs/mega-evm.git?tag=v1.7.4#cdcc66e4a29ba4655d37d79d22f1f23b4bda44c4"
+source = "git+https://github.com/megaeth-labs/mega-evm.git?rev=9292d09ea38b92a5ff1097de12d45b1fce6b944e#9292d09ea38b92a5ff1097de12d45b1fce6b944e"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -3290,6 +3290,7 @@ dependencies = [
  "op-alloy-flz",
  "op-revm",
  "revm",
+ "revm-inspectors",
  "serde",
  "thiserror 2.0.20",
  "tracing",
@@ -3298,7 +3299,7 @@ dependencies = [
 [[package]]
 name = "mega-system-contracts"
 version = "1.7.4"
-source = "git+https://github.com/megaeth-labs/mega-evm.git?tag=v1.7.4#cdcc66e4a29ba4655d37d79d22f1f23b4bda44c4"
+source = "git+https://github.com/megaeth-labs/mega-evm.git?rev=9292d09ea38b92a5ff1097de12d45b1fce6b944e#9292d09ea38b92a5ff1097de12d45b1fce6b944e"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
