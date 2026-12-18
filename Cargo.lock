@@ -3220,7 +3220,7 @@ dependencies = [
 [[package]]
 name = "mega-evm"
 version = "1.7.5"
-source = "git+https://github.com/megaeth-labs/mega-evm.git?rev=1d96e9e60894da03a6802711749032746646d899#1d96e9e60894da03a6802711749032746646d899"
+source = "git+https://github.com/megaeth-labs/mega-evm.git?rev=f7521f2a8505917819f6f8aae578cc8031ee4e35#f7521f2a8505917819f6f8aae578cc8031ee4e35"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -3246,7 +3246,7 @@ dependencies = [
 [[package]]
 name = "mega-executor"
 version = "1.7.5"
-source = "git+https://github.com/megaeth-labs/mega-evm.git?rev=1d96e9e60894da03a6802711749032746646d899#1d96e9e60894da03a6802711749032746646d899"
+source = "git+https://github.com/megaeth-labs/mega-evm.git?rev=f7521f2a8505917819f6f8aae578cc8031ee4e35#f7521f2a8505917819f6f8aae578cc8031ee4e35"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -3271,7 +3271,7 @@ dependencies = [
 [[package]]
 name = "mega-hardforks"
 version = "1.7.5"
-source = "git+https://github.com/megaeth-labs/mega-evm.git?rev=1d96e9e60894da03a6802711749032746646d899#1d96e9e60894da03a6802711749032746646d899"
+source = "git+https://github.com/megaeth-labs/mega-evm.git?rev=f7521f2a8505917819f6f8aae578cc8031ee4e35#f7521f2a8505917819f6f8aae578cc8031ee4e35"
 dependencies = [
  "alloy-hardforks",
  "alloy-op-hardforks",
@@ -3284,7 +3284,7 @@ dependencies = [
 [[package]]
 name = "mega-system-contracts"
 version = "1.7.5"
-source = "git+https://github.com/megaeth-labs/mega-evm.git?rev=1d96e9e60894da03a6802711749032746646d899#1d96e9e60894da03a6802711749032746646d899"
+source = "git+https://github.com/megaeth-labs/mega-evm.git?rev=f7521f2a8505917819f6f8aae578cc8031ee4e35#f7521f2a8505917819f6f8aae578cc8031ee4e35"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
