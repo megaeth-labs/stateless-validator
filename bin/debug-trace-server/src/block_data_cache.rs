@@ -211,6 +211,11 @@ impl BlockDataCache {
         result
     }
 
+    /// Returns the cached block's height without mutating hit/miss accounting.
+    pub fn peek_block_number(&self, hash: &B256) -> Option<u64> {
+        self.cache.peek(hash).map(|(_, data)| data.block.header.number)
+    }
+
     /// Inserts resolved block data, weighing it once, and refreshes the size gauges.
     /// An insert the cache did not retain — the entry outweighs a shard's budget, or was
     /// evicted on arrival — is counted and logged, since it is otherwise indistinguishable

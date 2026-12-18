@@ -165,14 +165,15 @@ pub enum ErrorReason {
     DeadlineBlock,
     /// Deterministically absent: unknown transaction, or a transaction still pending.
     NotFound,
-    /// Rejected at the boundary before any fetch — currently a type-malformed `tracerConfig`.
+    /// Rejected at the boundary before any fetch (malformed `tracerConfig`, invalid `timeout`,
+    /// or unsupported tracer).
     InvalidParams,
     /// The tracer ran and failed, or its output could not be serialized.
     TraceFailed,
     /// Per-request trace execution exceeded its configured wall-clock timeout.
     TraceTimeout,
-    /// Trace execution exceeded a configured resource limit (call frames, logs, or struct-log
-    /// bytes).
+    /// Trace execution exceeded a configured resource limit (call frames, logs, struct-log
+    /// bytes, or response size).
     TraceLimitExceeded,
     /// Transport decode, DB, or another internal fault.
     Internal,

@@ -1053,14 +1053,13 @@ fn block_tag_and_id_variants() {
 }
 
 /// Error-message + hash-display formatting used in log and RPC error strings.
-/// Collapses `test_pending_tag_error_message`, `test_eyre_error_creation`, and
-/// `test_contract_hash_display`.
 #[test]
 fn error_and_hash_formatting() {
-    let pending = DataProviderError::UnsupportedBlockTag(BlockNumberOrTag::Pending).to_string();
-    assert!(pending.contains("pending") && pending.contains("not supported"));
-
     let hash = B256::ZERO;
+    let non_canonical =
+        DataProviderError::NonCanonicalBlock { block_hash: hash, block_number: 42 }.to_string();
+    assert!(non_canonical.contains("not canonical") && non_canonical.contains("42"));
+
     let err = eyre::eyre!("Failed to fetch contract code {}: test error", hash).to_string();
     assert!(err.contains("Failed to fetch contract code") && err.contains("test error"));
 
@@ -1098,7 +1097,7 @@ async fn get_block_data_surfaces_timeout_when_upstream_hangs() {
     assert!(elapsed < Duration::from_secs(5), "timeout must fire quickly; elapsed: {elapsed:?}");
 }
 
-/// Tag-resolution branches (`Latest`/`Finalized`/`Safe`) must be bounded by the
+/// Tag-resolution branches (`Latest`/`Pending`/`Finalized`/`Safe`) must be bounded by the
 /// caller's deadline rather than retrying a stuck upstream forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resolve_block_number_surfaces_timeout_when_upstream_hangs() {
@@ -1109,7 +1108,12 @@ async fn resolve_block_number_surfaces_timeout_when_upstream_hangs() {
 
     let provider = provider_at(&url, None);
 
-    for tag in [BlockNumberOrTag::Latest, BlockNumberOrTag::Finalized, BlockNumberOrTag::Safe] {
+    for tag in [
+        BlockNumberOrTag::Latest,
+        BlockNumberOrTag::Pending,
+        BlockNumberOrTag::Finalized,
+        BlockNumberOrTag::Safe,
+    ] {
         let start = std::time::Instant::now();
         let deadline = Instant::now() + Duration::from_millis(300);
         let result = provider.resolve_block_number(tag, deadline).await;
@@ -1132,10 +1136,16 @@ async fn resolve_block_number_surfaces_timeout_when_upstream_hangs() {
 
 /// Upstream tags resolve in one `eth_getHeaderByNumber` — no separate
 /// `eth_blockNumber` — returning that header's hash and feeding the tip hint;
-/// numeric/`Earliest` stay local and return no binding.
+/// `Pending` forwards `"latest"` upstream, while numeric/`Earliest` stay local
+/// and return no binding.
 #[tokio::test]
 async fn tag_resolution_binds_hash_in_its_single_round_trip() {
-    let tags = [BlockNumberOrTag::Latest, BlockNumberOrTag::Finalized, BlockNumberOrTag::Safe];
+    let tags = [
+        BlockNumberOrTag::Latest,
+        BlockNumberOrTag::Pending,
+        BlockNumberOrTag::Finalized,
+        BlockNumberOrTag::Safe,
+    ];
     let (_handle, url, hits) = start_mock_rpc(200).await;
     let provider = provider_at(&url, None);
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1155,7 +1165,7 @@ async fn tag_resolution_binds_hash_in_its_single_round_trip() {
     assert_eq!(hits.header_by_number.load(Ordering::Relaxed), tags.len(), "numeric = local");
 }
 
-/// Only `finalized`-tag resolutions feed the canonical-hash memo; `latest`/`safe`
+/// Only `finalized`-tag resolutions feed the canonical-hash memo; `latest`/`pending`/`safe`
 /// must not. Pinned by stopping the upstream: a numeric resolution at that height
 /// then serves from the memo or fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1165,7 +1175,7 @@ async fn only_finalized_tag_resolutions_feed_the_memo() {
     let fed = provider_at(&url, None);
     let deadline = Instant::now() + Duration::from_secs(2);
 
-    for tag in [BlockNumberOrTag::Latest, BlockNumberOrTag::Safe] {
+    for tag in [BlockNumberOrTag::Latest, BlockNumberOrTag::Pending, BlockNumberOrTag::Safe] {
         unfed.resolve_block_number(tag, deadline).await.unwrap();
     }
     let bound = fed.resolve_block_number(BlockNumberOrTag::Finalized, deadline).await.unwrap();
@@ -1181,8 +1191,74 @@ async fn only_finalized_tag_resolutions_feed_the_memo() {
     let deadline = Instant::now() + Duration::from_millis(300);
     assert!(
         unfed.resolve_canonical_hash(200, deadline).await.is_err(),
-        "latest/safe resolutions must not memoize"
+        "latest/pending/safe resolutions must not memoize"
     );
+}
+
+/// `verify_canonical_hash` checks canonicality against the height's canonical hash without
+/// mutating `BlockDataCache` hit/miss stats, returning `NonCanonicalBlock` for an orphan hash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_canonical_hash_checks_canonicality_and_preserves_cache_stats() {
+    let tip = 200;
+    let canonical_header = consistent_header(tip);
+    let mut orphan_header = canonical_header.clone();
+    orphan_header.inner.extra_data = alloy_primitives::Bytes::from_static(b"orphan");
+    let orphan_hash = orphan_header.hash_slow();
+    orphan_header.hash = orphan_hash;
+
+    let (srv, url) = stateless_test_utils::mock_rpc::serve(
+        (canonical_header.clone(), orphan_header),
+        |module| {
+            module
+                .register_method("eth_getHeaderByNumber", |_, (canon, _), _| {
+                    Ok::<_, jsonrpsee::types::ErrorObjectOwned>(canon.clone())
+                })
+                .unwrap();
+            module
+                .register_method("eth_getHeaderByHash", |params, (canon, orphan), _| {
+                    let (h,): (B256,) = params.parse().unwrap();
+                    let header = if h == canon.hash { canon.clone() } else { orphan.clone() };
+                    Ok::<_, jsonrpsee::types::ErrorObjectOwned>(header)
+                })
+                .unwrap();
+        },
+    )
+    .await;
+
+    let mut cached_data = test_support::fixture_block_data();
+    cached_data.block.header.inner.number = tip;
+    cached_data.block.header.hash = canonical_header.hash;
+    let cache = Arc::new(BlockDataCache::new(64 * 1024 * 1024));
+    cache.insert(canonical_header.hash, Arc::new(cached_data));
+
+    let provider = provider_with_tiers(
+        &url,
+        None,
+        Some(Arc::clone(&cache)),
+        test_support::noop_contract_cache(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+
+    assert_eq!(provider.verify_canonical_hash(canonical_header.hash, deadline).await.unwrap(), tip);
+    assert_eq!(
+        (cache.stats().hits, cache.stats().misses),
+        (0, 0),
+        "peeking cached height must not distort block-data cache accounting"
+    );
+
+    let err = provider
+        .verify_canonical_hash(orphan_hash, deadline)
+        .await
+        .expect_err("non-canonical hash must fail");
+    assert!(
+        matches!(
+            err,
+            DataProviderError::NonCanonicalBlock { block_hash, block_number }
+                if block_hash == orphan_hash && block_number == tip
+        ),
+        "expected NonCanonicalBlock, got {err:?}"
+    );
+    srv.stop().unwrap();
 }
 
 /// A supplied `known_number` skips the fetch pipeline's number-discovery header

@@ -286,10 +286,10 @@ fn test_trace_block_by_latest() {
     println!("\n  PASS: latest block tag handled");
 }
 
-/// Test that "pending" block tag returns an appropriate error.
+/// Test that "pending" block tag resolves to the latest block and succeeds.
 #[test]
 #[ignore]
-fn test_trace_block_by_pending_returns_error() {
+fn test_trace_block_by_pending() {
     let config = TestConfig::from_env();
 
     println!("\n{}", "=".repeat(70));
@@ -301,27 +301,18 @@ fn test_trace_block_by_pending_returns_error() {
     let params = json!(["pending", {"tracer": "callTracer"}]);
     let resp = dts.call("debug_traceBlockByNumber", params).expect("request failed");
 
-    // Should return an error since pending block is not supported for tracing
     assert!(
-        resp.error.is_some(),
-        "Expected error for pending block, got result: {:?}",
+        resp.error.is_none(),
+        "Expected pending tag to resolve to latest, got: {:?}",
+        resp.error
+    );
+    assert!(
+        resp.result.as_ref().is_some_and(|v| v.is_array()),
+        "Expected trace result array for pending block, got: {:?}",
         resp.result
     );
 
-    let error = resp.error.unwrap();
-    let error_str = format!("{:?}", error);
-    println!("  Error returned: {}", error_str);
-
-    // Verify error mentions "pending" and "not supported"
-    let error_msg =
-        error.get("message").and_then(|v| v.as_str()).unwrap_or(&error_str).to_lowercase();
-    assert!(
-        error_msg.contains("pending") || error_msg.contains("not supported"),
-        "Error message should mention pending: {}",
-        error_msg
-    );
-
-    println!("\n  PASS: pending tag correctly returns error");
+    println!("\n  PASS: pending tag resolved to latest");
 }
 
 /// Test that "finalized" block tag works.

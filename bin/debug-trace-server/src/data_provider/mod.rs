@@ -217,9 +217,9 @@ pub enum DataProviderError {
     TransactionNotFound(B256),
     #[error("transaction {0} is pending")]
     TransactionPending(B256),
-    /// A block tag this server does not serve (`pending`) — client input, not a fault.
-    #[error("block tag {0} not supported")]
-    UnsupportedBlockTag(BlockNumberOrTag),
+    /// A block hash requested with EIP-1898 `requireCanonical: true` is not on the canonical chain.
+    #[error("block {block_hash} at height {block_number} is not canonical")]
+    NonCanonicalBlock { block_hash: B256, block_number: u64 },
     #[error("{stage} fetch exceeded deadline after {elapsed:?}")]
     Timeout { stage: TimeoutStage, elapsed: Duration },
     /// Wrapped in `Arc` so [`shared_to_result`] can clone the pointer across coalesced
@@ -651,6 +651,37 @@ impl DataProvider {
         Ok(header.hash)
     }
 
+    /// Verifies that `block_hash` is currently canonical (EIP-1898 `requireCanonical: true`) and
+    /// returns its block number so callers can reuse it as `known_number` on a cache miss.
+    pub async fn verify_canonical_hash(
+        &self,
+        block_hash: B256,
+        deadline: Instant,
+    ) -> DataProviderResult<u64> {
+        let block_num =
+            match self.block_data_cache.as_ref().and_then(|c| c.peek_block_number(&block_hash)) {
+                Some(num) => num,
+                None => {
+                    self.rpc_client
+                        .get_header_with_deadline(
+                            BlockId::Hash(block_hash.into()),
+                            true,
+                            Some(deadline),
+                        )
+                        .await?
+                        .number
+                }
+            };
+        let canonical = self.resolve_canonical_hash(block_num, deadline).await?;
+        if canonical != block_hash {
+            return Err(DataProviderError::NonCanonicalBlock {
+                block_hash,
+                block_number: block_num,
+            });
+        }
+        Ok(block_num)
+    }
+
     /// Gets block data by block hash with single-flight coalescing, minting its own
     /// deadline. Entry point for callers without a shared budget; handlers on a shared
     /// per-request budget use [`Self::get_block_data`] with the tail of their deadline.
@@ -801,13 +832,14 @@ impl DataProvider {
     /// canonical hash bound to it — on the caller's `deadline`.
     ///
     /// Numeric tags are a pure local no-op and return no hash: their number → hash binding
-    /// comes from [`Self::resolve_canonical_hash`]. `Latest`/`Finalized`/`Safe` must hit
-    /// upstream to learn the tip, and that one hash-verified header fetch already carries
-    /// the hash, so it is returned instead of re-resolved by number. The shared `deadline`
-    /// (from [`Self::fetch_deadline`]) bounds the fetch, so a stuck upstream surfaces as a
-    /// typed [`DataProviderError::Timeout`]. Tag resolutions count into the
-    /// canonical-hash-resolution metric under source `"tag"`, and a `finalized` binding
-    /// also feeds the memo (see the inline comment).
+    /// comes from [`Self::resolve_canonical_hash`]. `Latest`/`Pending`/`Finalized`/`Safe` must
+    /// hit upstream to learn the tip (`Pending` resolves along the same upstream `Latest` path,
+    /// matching Reth's `pending_block_as_latest` behavior for block-level tracing), and that one
+    /// hash-verified header fetch already carries the hash, so it is returned instead of
+    /// re-resolved by number. The shared `deadline` (from [`Self::fetch_deadline`]) bounds the
+    /// fetch, so a stuck upstream surfaces as a typed [`DataProviderError::Timeout`]. Tag
+    /// resolutions count into the canonical-hash-resolution metric under source `"tag"`, and a
+    /// `finalized` binding also feeds the memo (see the inline comment).
     pub async fn resolve_block_number(
         &self,
         tag: BlockNumberOrTag,
@@ -816,13 +848,19 @@ impl DataProvider {
         match tag {
             BlockNumberOrTag::Number(n) => Ok((n, None)),
             BlockNumberOrTag::Earliest => Ok((0, None)),
-            BlockNumberOrTag::Pending => {
-                Err(DataProviderError::UnsupportedBlockTag(BlockNumberOrTag::Pending))
-            }
-            BlockNumberOrTag::Latest | BlockNumberOrTag::Finalized | BlockNumberOrTag::Safe => {
+            BlockNumberOrTag::Latest |
+            BlockNumberOrTag::Pending |
+            BlockNumberOrTag::Finalized |
+            BlockNumberOrTag::Safe => {
+                // Resolve `pending` against upstream `latest` so tracing always targets a
+                // mined canonical block with an available witness.
+                let upstream_tag = match tag {
+                    BlockNumberOrTag::Pending => BlockNumberOrTag::Latest,
+                    other => other,
+                };
                 let header = self
                     .rpc_client
-                    .get_header_with_deadline(BlockId::Number(tag), true, Some(deadline))
+                    .get_header_with_deadline(BlockId::Number(upstream_tag), true, Some(deadline))
                     .await
                     .inspect_err(|_| record_canonical_hash_resolution("tag", "error"))?;
                 record_canonical_hash_resolution("tag", "ok");
@@ -1051,7 +1089,12 @@ fn shared_to_result(
         }
         DataProviderError::TransactionNotFound(h) => DataProviderError::TransactionNotFound(*h),
         DataProviderError::TransactionPending(h) => DataProviderError::TransactionPending(*h),
-        DataProviderError::UnsupportedBlockTag(t) => DataProviderError::UnsupportedBlockTag(*t),
+        DataProviderError::NonCanonicalBlock { block_hash, block_number } => {
+            DataProviderError::NonCanonicalBlock {
+                block_hash: *block_hash,
+                block_number: *block_number,
+            }
+        }
         DataProviderError::Internal(e) => DataProviderError::Internal(Arc::clone(e)),
     })
 }
