@@ -44,7 +44,7 @@ alloy-trie = { version = "0.9.4", default-features = false }
 mega-evm = { git = "https://github.com/megaeth-labs/mega-evm.git", tag = "v1.7.4", default-features = false }
 salt = { git = "https://github.com/megaeth-labs/salt.git", tag = "v1.1.1", default-features = false }
 
-# Mega-Kona (consumed only by the opt-in `kona` feature of stateless-validator)
+# kona (private repo; consumed only by the opt-in `kona` feature of stateless-validator)
 #
 # kona still builds its L2 execution types on the alloy 1.x line while mega-evm v1.7.4 (revm
 # 40) moved to alloy 2.x, so the `*-v1` aliases below pin the exact 1.x versions kona resolves
