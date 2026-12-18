@@ -6,7 +6,7 @@ use alloy_rpc_types_eth::BlockTransactions;
 use jsonrpsee::{server::ServerHandle, types::ErrorObjectOwned};
 use op_alloy_consensus::{OpTxEnvelope, TxDeposit};
 use op_alloy_network::TransactionResponse;
-use stateless_core::chain_spec::ChainSpec;
+use stateless_core::ChainConfig;
 use stateless_test_utils::{
     fixtures::TestFixtures,
     mock_rpc::{consistent_header, serve},
@@ -31,7 +31,7 @@ pub(crate) fn noop_contract_cache() -> Arc<ContractCache> {
 pub(crate) use crate::block_data_cache::test_support::{fixture_block_data, fixture_parts};
 
 /// A captured mainnet block and the index of its successful keyless deployment.
-pub(crate) fn keyless_fixture() -> (ChainSpec, BlockData, usize) {
+pub(crate) fn keyless_fixture() -> (ChainConfig, BlockData, usize) {
     let fixtures = TestFixtures::mainnet_shared();
     let block_hash = fixtures.block_numbers[&7_487_457];
     let block = fixtures.blocks[&block_hash].clone();
@@ -46,15 +46,15 @@ pub(crate) fn keyless_fixture() -> (ChainSpec, BlockData, usize) {
 
     let witness = LightWitness::from(&fixtures.salt_witnesses[&block_hash]);
     let data = BlockData::new(block, witness, fixtures.contracts.clone());
-    let chain_spec = ChainSpec::from_genesis(fixtures.load_genesis().expect("fixture genesis"));
-    (chain_spec, data, tx_index)
+    let chain_config = fixtures.load_chain_config().expect("fixture genesis");
+    (chain_config, data, tx_index)
 }
 
 /// [`keyless_fixture`]'s block reduced to `copies` of its deployment, as deposits so they carry no
 /// nonce to advance. The first one deploys. The others find the address occupied and are turned
 /// down before their constructor starts.
-pub(crate) fn keyless_deployments(copies: u8) -> (ChainSpec, BlockData) {
-    let (chain_spec, mut data, tx_index) = keyless_fixture();
+pub(crate) fn keyless_deployments(copies: u8) -> (ChainConfig, BlockData) {
+    let (chain_config, mut data, tx_index) = keyless_fixture();
     let BlockTransactions::Full(txs) = &mut data.block.transactions else {
         panic!("full fixture transactions");
     };
@@ -78,7 +78,7 @@ pub(crate) fn keyless_deployments(copies: u8) -> (ChainSpec, BlockData) {
         tx
     };
     *txs = (0..copies).map(deposit).collect();
-    (chain_spec, data)
+    (chain_config, data)
 }
 
 /// The first paired synthetic block — the one [`fixture_block_data`] uses — as

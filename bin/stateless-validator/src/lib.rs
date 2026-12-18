@@ -12,7 +12,7 @@ pub mod replay;
 pub(crate) mod runner;
 pub(crate) mod validator_db;
 
-pub use app::{CommandLineArgs, VALIDATOR_DB_FILENAME, load_or_create_chain_spec, run};
+pub use app::{CommandLineArgs, VALIDATOR_DB_FILENAME, load_or_create_chain_config, run};
 pub use chain_sync::{ValidationTask, ValidatorFetcher, ValidatorHooks, ValidatorProcessor};
 pub use r2_witness::{R2WitnessClient, R2WitnessError};
 pub use runner::run_with_signals;

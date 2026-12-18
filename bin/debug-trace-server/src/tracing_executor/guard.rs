@@ -11,10 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use alloy_consensus::Header;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_rpc_types_trace::geth::GethDefaultTracingOptions;
 use eyre::Result;
-use mega_evm::{ExternalEnvFactory, MegaContext};
+use mega_evm::{ExternalEnvs, MegaContext};
 use revm::{
     Inspector, JournalEntry,
     bytecode::opcode,
@@ -31,8 +32,9 @@ use revm::{
 };
 use revm_inspectors::tracing::{FourByteInspector, TracingInspector};
 use stateless_core::{
-    evm_database::WitnessExternalEnv,
-    executor::{BlockExecutionEnv, EnvExecutor, ValidationError},
+    ChainConfig,
+    evm_database::WitnessExtEnvs,
+    executor::{TracedExecutor, ValidationError, start_traced_executor},
 };
 use tokio::sync::{Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -523,22 +525,19 @@ impl<I: TraceRecorder> GuardInspector<I> {
 
     /// Starts a block executor over `state` with this inspector, and puts the keyless sandboxes its
     /// transactions run under the same bounds.
-    pub(super) fn start_executor<'a, DB>(
+    pub(super) fn start_executor<'a, 'c, DB>(
         self,
-        env: &BlockExecutionEnv<WitnessExternalEnv>,
+        chain_config: &'c ChainConfig,
+        header: &Header,
         state: &'a mut State<DB>,
-    ) -> Result<EnvExecutor<'a, DB, Self, WitnessExternalEnv>, ValidationError>
+        ext_envs: ExternalEnvs<WitnessExtEnvs>,
+    ) -> Result<TracedExecutor<'a, 'c, DB, WitnessExtEnvs, Self>, ValidationError>
     where
         DB: alloy_evm::Database + 'a,
-        I: Inspector<
-                MegaContext<
-                    &'a mut State<DB>,
-                    <WitnessExternalEnv as ExternalEnvFactory>::EnvTypes,
-                >,
-            > + 'a,
+        I: Inspector<MegaContext<&'a mut State<DB>, WitnessExtEnvs>> + 'a,
     {
         let sandbox = Rc::clone(&self.sandbox);
-        let mut executor = env.start_executor_with_inspector(state, self)?;
+        let mut executor = start_traced_executor(chain_config, header, state, ext_envs, self)?;
         executor.set_keyless_sandbox_hook(sandbox);
         Ok(executor)
     }

@@ -11,8 +11,8 @@ use std::{
 
 use alloy_consensus::Header;
 use alloy_eips::eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS};
-use alloy_primitives::{Address, B256, BlockNumber, map::HashMap};
-use mega_evm::{ExternalEnvFactory, ExternalEnvs, OracleEnv, SaltEnv};
+use alloy_primitives::{Address, B256, map::HashMap};
+use mega_evm::{EmptyExternalEnv, ExternalEnvs, SaltEnv};
 use revm::{
     DatabaseRef,
     database::DBErrorMarker,
@@ -208,15 +208,17 @@ where
     }
 }
 
-/// Witness-backed external environment provider for mega-evm execution.
+/// External environment type tuple for witness-backed execution: SALT bucket capacities from the
+/// witness paired with an empty oracle environment.
+pub type WitnessExtEnvs = (WitnessExternalEnv, EmptyExternalEnv);
+
+/// Witness-backed SALT external environment provider for mega-evm execution.
 ///
-/// Implements the `ExternalEnvs` trait required by mega-evm, providing both
-/// `SaltEnv` (for bucket capacity lookups) and `OracleEnv` (for oracle storage)
-/// implementations. The environment state is extracted from a SALT witness at
-/// construction time for efficient lookups during EVM execution.
+/// Implements [`SaltEnv`] (for bucket capacity lookups) from the metadata entries extracted from a
+/// SALT witness at construction time, and converts directly into [`ExternalEnvs<WitnessExtEnvs>`]
+/// via [`Self::into_external_envs`] without cloning its capacity table.
 #[derive(Debug, Clone)]
 pub struct WitnessExternalEnv {
-    block_number: BlockNumber,
     bucket_capacities: HashMap<BucketId, u64>,
 }
 
@@ -226,11 +228,6 @@ impl WitnessExternalEnv {
     /// Extracts bucket capacity metadata from the witness to provide efficient
     /// capacity lookups during EVM execution. Only metadata buckets are scanned
     /// using a range query.
-    ///
-    /// # Arguments
-    ///
-    /// * `salt_witness` - The SALT witness containing bucket metadata
-    /// * `block_number` - The block number for validation checks
     ///
     /// # Errors
     ///
@@ -242,18 +239,14 @@ impl WitnessExternalEnv {
     /// Performs structural metadata validation only — it does **not** verify cryptographic proofs.
     /// Callers consuming untrusted witnesses MUST verify them first via
     /// [`crate::executor::VerifiedWitness::verify`] (or source the witness from trusted storage).
-    pub fn new(
-        salt_witness: &SaltWitness,
-        block_number: BlockNumber,
-    ) -> Result<Self, WitnessDatabaseError> {
-        Self::from_metadata_entries(salt_witness.kvs.range(METADATA_KEYS_RANGE), block_number)
+    pub fn new(salt_witness: &SaltWitness) -> Result<Self, WitnessDatabaseError> {
+        Self::from_metadata_entries(salt_witness.kvs.range(METADATA_KEYS_RANGE))
     }
 
     /// Shared constructor body: collects bucket capacities from the metadata key range of
     /// a witness's `kvs` map, rejecting duplicate `BucketId` entries.
     fn from_metadata_entries<'a>(
         entries: impl Iterator<Item = (&'a SaltKey, &'a Option<SaltValue>)>,
-        block_number: BlockNumber,
     ) -> Result<Self, WitnessDatabaseError> {
         let mut bucket_capacities = HashMap::default();
         for (key, value) in entries {
@@ -265,7 +258,7 @@ impl WitnessExternalEnv {
             }
         }
 
-        Ok(Self { block_number, bucket_capacities })
+        Ok(Self { bucket_capacities })
     }
 
     /// Parses and validates a single metadata entry from the witness.
@@ -296,33 +289,22 @@ impl WitnessExternalEnv {
 
     /// [`Self::new`] over a [`LightWitness`]: the same metadata scan, the light witness
     /// only being cheaper to decode.
-    pub fn from_light_witness(
-        light_witness: &LightWitness,
-        block_number: BlockNumber,
-    ) -> Result<Self, WitnessDatabaseError> {
-        Self::from_metadata_entries(light_witness.kvs.range(METADATA_KEYS_RANGE), block_number)
+    pub fn from_light_witness(light_witness: &LightWitness) -> Result<Self, WitnessDatabaseError> {
+        Self::from_metadata_entries(light_witness.kvs.range(METADATA_KEYS_RANGE))
     }
 
     /// [`Self::from_light_witness`] directly over a [`LightWitnessExecutor`], without
     /// exposing its wrapped [`LightWitness`].
     pub fn from_light_witness_executor(
         executor: &LightWitnessExecutor,
-        block_number: BlockNumber,
     ) -> Result<Self, WitnessDatabaseError> {
-        Self::from_metadata_entries(executor.kvs_range(METADATA_KEYS_RANGE), block_number)
+        Self::from_metadata_entries(executor.kvs_range(METADATA_KEYS_RANGE))
     }
-}
 
-impl ExternalEnvFactory for WitnessExternalEnv {
-    type EnvTypes = (Self, Self);
-
-    fn external_envs(&self, block: BlockNumber) -> ExternalEnvs<Self::EnvTypes> {
-        assert_eq!(
-            block, self.block_number,
-            "block mismatch: expected {}, got {}",
-            self.block_number, block
-        );
-        ExternalEnvs { salt_env: self.clone(), oracle_env: self.clone() }
+    /// Wraps this witness SALT environment with [`EmptyExternalEnv`] for `mega-executor` entry
+    /// points, moving the bucket-capacity map without cloning it.
+    pub fn into_external_envs(self) -> ExternalEnvs<WitnessExtEnvs> {
+        ExternalEnvs { salt_env: self, oracle_env: EmptyExternalEnv }
     }
 }
 
@@ -343,12 +325,6 @@ impl SaltEnv for WitnessExternalEnv {
 
     fn bucket_id_for_slot(address: Address, key: U256) -> BucketId {
         hasher::bucket_id(PlainKey::storage_key_bytes(address, key.into()).as_slice())
-    }
-}
-
-impl OracleEnv for WitnessExternalEnv {
-    fn get_oracle_storage(&self, _slot: U256) -> Option<U256> {
-        None
     }
 }
 
@@ -501,7 +477,7 @@ mod tests {
             levels: Default::default(),
         };
         assert!(
-            WitnessExternalEnv::from_light_witness(&aliased, 1)
+            WitnessExternalEnv::from_light_witness(&aliased)
                 .unwrap_err()
                 .0
                 .contains("invalid metadata key")
@@ -510,9 +486,8 @@ mod tests {
         // Duplicate target BucketId is rejected.
         let v1 = Some(valid_meta.clone());
         let v2 = Some(SaltValue::from(BucketMeta { nonce: 0, capacity: 4096, used: None }));
-        let err =
-            WitnessExternalEnv::from_metadata_entries([(&key, &v1), (&key, &v2)].into_iter(), 1)
-                .unwrap_err();
+        let err = WitnessExternalEnv::from_metadata_entries([(&key, &v1), (&key, &v2)].into_iter())
+            .unwrap_err();
         assert!(err.0.contains("duplicate metadata entry for bucket 65536"));
 
         // `None` tombstone via `from_light_witness` fails without panicking.
@@ -520,7 +495,7 @@ mod tests {
             kvs: std::collections::BTreeMap::from([(SaltKey::from((256u32, 7u64)), None)]),
             levels: Default::default(),
         };
-        assert!(WitnessExternalEnv::from_light_witness(&light, 1).unwrap_err().0.contains("None"));
+        assert!(WitnessExternalEnv::from_light_witness(&light).unwrap_err().0.contains("None"));
 
         // Trailing value bytes are rejected.
         let trailing = SaltValue::new(&BucketMeta::default().to_bytes(), &[0x01]);

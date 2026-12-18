@@ -8,7 +8,6 @@
 
 use std::path::Path;
 
-use alloy_genesis::Genesis;
 use alloy_primitives::{B256, BlockHash, BlockNumber, map::HashMap};
 use redb::TableDefinition;
 use revm::state::Bytecode;
@@ -64,15 +63,14 @@ impl ContractStore for ValidatorDB {
 }
 
 impl ValidatorDB {
-    /// Persist the genesis config. Inherent (not a trait): genesis storage is specific to the
+    /// Persist raw genesis JSON bytes. Inherent (not a trait): genesis storage is specific to the
     /// stateless-validator bin — nothing in stateless-core is generic over it, so it doesn't earn
     /// a shared trait.
-    pub fn store_genesis(&self, genesis: &Genesis) -> StoreResult<()> {
-        let json_bytes = serde_json::to_vec(genesis).store_err()?;
+    pub fn store_genesis(&self, json_bytes: &[u8]) -> StoreResult<()> {
         let write_txn = self.store.begin_write()?;
         {
             let mut table = write_txn.open_table(GENESIS_CONFIG).store_err()?;
-            table.insert("genesis", json_bytes).store_err()?;
+            table.insert("genesis", json_bytes.to_vec()).store_err()?;
         }
         write_txn.commit().store_err()?;
         Ok(())
@@ -84,18 +82,11 @@ impl ValidatorDB {
         self.store.validated_chain()
     }
 
-    /// Load the persisted genesis config, if any.
-    pub fn load_genesis(&self) -> StoreResult<Option<Genesis>> {
+    /// Load the persisted raw genesis JSON bytes, if any.
+    pub fn load_genesis(&self) -> StoreResult<Option<Vec<u8>>> {
         let read_txn = self.store.begin_read()?;
         let table = read_txn.open_table(GENESIS_CONFIG).store_err()?;
-        match table.get("genesis").store_err()? {
-            Some(data) => {
-                let genesis: Genesis =
-                    serde_json::from_slice(data.value().as_slice()).store_err()?;
-                Ok(Some(genesis))
-            }
-            None => Ok(None),
-        }
+        Ok(table.get("genesis").store_err()?.map(|data| data.value()))
     }
 }
 
@@ -218,11 +209,11 @@ mod tests {
 
         assert!(store.load_genesis().unwrap().is_none());
 
-        let genesis = Genesis::default();
-        store.store_genesis(&genesis).unwrap();
+        let genesis_bytes = br#"{"config":{"chainId":4326}}"#;
+        store.store_genesis(genesis_bytes).unwrap();
 
         let loaded = store.load_genesis().unwrap().unwrap();
-        assert_eq!(loaded.config.chain_id, genesis.config.chain_id);
+        assert_eq!(loaded, genesis_bytes);
     }
 
     #[test]

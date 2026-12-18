@@ -24,8 +24,6 @@ exclude = [".github/"]
 alloy-consensus = { version = "2.0.5", default-features = false }
 alloy-eips = { version = "2.0.5", default-features = false }
 alloy-evm = { version = "0.36.0", default-features = false }
-alloy-genesis = { version = "2.0.5", default-features = false }
-alloy-hardforks = { version = "0.4.7", default-features = false }
 alloy-network = "2.0.5"
 alloy-primitives = { version = "1.6.0", default-features = false }
 alloy-provider = { version = "2.0.5", features = [
@@ -36,29 +34,22 @@ alloy-rlp = { version = "0.3.13", default-features = false }
 alloy-rpc-client = { version = "2.0.5", default-features = false }
 alloy-rpc-types-eth = { version = "2.0.5", default-features = false }
 alloy-rpc-types-trace = "2.0.5"
-alloy-serde = { version = "2.0.5", default-features = false }
 alloy-signer-local = "2.0.5"
 alloy-trie = { version = "0.9.4", default-features = false }
 
 # mega
-mega-evm = { git = "https://github.com/megaeth-labs/mega-evm.git", rev = "9292d09ea38b92a5ff1097de12d45b1fce6b944e", default-features = false }
+mega-evm = { git = "https://github.com/megaeth-labs/mega-evm.git", rev = "f7521f2a8505917819f6f8aae578cc8031ee4e35", default-features = false }
+mega-executor = { git = "https://github.com/megaeth-labs/mega-evm.git", rev = "f7521f2a8505917819f6f8aae578cc8031ee4e35", default-features = false }
+mega-hardforks = { git = "https://github.com/megaeth-labs/mega-evm.git", rev = "f7521f2a8505917819f6f8aae578cc8031ee4e35", default-features = false }
 salt = { git = "https://github.com/megaeth-labs/salt.git", tag = "v1.1.1", default-features = false }
 
 # op
 # Every crate below is pinned to the same Optimism monorepo revision as the mega-evm
-# pinned above: crates.io has no op-revm / alloy-op-evm release built against revm 40, and
-# all OP crates must share one source identity for OpTxEnvelope, receipt, and hardfork
-# types. reth-optimism-chainspec moved from paradigmxyz/reth into
-# the monorepo, so it is pinned here with the rest of the OP family.
-alloy-op-evm = { git = "https://github.com/ethereum-optimism/optimism", rev = "f67d87cd5c9992b62d215c043917b94e3f019629", default-features = false }
-alloy-op-hardforks = { git = "https://github.com/ethereum-optimism/optimism", rev = "f67d87cd5c9992b62d215c043917b94e3f019629", default-features = false }
+# pinned above: crates.io has no op-alloy release built against revm 40, and all OP
+# crates must share one source identity for OpTxEnvelope and receipt types.
 op-alloy-consensus = { git = "https://github.com/ethereum-optimism/optimism", rev = "f67d87cd5c9992b62d215c043917b94e3f019629", default-features = false }
 op-alloy-network = { git = "https://github.com/ethereum-optimism/optimism", rev = "f67d87cd5c9992b62d215c043917b94e3f019629", default-features = false }
 op-alloy-rpc-types = { git = "https://github.com/ethereum-optimism/optimism", rev = "f67d87cd5c9992b62d215c043917b94e3f019629", default-features = false }
-reth-optimism-chainspec = { git = "https://github.com/ethereum-optimism/optimism", rev = "f67d87cd5c9992b62d215c043917b94e3f019629", default-features = false }
-
-# reth
-reth-ethereum-forks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.3.0", default-features = false }
 
 # revm
 revm = { version = "40.0.3", default-features = false }
@@ -72,7 +63,6 @@ chrono = { version = "0.4", default-features = false }
 clap = { version = "4.6", features = ["derive", "env", "error-context", "help", "std", "usage"], default-features = false }
 dashmap = { version = "6.1", default-features = false }
 dotenvy = "0.15"
-dyn-clone = "1.0"
 eyre = { version = "0.6", features = ["auto-install"], default-features = false }
 fastrand = { version = "2.4", default-features = false }
 flate2 = { version = "1.1", features = ["rust_backend"], default-features = false }

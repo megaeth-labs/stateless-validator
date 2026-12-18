@@ -49,7 +49,6 @@ use std::{
     sync::Arc,
 };
 
-use alloy_genesis::Genesis;
 use alloy_primitives::BlockHash;
 use alloy_rpc_types_eth::BlockId;
 use clap::Parser;
@@ -57,8 +56,8 @@ use eyre::Result;
 use jsonrpsee::server::{Server, ServerConfig, middleware::rpc::RpcServiceBuilder};
 use stateless_common::{R2WitnessTransport, RpcClient, RpcClientConfig};
 use stateless_core::{
-    BisectResolver, ChainStore, ContractStore, DivergenceLookups, PipelineConfig,
-    chain_spec::ChainSpec, db::BlockMeta, pipeline::run_pipeline,
+    BisectResolver, ChainConfig, ChainStore, ContractStore, DivergenceLookups, PipelineConfig,
+    db::BlockMeta, load_chain_config_from_file, pipeline::run_pipeline,
 };
 use stateless_db::ContractCache;
 use tokio::task;
@@ -306,7 +305,7 @@ async fn main() -> Result<()> {
         .with_r2_witness(r2_witness_source),
     );
 
-    let chain_spec = load_chain_spec(&args)?;
+    let chain_config = load_chain_config(&args)?;
 
     let response_cache = if args.response_cache_disabled {
         warn!(
@@ -447,7 +446,7 @@ async fn main() -> Result<()> {
     // Create RPC context and module
     let ctx = RpcContext::new(
         data_provider,
-        chain_spec,
+        chain_config,
         response_cache,
         admission.clone(),
         trace_pool,
@@ -605,17 +604,15 @@ async fn init_validator_db(
     Ok(Some(db))
 }
 
-/// Loads the chain specification from genesis file or uses default.
-#[instrument(skip_all, name = "load_chain_spec")]
-fn load_chain_spec(args: &Args) -> Result<Arc<ChainSpec>> {
+/// Loads the chain configuration from a genesis file or defaults to MegaETH mainnet.
+#[instrument(skip_all, name = "load_chain_config")]
+fn load_chain_config(args: &Args) -> Result<Arc<ChainConfig>> {
     if let Some(genesis_path) = &args.genesis_file {
         debug!(genesis_file = %genesis_path, "Loading genesis from file");
-        let genesis_content = std::fs::read_to_string(genesis_path)?;
-        let genesis: Genesis = serde_json::from_str(&genesis_content)?;
-        Ok(Arc::new(ChainSpec::from_genesis(genesis)))
+        Ok(Arc::new(load_chain_config_from_file(genesis_path)?))
     } else {
-        debug!("Using default chain spec");
-        Ok(Arc::new(ChainSpec::default()))
+        debug!("Using default mainnet chain config");
+        Ok(Arc::new(ChainConfig::mainnet()))
     }
 }
 
