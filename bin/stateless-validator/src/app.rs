@@ -2,7 +2,6 @@
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use alloy_genesis::Genesis;
 use alloy_primitives::BlockHash;
 use clap::{CommandFactory, Parser, error::ErrorKind};
 use eyre::Result;
@@ -10,7 +9,7 @@ use stateless_common::{
     BackoffPolicy, R2CountFlag, R2Flag, R2Flags, R2TuningFlag, R2WitnessTransport, RedactedSecret,
     RpcClient, RpcClientConfig, logging::LogArgs, validate_r2_flags,
 };
-use stateless_core::{ContractStore, chain_spec::ChainSpec};
+use stateless_core::{ChainConfig, ContractStore};
 use stateless_db::ContractCache;
 use tracing::{info, warn};
 
@@ -31,27 +30,27 @@ pub const VALIDATOR_DB_FILENAME: &str = "validator.redb";
 /// the buffer is opt-in per binary; the validator opts in here.
 const DEFAULT_TIP_BUFFER: u64 = 3;
 
-/// Loads or creates a ChainSpec from the database or a genesis file.
-pub fn load_or_create_chain_spec(
+/// Loads or creates a [`ChainConfig`] from the database or a genesis file.
+pub fn load_or_create_chain_config(
     validator_db: &ValidatorDB,
     genesis_file: Option<&str>,
-) -> Result<ChainSpec> {
-    let genesis = match genesis_file {
+) -> Result<ChainConfig> {
+    match genesis_file {
         Some(path) => {
             info!(path, "Loading genesis from file");
-            let genesis = serde_json::from_str::<Genesis>(&std::fs::read_to_string(path)?)?;
-            validator_db.store_genesis(&genesis)?;
-            genesis
+            let bytes = std::fs::read(path)?;
+            let config = ChainConfig::from_genesis_json(&bytes)?;
+            validator_db.store_genesis(&bytes)?;
+            Ok(config)
         }
         None => {
             info!("Loading genesis from database");
-            validator_db.load_genesis()?.ok_or_else(|| {
+            let bytes = validator_db.load_genesis()?.ok_or_else(|| {
                 eyre::eyre!("No genesis config found. Please provide --genesis-file on first run.")
-            })?
+            })?;
+            Ok(ChainConfig::from_genesis_json(&bytes)?)
         }
-    };
-
-    Ok(ChainSpec::from_genesis(genesis))
+    }
 }
 
 /// Command line arguments for the stateless validator.
@@ -437,9 +436,9 @@ pub async fn run() -> Result<()> {
     let contract_cache =
         Arc::new(ContractCache::new(Arc::clone(&validator_db) as Arc<dyn ContractStore>));
 
-    let chain_spec =
-        Arc::new(load_or_create_chain_spec(&validator_db, args.genesis_file.as_deref())?);
-    info!("Chain spec loaded successfully");
+    let chain_config =
+        Arc::new(load_or_create_chain_config(&validator_db, args.genesis_file.as_deref())?);
+    info!("Chain config loaded successfully");
 
     if let Some(list) = &args.block_list {
         let pipeline_defaults = stateless_core::PipelineConfig::default();
@@ -453,8 +452,11 @@ pub async fn run() -> Result<()> {
         let output_dir = args.block_list_output_dir.as_deref().unwrap_or(&work_dir);
 
         let fetcher = Arc::new(ValidatorFetcher::new(client.clone(), r2_witness));
-        let processor =
-            Arc::new(ValidatorProcessor { chain_spec, contract_cache, rpc_client: client.clone() });
+        let processor = Arc::new(ValidatorProcessor {
+            chain_config,
+            contract_cache,
+            rpc_client: client.clone(),
+        });
         let outcome = replay::run(list, output_dir, fetcher, processor, &config).await;
         info!(elapsed = ?start.elapsed(), "Block list replay finished");
         return outcome;
@@ -482,7 +484,7 @@ pub async fn run() -> Result<()> {
         r2_witness,
         validator_db,
         contract_cache,
-        chain_spec,
+        chain_config,
         pipeline_config,
     )
     .await;

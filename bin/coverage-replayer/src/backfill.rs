@@ -226,8 +226,9 @@ pub async fn run(args: BackfillArgs) -> Result<()> {
         "backfill requires the instrumented build (see [profile.coverage] in Cargo.toml)"
     );
 
-    // Validate what every worker needs at startup before spawning any: see `load_chain_spec`.
-    crate::worker::load_chain_spec(&args.genesis_file)?;
+    // Validate what every worker needs at startup before spawning any, so a bad `--genesis-file`
+    // fails the run upfront instead of wedging workers in a respawn loop.
+    stateless_core::load_chain_config_from_file(&args.genesis_file)?;
 
     let dirs = Arc::new(DataDir::new(&args.data_dir));
     crate::profile_rt::ensure_literal_profile_dir(&dirs.tmp())?;
