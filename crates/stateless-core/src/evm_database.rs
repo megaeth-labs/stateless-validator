@@ -21,7 +21,7 @@ use revm::{
 };
 use salt::{
     BucketId, BucketMeta, EphemeralSaltState, METADATA_KEYS_RANGE, SaltKey, SaltValue, SaltWitness,
-    bucket_id_from_metadata_key, hasher, traits::StateReader,
+    hasher, traits::StateReader, try_bucket_id_from_metadata_key,
 };
 use tracing::trace;
 
@@ -221,8 +221,8 @@ impl WitnessExternalEnv {
     ///
     /// # Errors
     ///
-    /// Fails on a malformed witness: a metadata key with no value, or a metadata value that
-    /// does not deserialize into a valid `BucketMeta`.
+    /// Fails on a malformed witness: an invalid metadata key, a missing metadata value, or a
+    /// value that does not deserialize into a valid `BucketMeta`.
     pub fn new(
         salt_witness: &SaltWitness,
         block_number: BlockNumber,
@@ -248,7 +248,8 @@ impl WitnessExternalEnv {
         key: &SaltKey,
         value: &Option<SaltValue>,
     ) -> Result<(BucketId, u64), WitnessDatabaseError> {
-        let bucket_id = bucket_id_from_metadata_key(*key);
+        let bucket_id = try_bucket_id_from_metadata_key(*key)
+            .ok_or_else(|| WitnessDatabaseError(format!("invalid metadata key {key:?}")))?;
 
         let salt_value = value.as_ref().ok_or_else(|| {
             WitnessDatabaseError(format!("metadata is None for bucket {bucket_id}"))
@@ -334,6 +335,16 @@ mod tests {
 
         assert_eq!(bucket_id, 65536);
         assert_eq!(capacity, 1024);
+    }
+
+    #[test]
+    fn test_parse_metadata_entry_invalid_key() {
+        let value = Some(BucketMeta { nonce: 42, capacity: 1024, used: None }.into());
+
+        for key in [SaltKey::from((0u32, 0u64)), SaltKey::from((256u32, 256u64))] {
+            let err = WitnessExternalEnv::parse_metadata_entry(&key, &value).unwrap_err();
+            assert_eq!(err.0, format!("invalid metadata key {key:?}"));
+        }
     }
 
     /// Verifies error handling when metadata value is None.

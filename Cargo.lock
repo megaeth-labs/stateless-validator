@@ -1565,26 +1565,14 @@ dependencies = [
 [[package]]
 name = "banderwagon"
 version = "0.1.0"
-source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.0.6#945d5bdad8c1b8fd6900923858e4592d9e955cae"
-dependencies = [
- "ark-ec 0.5.0 (git+https://github.com/megaeth-labs/algebra.git?rev=80ca69c37f79d5d00750edc1602af81b5f456695)",
- "ark-ed-on-bls12-381-bandersnatch",
- "ark-ff 0.5.0 (git+https://github.com/megaeth-labs/algebra.git?rev=80ca69c37f79d5d00750edc1602af81b5f456695)",
- "ark-serialize 0.5.0 (git+https://github.com/megaeth-labs/algebra.git?rev=80ca69c37f79d5d00750edc1602af81b5f456695)",
- "salt-macros 0.1.0 (git+https://github.com/megaeth-labs/salt.git?tag=v1.0.6)",
-]
-
-[[package]]
-name = "banderwagon"
-version = "0.1.0"
-source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.1.0#ff7afcb81a82d11b36d8a6977d242f934d57099e"
+source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.1.1#28f19b527699023c9243aea9737937724527f51e"
 dependencies = [
  "ark-ec 0.5.0 (git+https://github.com/megaeth-labs/algebra.git?rev=80ca69c37f79d5d00750edc1602af81b5f456695)",
  "ark-ed-on-bls12-381-bandersnatch",
  "ark-ff 0.5.0 (git+https://github.com/megaeth-labs/algebra.git?rev=80ca69c37f79d5d00750edc1602af81b5f456695)",
  "ark-serialize 0.5.0 (git+https://github.com/megaeth-labs/algebra.git?rev=80ca69c37f79d5d00750edc1602af81b5f456695)",
  "rayon",
- "salt-macros 0.1.0 (git+https://github.com/megaeth-labs/salt.git?tag=v1.1.0)",
+ "salt-macros",
 ]
 
 [[package]]
@@ -3964,30 +3952,15 @@ dependencies = [
 [[package]]
 name = "ipa-multipoint"
 version = "0.1.0"
-source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.0.6#945d5bdad8c1b8fd6900923858e4592d9e955cae"
+source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.1.1#28f19b527699023c9243aea9737937724527f51e"
 dependencies = [
- "banderwagon 0.1.0 (git+https://github.com/megaeth-labs/salt.git?tag=v1.0.6)",
- "hashbrown 0.16.1",
- "hex",
- "itertools 0.10.5",
- "rustc-hash",
- "salt-macros 0.1.0 (git+https://github.com/megaeth-labs/salt.git?tag=v1.0.6)",
- "sha2 0.9.9",
- "thiserror",
-]
-
-[[package]]
-name = "ipa-multipoint"
-version = "0.1.0"
-source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.1.0#ff7afcb81a82d11b36d8a6977d242f934d57099e"
-dependencies = [
- "banderwagon 0.1.0 (git+https://github.com/megaeth-labs/salt.git?tag=v1.1.0)",
+ "banderwagon",
  "hashbrown 0.16.1",
  "hex",
  "itertools 0.10.5",
  "rayon",
  "rustc-hash",
- "salt-macros 0.1.0 (git+https://github.com/megaeth-labs/salt.git?tag=v1.1.0)",
+ "salt-macros",
  "sha2 0.9.9",
  "thiserror",
 ]
@@ -4262,8 +4235,8 @@ dependencies = [
 
 [[package]]
 name = "kona-cli"
-version = "1.3.0"
-source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.0#ac5f9a135805ebdf9ef1764c83781488f3c3a0ae"
+version = "1.3.2"
+source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.2#ae66bc013044432349436734f4f5f15b66b97c6e"
 dependencies = [
  "alloy-chains",
  "alloy-primitives",
@@ -4282,8 +4255,8 @@ dependencies = [
 
 [[package]]
 name = "kona-derive"
-version = "1.3.0"
-source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.0#ac5f9a135805ebdf9ef1764c83781488f3c3a0ae"
+version = "1.3.2"
+source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.2#ae66bc013044432349436734f4f5f15b66b97c6e"
 dependencies = [
  "alloy-consensus 1.6.3",
  "alloy-eips 1.6.3",
@@ -4306,8 +4279,8 @@ dependencies = [
 
 [[package]]
 name = "kona-driver"
-version = "1.3.0"
-source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.0#ac5f9a135805ebdf9ef1764c83781488f3c3a0ae"
+version = "1.3.2"
+source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.2#ae66bc013044432349436734f4f5f15b66b97c6e"
 dependencies = [
  "alloy-consensus 1.6.3",
  "alloy-primitives",
@@ -4327,8 +4300,8 @@ dependencies = [
 
 [[package]]
 name = "kona-executor"
-version = "1.3.0"
-source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.0#ac5f9a135805ebdf9ef1764c83781488f3c3a0ae"
+version = "1.3.2"
+source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.2#ae66bc013044432349436734f4f5f15b66b97c6e"
 dependencies = [
  "alloy-consensus 1.6.3",
  "alloy-eips 1.6.3",
@@ -4351,7 +4324,7 @@ dependencies = [
  "op-alloy-rpc-types 0.22.4",
  "op-alloy-rpc-types-engine 0.22.4",
  "risc0-zkvm",
- "salt 1.0.6",
+ "salt",
  "salt-stateless",
  "simd-json",
  "thiserror",
@@ -4360,8 +4333,8 @@ dependencies = [
 
 [[package]]
 name = "kona-genesis"
-version = "1.3.0"
-source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.0#ac5f9a135805ebdf9ef1764c83781488f3c3a0ae"
+version = "1.3.2"
+source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.2#ae66bc013044432349436734f4f5f15b66b97c6e"
 dependencies = [
  "alloy-chains",
  "alloy-consensus 1.6.3",
@@ -4381,8 +4354,8 @@ dependencies = [
 
 [[package]]
 name = "kona-hardforks"
-version = "1.3.0"
-source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.0#ac5f9a135805ebdf9ef1764c83781488f3c3a0ae"
+version = "1.3.2"
+source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.2#ae66bc013044432349436734f4f5f15b66b97c6e"
 dependencies = [
  "alloy-eips 1.6.3",
  "alloy-primitives",
@@ -4392,31 +4365,31 @@ dependencies = [
 
 [[package]]
 name = "kona-log"
-version = "1.3.0"
-source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.0#ac5f9a135805ebdf9ef1764c83781488f3c3a0ae"
+version = "1.3.2"
+source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.2#ae66bc013044432349436734f4f5f15b66b97c6e"
 dependencies = [
  "risc0-zkvm",
 ]
 
 [[package]]
 name = "kona-macros"
-version = "1.3.0"
-source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.0#ac5f9a135805ebdf9ef1764c83781488f3c3a0ae"
+version = "1.3.2"
+source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.2#ae66bc013044432349436734f4f5f15b66b97c6e"
 
 [[package]]
 name = "kona-megaevm"
-version = "1.3.0"
-source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.0#ac5f9a135805ebdf9ef1764c83781488f3c3a0ae"
+version = "1.3.2"
+source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.2#ae66bc013044432349436734f4f5f15b66b97c6e"
 dependencies = [
  "alloy-primitives",
  "mega-evm",
- "salt 1.0.6",
+ "salt",
 ]
 
 [[package]]
 name = "kona-mpt"
-version = "1.3.0"
-source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.0#ac5f9a135805ebdf9ef1764c83781488f3c3a0ae"
+version = "1.3.2"
+source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.2#ae66bc013044432349436734f4f5f15b66b97c6e"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -4427,8 +4400,8 @@ dependencies = [
 
 [[package]]
 name = "kona-preimage"
-version = "1.3.0"
-source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.0#ac5f9a135805ebdf9ef1764c83781488f3c3a0ae"
+version = "1.3.2"
+source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.2#ae66bc013044432349436734f4f5f15b66b97c6e"
 dependencies = [
  "alloy-primitives",
  "async-channel",
@@ -4440,8 +4413,8 @@ dependencies = [
 
 [[package]]
 name = "kona-proof"
-version = "1.3.0"
-source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.0#ac5f9a135805ebdf9ef1764c83781488f3c3a0ae"
+version = "1.3.2"
+source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.2#ae66bc013044432349436734f4f5f15b66b97c6e"
 dependencies = [
  "alloy-consensus 1.6.3",
  "alloy-eips 1.6.3",
@@ -4478,8 +4451,8 @@ dependencies = [
 
 [[package]]
 name = "kona-protocol"
-version = "1.3.0"
-source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.0#ac5f9a135805ebdf9ef1764c83781488f3c3a0ae"
+version = "1.3.2"
+source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.2#ae66bc013044432349436734f4f5f15b66b97c6e"
 dependencies = [
  "alloc-no-stdlib",
  "alloy-consensus 1.6.3",
@@ -4510,8 +4483,8 @@ dependencies = [
 
 [[package]]
 name = "kona-registry"
-version = "1.3.0"
-source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.0#ac5f9a135805ebdf9ef1764c83781488f3c3a0ae"
+version = "1.3.2"
+source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.2#ae66bc013044432349436734f4f5f15b66b97c6e"
 dependencies = [
  "alloy-chains",
  "alloy-eips 1.6.3",
@@ -4530,8 +4503,8 @@ dependencies = [
 
 [[package]]
 name = "kona-system-contracts"
-version = "1.3.0"
-source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.0#ac5f9a135805ebdf9ef1764c83781488f3c3a0ae"
+version = "1.3.2"
+source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.2#ae66bc013044432349436734f4f5f15b66b97c6e"
 dependencies = [
  "alloy-primitives",
  "mega-evm",
@@ -7120,39 +7093,19 @@ dependencies = [
 
 [[package]]
 name = "salt"
-version = "1.0.6"
-source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.0.6#945d5bdad8c1b8fd6900923858e4592d9e955cae"
+version = "1.1.1"
+source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.1.1#28f19b527699023c9243aea9737937724527f51e"
 dependencies = [
  "auto_impl",
- "banderwagon 0.1.0 (git+https://github.com/megaeth-labs/salt.git?tag=v1.0.6)",
+ "banderwagon",
  "blake3",
  "derive_more",
  "hashbrown 0.16.1",
  "hex",
- "ipa-multipoint 0.1.0 (git+https://github.com/megaeth-labs/salt.git?tag=v1.0.6)",
- "rustc-hash",
- "salt-macros 0.1.0 (git+https://github.com/megaeth-labs/salt.git?tag=v1.0.6)",
- "serde",
- "serde_arrays",
- "spin 0.10.0",
- "thiserror",
-]
-
-[[package]]
-name = "salt"
-version = "1.1.0"
-source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.1.0#ff7afcb81a82d11b36d8a6977d242f934d57099e"
-dependencies = [
- "auto_impl",
- "banderwagon 0.1.0 (git+https://github.com/megaeth-labs/salt.git?tag=v1.1.0)",
- "blake3",
- "derive_more",
- "hashbrown 0.16.1",
- "hex",
- "ipa-multipoint 0.1.0 (git+https://github.com/megaeth-labs/salt.git?tag=v1.1.0)",
+ "ipa-multipoint",
  "rayon",
  "rustc-hash",
- "salt-macros 0.1.0 (git+https://github.com/megaeth-labs/salt.git?tag=v1.1.0)",
+ "salt-macros",
  "serde",
  "serde_arrays",
  "spin 0.10.0",
@@ -7162,26 +7115,21 @@ dependencies = [
 [[package]]
 name = "salt-macros"
 version = "0.1.0"
-source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.0.6#945d5bdad8c1b8fd6900923858e4592d9e955cae"
-
-[[package]]
-name = "salt-macros"
-version = "0.1.0"
-source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.1.0#ff7afcb81a82d11b36d8a6977d242f934d57099e"
+source = "git+https://github.com/megaeth-labs/salt.git?tag=v1.1.1#28f19b527699023c9243aea9737937724527f51e"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
 name = "salt-stateless"
-version = "1.3.0"
-source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.0#ac5f9a135805ebdf9ef1764c83781488f3c3a0ae"
+version = "1.3.2"
+source = "git+https://github.com/megaeth-labs/mega-kona.git?tag=v1.3.2#ae66bc013044432349436734f4f5f15b66b97c6e"
 dependencies = [
  "alloy-eips 1.6.3",
  "alloy-primitives",
  "anyhow",
  "mega-evm",
- "salt 1.0.6",
+ "salt",
 ]
 
 [[package]]
@@ -7747,7 +7695,7 @@ dependencies = [
  "reqwest 0.13.4",
  "revm",
  "rolling-file",
- "salt 1.1.0",
+ "salt",
  "serde",
  "serde_json",
  "stateless-core",
@@ -7791,7 +7739,7 @@ dependencies = [
  "reth-optimism-chainspec",
  "revm",
  "rustc-hash",
- "salt 1.1.0",
+ "salt",
  "serde",
  "serde_json",
  "stateless-test-utils",
@@ -7848,7 +7796,7 @@ dependencies = [
  "jsonrpsee",
  "op-alloy-rpc-types 2.0.0",
  "revm",
- "salt 1.1.0",
+ "salt",
  "serde",
  "serde_json",
  "tar",
@@ -7891,7 +7839,7 @@ dependencies = [
  "op-alloy-rpc-types-engine 0.22.4",
  "redb",
  "revm",
- "salt 1.1.0",
+ "salt",
  "serde_json",
  "stateless-common",
  "stateless-core",
