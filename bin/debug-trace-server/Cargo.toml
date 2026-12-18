@@ -17,7 +17,7 @@ alloy-rpc-types-eth.workspace = true
 alloy-rpc-types-trace.workspace = true
 
 # mega
-mega-evm.workspace = true
+mega-evm = { workspace = true, features = ["inspectors"] }
 
 # op
 op-alloy-consensus.workspace = true
