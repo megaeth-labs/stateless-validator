@@ -3237,6 +3237,7 @@ dependencies = [
  "op-alloy-consensus",
  "op-revm",
  "revm",
+ "revm-inspectors",
  "serde",
  "thiserror 2.0.20",
  "tracing",

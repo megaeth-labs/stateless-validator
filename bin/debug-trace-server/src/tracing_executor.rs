@@ -10,6 +10,10 @@
 //! struct-log byte, deadline, and cancellation bounds, and RPC handlers dispatch tracing onto
 //! [`TracePool`] so synchronous EVM execution stays off the async runtime.
 //!
+//! A keyless deployment runs its constructor in a sandbox EVM nested in the intercepted
+//! `KeylessDeploy` call. The sandbox runs under the same bounds, and every tracer that records
+//! into a [`TracingInspector`] shows its frames beneath that call.
+//!
 //! # Supported Tracer Types
 //! ## Geth-style (debug_* methods)
 //! - `CallTracer` - Nested call frame traces
@@ -51,7 +55,7 @@ use revm_inspectors::tracing::{FourByteInspector, TracingInspector, TracingInspe
 use stateless_core::{
     ChainConfig,
     evm_database::{WitnessDatabase, WitnessExtEnvs, WitnessExternalEnv},
-    executor::{TracedExecutor, ValidationError, start_traced_executor},
+    executor::{TracedExecutor, ValidationError},
     light_witness::{LightWitness, LightWitnessExecutor},
 };
 use tracing::{instrument, trace, warn};
@@ -272,9 +276,9 @@ where
     I: Inspector<mega_evm::MegaContext<&'a mut State<DB>, WitnessExtEnvs>>,
 {
     for tx in transactions.iter().take(tx_index) {
-        executor.inspector_mut().checkpoint()?;
+        executor.inspector().checkpoint()?;
         let res = executor.execute_transaction(&tx.inner.inner);
-        executor.inspector_mut().checkpoint()?;
+        executor.inspector().checkpoint()?;
         res.map_err(ValidationError::BlockReplayFailed)?;
     }
     executor.inspector_mut().activate();
@@ -299,13 +303,14 @@ fn verify_target_tx(
     Ok(())
 }
 
-/// Runs one transaction under a [`GuardInspector`], surfacing any [`TraceAbort`] ahead of replay
-/// errors so a bounded halt never evicts healthy block data.
+/// Runs one transaction under a [`GuardInspector`] and completes its recording with the keyless
+/// sandbox it ran, surfacing any [`TraceAbort`] ahead of replay errors so a bounded halt never
+/// evicts healthy block data.
 macro_rules! run_guarded_tx {
     ($executor:ident, $tx:expr, $index:expr, $tx_hash:expr) => {{
-        $executor.inspector_mut().checkpoint()?;
+        $executor.inspector().checkpoint()?;
         let run_res = $executor.run_transaction($tx);
-        $executor.inspector_mut().checkpoint()?;
+        $executor.inspector_mut().finish_tx()?;
         run_res.map_err(|e| TraceError::from(tx_replay_failure($index, $tx_hash, e)))?
     }};
 }
@@ -390,8 +395,7 @@ fn trace_block_with_tracing_inspector(
 ) -> Result<(), TraceError> {
     let guard =
         GuardInspector::new(tracer.create_inspector(), ctx, tracer.struct_log_options(), true);
-    let mut executor =
-        start_traced_executor(chain_config, &block.header.inner, state, ext_envs, guard)?;
+    let mut executor = guard.start_executor(chain_config, &block.header.inner, state, ext_envs)?;
 
     for (index, tx) in transactions.iter().enumerate() {
         let tx_hash = tx.inner.tx_hash();
@@ -433,8 +437,7 @@ fn trace_tx_with_tracing_inspector(
 ) -> Result<GethTrace, TraceError> {
     let guard =
         GuardInspector::new(tracer.create_inspector(), ctx, tracer.struct_log_options(), false);
-    let mut executor =
-        start_traced_executor(chain_config, &block.header.inner, state, ext_envs, guard)?;
+    let mut executor = guard.start_executor(chain_config, &block.header.inner, state, ext_envs)?;
     replay_preceding_txs(&mut executor, transactions, tx_index)?;
 
     let target_tx = &transactions[tx_index];
@@ -509,12 +512,11 @@ where
 
                 GethDebugBuiltInTracerType::FourByteTracer => {
                     let guard = GuardInspector::new(FourByteInspector::default(), ctx, None, true);
-                    let mut executor = start_traced_executor(
+                    let mut executor = guard.start_executor(
                         chain_config,
                         &block.header.inner,
                         &mut state,
                         ext_envs,
-                        guard,
                     )?;
 
                     for (index, tx) in transactions.iter().enumerate() {
@@ -541,12 +543,11 @@ where
                     let inspector = mux_inspector(tracer_config)?;
                     let template = inspector.clone();
                     let guard = GuardInspector::new(inspector, ctx, None, true);
-                    let mut executor = start_traced_executor(
+                    let mut executor = guard.start_executor(
                         chain_config,
                         &block.header.inner,
                         &mut state,
                         ext_envs,
-                        guard,
                     )?;
 
                     for (index, tx) in transactions.iter().enumerate() {
@@ -673,12 +674,11 @@ pub fn trace_transaction(
 
                 GethDebugBuiltInTracerType::FourByteTracer => {
                     let guard = GuardInspector::new(FourByteInspector::default(), ctx, None, false);
-                    let mut executor = start_traced_executor(
+                    let mut executor = guard.start_executor(
                         chain_config,
                         &block.header.inner,
                         &mut state,
                         ext_envs,
-                        guard,
                     )?;
                     replay_preceding_txs(&mut executor, transactions, tx_index)?;
 
@@ -692,12 +692,11 @@ pub fn trace_transaction(
                 GethDebugBuiltInTracerType::MuxTracer => {
                     let guard =
                         GuardInspector::new(mux_inspector(tracer_config)?, ctx, None, false);
-                    let mut executor = start_traced_executor(
+                    let mut executor = guard.start_executor(
                         chain_config,
                         &block.header.inner,
                         &mut state,
                         ext_envs,
-                        guard,
                     )?;
                     replay_preceding_txs(&mut executor, transactions, tx_index)?;
 
@@ -763,7 +762,7 @@ where
         true,
     );
     let mut executor =
-        start_traced_executor(chain_config, &block.header.inner, &mut state, ext_envs, guard)?;
+        guard.start_executor(chain_config, &block.header.inner, &mut state, ext_envs)?;
 
     for (index, tx) in transactions.iter().enumerate() {
         let tx_hash = tx.inner.tx_hash();
@@ -826,7 +825,7 @@ pub fn parity_trace_transaction(
         false,
     );
     let mut executor =
-        start_traced_executor(chain_config, &block.header.inner, &mut state, ext_envs, guard)?;
+        guard.start_executor(chain_config, &block.header.inner, &mut state, ext_envs)?;
     replay_preceding_txs(&mut executor, transactions, tx_index)?;
 
     let target_tx = &transactions[tx_index];
@@ -840,6 +839,8 @@ pub fn parity_trace_transaction(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod keyless;
+
     use alloy_rpc_types_trace::geth::pre_state::PreStateFrame;
     use revm::DatabaseRef;
 
