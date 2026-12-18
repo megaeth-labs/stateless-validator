@@ -1108,6 +1108,62 @@ async fn find_header_reports_an_unknown_block_as_none() {
     handle.stop().unwrap();
 }
 
+/// `find_header_with_deadline` returns `Ok(None)` on the first `null` answer (zero retry spin)
+/// even with a long deadline, while genuine RPC errors still retry until the deadline expires.
+#[tokio::test]
+async fn find_header_with_deadline_fast_fails_on_null_and_retries_errors() {
+    let null_hits = Arc::new(AtomicUsize::new(0));
+    let err_hits = Arc::new(AtomicUsize::new(0));
+    let (handle, url) = serve((Arc::clone(&null_hits), Arc::clone(&err_hits)), |m| {
+        m.register_method("eth_getHeaderByHash", |params, (null_hits, err_hits), _| {
+            let (hash,): (B256,) = params.parse().unwrap();
+            if hash == B256::repeat_byte(0xaa) {
+                null_hits.fetch_add(1, Ordering::Relaxed);
+                Ok::<Option<Header>, ErrorObjectOwned>(None)
+            } else {
+                err_hits.fetch_add(1, Ordering::Relaxed);
+                Err(ErrorObjectOwned::owned(-32000, "transient error", None::<()>))
+            }
+        })
+        .unwrap();
+    })
+    .await;
+
+    let cfg = RpcClientConfig {
+        rpc_retry: BackoffPolicy::new(Duration::from_millis(5), Duration::from_millis(10)),
+        per_attempt_timeout: Duration::from_millis(100),
+        ..RpcClientConfig::trace_server()
+    };
+    let client = RpcClient::new_with_config(&[&url], &[&url], cfg, None).unwrap();
+
+    // `null` returns `Ok(None)` immediately on a single upstream call despite a 5s deadline.
+    let start = Instant::now();
+    let res = client
+        .find_header_with_deadline(
+            BlockId::Hash(B256::repeat_byte(0xaa).into()),
+            true,
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .await;
+    assert!(matches!(res, Ok(None)), "expected Ok(None), got {res:?}");
+    assert_eq!(null_hits.load(Ordering::Relaxed), 1, "null header must not be retried");
+    assert!(start.elapsed() < Duration::from_secs(1), "null header must fast-fail");
+
+    // Genuine upstream errors retry until the deadline expires.
+    let err = client
+        .find_header_with_deadline(
+            BlockId::Hash(B256::repeat_byte(0xbb).into()),
+            true,
+            Some(Instant::now() + Duration::from_millis(80)),
+        )
+        .await
+        .expect_err("transient RPC error must time out at deadline");
+    assert_eq!(err.method, RpcMethod::EthGetHeader);
+    assert!(err_hits.load(Ordering::Relaxed) >= 2, "errors must retry before deadline");
+
+    handle.stop().unwrap();
+}
+
 #[test]
 fn test_endpoint_label_extracts_host_without_credentials() {
     assert_eq!(

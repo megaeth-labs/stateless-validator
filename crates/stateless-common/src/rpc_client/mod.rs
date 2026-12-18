@@ -737,7 +737,22 @@ impl RpcClient {
     /// For lookups where "no such block" is itself the answer — checking an operator-supplied
     /// block against the canonical chain — rather than for a block that must exist.
     pub async fn find_header(&self, block_id: BlockId, verify_hash: bool) -> Option<Header> {
-        self.call_with_deadline(RpcMethod::EthGetHeader, None, move |provider| {
+        self.find_header_with_deadline(block_id, verify_hash, None)
+            .await
+            .expect("None deadline cannot time out")
+    }
+
+    /// Deadline-aware counterpart of [`Self::find_header`].
+    ///
+    /// Returns `Ok(None)` immediately when the upstream endpoint answers `null` (no retry spin),
+    /// while transport, RPC, and header-verification failures still retry up to `deadline`.
+    pub async fn find_header_with_deadline(
+        &self,
+        block_id: BlockId,
+        verify_hash: bool,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<Option<Header>, RpcDeadlineExceeded> {
+        self.call_with_deadline(RpcMethod::EthGetHeader, deadline, move |provider| {
             Box::pin(async move {
                 do_find_header(&provider, block_id, verify_hash).await.map_err(|e| {
                     trace!(?block_id, error = %e, "find_header failed");
@@ -746,7 +761,6 @@ impl RpcClient {
             })
         })
         .await
-        .expect("None deadline cannot time out")
     }
 
     /// Gets execution witness data for a specific block. Retries forever.

@@ -535,6 +535,8 @@ enum BlockLookup {
 const ERROR_CODE_INTERNAL: i32 = -32000;
 /// Error code for "resource not found" (used for missing blocks / pending txs / deadline).
 const ERROR_CODE_NOT_FOUND: i32 = -32001;
+/// Error code for "resource unavailable" (EIP-1474 `ResourceUnavailable`, transient/retryable).
+const ERROR_CODE_RESOURCE_UNAVAILABLE: i32 = -32002;
 /// Error code for unsupported methods/features (EIP-1474 `MethodNotSupported`).
 const ERROR_CODE_UNSUPPORTED: i32 = -32004;
 
@@ -550,7 +552,7 @@ fn oversized_response_err(msg: String, limit: u64) -> jsonrpsee::types::ErrorObj
     jsonrpsee::types::ErrorObjectOwned::owned(
         jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE,
         msg,
-        Some(format!("Exceeded max limit of {limit} bytes")),
+        Some(format!("Exceeded max limit of {limit}")),
     )
 }
 
@@ -619,6 +621,7 @@ fn overloaded_err(method: &'static str) -> jsonrpsee::types::ErrorObjectOwned {
 fn data_provider_error_to_rpc_error(e: &DataProviderError) -> jsonrpsee::types::ErrorObjectOwned {
     use jsonrpsee::types::ErrorObjectOwned;
     match e {
+        DataProviderError::BlockNotFound(_) |
         DataProviderError::TransactionNotFound(_) |
         DataProviderError::TransactionPending(_) |
         DataProviderError::NonCanonicalBlock { .. } |
@@ -639,6 +642,7 @@ fn error_reason(e: &DataProviderError) -> ErrorReason {
             ErrorReason::DeadlineWitness
         }
         DataProviderError::Timeout { stage: TimeoutStage::Block, .. } => ErrorReason::DeadlineBlock,
+        DataProviderError::BlockNotFound(_) |
         DataProviderError::TransactionNotFound(_) |
         DataProviderError::TransactionPending(_) |
         DataProviderError::NonCanonicalBlock { .. } => ErrorReason::NotFound,
@@ -656,6 +660,21 @@ fn data_provider_failure(
 ) -> jsonrpsee::types::ErrorObjectOwned {
     metrics::record_rpc_error(method, error_reason(e));
     data_provider_error_to_rpc_error(e)
+}
+
+/// Records a transient [`DataProviderError`] against `method` (preserving its exact
+/// [`ErrorReason`], e.g. `deadline_witness` / `deadline_block`) and renders it as EIP-1474
+/// `-32002` (`Resource unavailable`) so callers recognize it as retryable.
+fn resource_unavailable_failure(
+    method: &str,
+    e: &DataProviderError,
+) -> jsonrpsee::types::ErrorObjectOwned {
+    metrics::record_rpc_error(method, error_reason(e));
+    jsonrpsee::types::ErrorObjectOwned::owned(
+        ERROR_CODE_RESOURCE_UNAVAILABLE,
+        e.to_string(),
+        None::<()>,
+    )
 }
 
 // Trace Computation Helpers
@@ -1144,8 +1163,16 @@ impl TraceRpcServer for RpcContext {
                     );
                     return Ok(RawJson::null());
                 }
+                Err(e @ DataProviderError::Timeout { .. }) => {
+                    // Missing/pending txs already returned `null` above, so a fetch/witness
+                    // timeout here is strictly transient — surface EIP-1474 -32002
+                    // (`Resource unavailable`) so callers retry instead of treating -32001 as
+                    // permanently missing, while keeping `deadline_block`/`deadline_witness`
+                    // metric attribution intact.
+                    return Err(resource_unavailable_failure(METHOD_TRACE_TRANSACTION, &e));
+                }
                 Err(
-                    e @ (DataProviderError::Timeout { .. } |
+                    e @ (DataProviderError::BlockNotFound(_) |
                     DataProviderError::NonCanonicalBlock { .. } |
                     DataProviderError::Internal(_)),
                 ) => {

@@ -213,6 +213,8 @@ impl std::fmt::Display for TimeoutStage {
 /// `RpcClient`'s retry loop running out of time.
 #[derive(Debug, thiserror::Error)]
 pub enum DataProviderError {
+    #[error("block {0} not found")]
+    BlockNotFound(B256),
     #[error("transaction {0} not found")]
     TransactionNotFound(B256),
     #[error("transaction {0} is pending")]
@@ -658,20 +660,25 @@ impl DataProvider {
         block_hash: B256,
         deadline: Instant,
     ) -> DataProviderResult<u64> {
-        let block_num =
-            match self.block_data_cache.as_ref().and_then(|c| c.peek_block_number(&block_hash)) {
-                Some(num) => num,
-                None => {
-                    self.rpc_client
-                        .get_header_with_deadline(
-                            BlockId::Hash(block_hash.into()),
-                            true,
-                            Some(deadline),
-                        )
-                        .await?
-                        .number
-                }
-            };
+        let block_num = match self
+            .block_data_cache
+            .as_ref()
+            .and_then(|c| c.peek_block_number(&block_hash))
+            .or_else(|| self.db_block_number_by_hash(block_hash))
+        {
+            Some(num) => num,
+            None => {
+                self.rpc_client
+                    .find_header_with_deadline(
+                        BlockId::Hash(block_hash.into()),
+                        true,
+                        Some(deadline),
+                    )
+                    .await?
+                    .ok_or(DataProviderError::BlockNotFound(block_hash))?
+                    .number
+            }
+        };
         let canonical = self.resolve_canonical_hash(block_num, deadline).await?;
         if canonical != block_hash {
             return Err(DataProviderError::NonCanonicalBlock {
@@ -680,6 +687,23 @@ impl DataProvider {
             });
         }
         Ok(block_num)
+    }
+
+    /// Reads the block number for `block_hash` from the local DB when configured, logging and
+    /// falling through to upstream RPC on backend errors.
+    fn db_block_number_by_hash(&self, block_hash: B256) -> Option<u64> {
+        let db = self.db.as_deref()?;
+        match db.get_block_number_by_hash(block_hash) {
+            Ok(num) => num,
+            Err(e) => {
+                warn!(
+                    block_hash = %block_hash,
+                    error = %e,
+                    "Local block-number lookup failed; falling back to RPC",
+                );
+                None
+            }
+        }
     }
 
     /// Gets block data by block hash with single-flight coalescing, minting its own
@@ -1087,6 +1111,7 @@ fn shared_to_result(
         DataProviderError::Timeout { stage, elapsed } => {
             DataProviderError::Timeout { stage: *stage, elapsed: *elapsed }
         }
+        DataProviderError::BlockNotFound(h) => DataProviderError::BlockNotFound(*h),
         DataProviderError::TransactionNotFound(h) => DataProviderError::TransactionNotFound(*h),
         DataProviderError::TransactionPending(h) => DataProviderError::TransactionPending(*h),
         DataProviderError::NonCanonicalBlock { block_hash, block_number } => {

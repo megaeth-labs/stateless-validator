@@ -1529,3 +1529,77 @@ fn witness_range_failure_is_internal_not_a_witness_timeout() {
         DataProviderError::Timeout { stage: TimeoutStage::Witness, .. }
     ));
 }
+
+/// `verify_canonical_hash` fast-fails with `BlockNotFound` on a single `null` upstream header
+/// response (zero retry spin), and consults local `ServerDB` after a RAM cache miss before
+/// falling back to upstream `eth_getHeaderByHash`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_canonical_hash_fast_fails_on_missing_and_uses_local_db() {
+    use std::sync::atomic::AtomicUsize;
+
+    use stateless_test_utils::mock_rpc::serve;
+
+    use super::test_support::fixture_block_data;
+    use crate::server_db::{ServerDB, test_support::empty_light_witness};
+
+    let by_hash_hits = Arc::new(AtomicUsize::new(0));
+    let by_num_hits = Arc::new(AtomicUsize::new(0));
+    let (srv, url) = serve((Arc::clone(&by_hash_hits), Arc::clone(&by_num_hits)), |m| {
+        m.register_method("eth_getHeaderByHash", |_, (h, _), _| {
+            h.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, jsonrpsee::types::ErrorObjectOwned>(serde_json::Value::Null)
+        })
+        .unwrap();
+        m.register_method("eth_getHeaderByNumber", |_, (_, n), _| {
+            n.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, jsonrpsee::types::ErrorObjectOwned>(serde_json::Value::Null)
+        })
+        .unwrap();
+    })
+    .await;
+
+    // 1. Missing hash: fast-fails immediately with BlockNotFound in 1 upstream call.
+    let provider = provider_with(&url, None);
+    let missing = B256::repeat_byte(0xde);
+    let start = Instant::now();
+    let err = provider
+        .verify_canonical_hash(missing, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect_err("missing hash must fail");
+    assert!(
+        matches!(err, DataProviderError::BlockNotFound(h) if h == missing),
+        "expected BlockNotFound, got {err:?}"
+    );
+    assert_eq!(by_hash_hits.load(Ordering::Relaxed), 1, "must not retry null header");
+    assert!(start.elapsed() < Duration::from_secs(1), "must fast-fail, took {:?}", start.elapsed());
+
+    // 2. Stored in ServerDB (no RAM cache): resolves number + canonical hash locally with 0 RPCs.
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(ServerDB::new(dir.path().join("server.redb")).unwrap());
+    let fixture = fixture_block_data();
+    let block_num = fixture.block.header.number;
+    let block_hash = fixture.block.header.hash;
+    db.store_block_data(&[(&fixture.block, &empty_light_witness())]).unwrap();
+    stateless_core::ChainStore::advance_chain(
+        db.as_ref(),
+        &[stateless_core::db::BlockMeta {
+            block_number: block_num,
+            block_hash,
+            post_state_root: B256::ZERO,
+            post_withdrawals_root: B256::ZERO,
+        }],
+    )
+    .unwrap();
+
+    by_hash_hits.store(0, Ordering::Relaxed);
+    let db_provider = provider_with(&url, Some(db as Arc<dyn BlockStore>));
+    let verified = db_provider
+        .verify_canonical_hash(block_hash, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("locally stored canonical block must verify without RPC");
+    assert_eq!(verified, block_num);
+    assert_eq!(by_hash_hits.load(Ordering::Relaxed), 0, "DB hit must skip eth_getHeaderByHash");
+    assert_eq!(by_num_hits.load(Ordering::Relaxed), 0, "DB canonical row must skip upstream");
+
+    srv.stop().unwrap();
+}

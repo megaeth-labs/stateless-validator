@@ -148,7 +148,7 @@ cargo run --release --bin debug-trace-server -- \
 
 The debug-trace-server exposes Geth-style and Parity-style tracing RPC methods:
 - `debug_traceBlockByNumber`, `debug_traceBlockByHash`, `debug_traceTransaction`
-- `trace_block`, `trace_transaction`
+- `trace_block` (accepts EIP-1898 `BlockId`, including `{blockHash, requireCanonical}`), `trace_transaction` (returns `null` only for missing/pending transactions; transient fetch/witness timeouts return EIP-1474 `-32002`)
 - `debug_getCacheStatus`
 
 Two operating modes:
@@ -194,7 +194,7 @@ Watch `debug_trace_rpc_errors_total{reason="overloaded"}` for shedding, `debug_t
 Disable the whole mechanism with `--admission-disabled`.
 
 **Response size limits:**
-`--max-response-size` (default 256MB) caps one serialized reply and `--max-batch-response-size` (default 1GB) caps a whole assembled batch response; an over-limit single response returns `-32008` (with `Exceeded max limit of <limit> bytes` in `data`) and is counted on `debug_trace_response_oversized_total{method}`.
+`--max-response-size` (default 256MB) caps one serialized reply and `--max-batch-response-size` (default 1GB) caps a whole assembled batch response; an over-limit single response returns `-32008` (with `Exceeded max limit of <limit>` in `data`) and is counted on `debug_trace_response_oversized_total{method}`.
 They bound different things: a batch retains every completed entry's body until the batch finishes, so its memory is the sum of its entries rather than the largest of them, and left unbounded that accumulation — not any single response — is what has previously exhausted this process.
 Single-response serialization runs through a bounded counting writer (`BoundedJsonWriter`, plus streaming `BoundedJsonArrayWriter` for block-level traces) that drops each transaction's trace struct immediately after serializing it, checks execution deadlines and cancellation every 64 KiB, and aborts immediately once the serialized bytes would exceed `--max-response-size`, avoiding materializing an oversized JSON string or full-block trace vector before discarding it; the framework's own cap is the backstop.
 
