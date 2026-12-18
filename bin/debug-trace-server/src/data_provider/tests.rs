@@ -198,11 +198,11 @@ async fn db_hit_populates_memory_cache_and_second_read_skips_db() {
     );
 
     let first = provider
-        .get_block_data_by_hash(hash, provider.fetch_deadline())
+        .get_block_data(hash, None, provider.fetch_deadline())
         .await
         .expect("db-served fetch");
     let second = provider
-        .get_block_data_by_hash(hash, provider.fetch_deadline())
+        .get_block_data(hash, None, provider.fetch_deadline())
         .await
         .expect("memory-served fetch");
 
@@ -229,7 +229,7 @@ async fn memory_hit_short_circuits_before_db_and_rpc() {
 
     let start = std::time::Instant::now();
     let data =
-        provider.get_block_data_by_hash(hash, provider.fetch_deadline()).await.expect("memory hit");
+        provider.get_block_data(hash, None, provider.fetch_deadline()).await.expect("memory hit");
     assert!(
         start.elapsed() < Duration::from_millis(500),
         "memory hit must not reach the hanging upstream"
@@ -251,8 +251,8 @@ async fn disabled_block_data_cache_reads_db_each_time() {
         contract_cache,
     );
 
-    provider.get_block_data_by_hash(hash, provider.fetch_deadline()).await.expect("first db read");
-    provider.get_block_data_by_hash(hash, provider.fetch_deadline()).await.expect("second db read");
+    provider.get_block_data(hash, None, provider.fetch_deadline()).await.expect("first db read");
+    provider.get_block_data(hash, None, provider.fetch_deadline()).await.expect("second db read");
     assert_eq!(store.block_reads.load(Ordering::Relaxed), 2);
 }
 
@@ -1081,7 +1081,7 @@ async fn get_block_data_surfaces_timeout_when_upstream_hangs() {
     let provider = provider_at(&url, None);
     let start = std::time::Instant::now();
     let result =
-        provider.get_block_data_by_hash(B256::from([0x42; 32]), provider.fetch_deadline()).await;
+        provider.get_block_data(B256::from([0x42; 32]), None, provider.fetch_deadline()).await;
     let elapsed = start.elapsed();
 
     let err = match result {
@@ -1195,29 +1195,41 @@ async fn only_finalized_tag_resolutions_feed_the_memo() {
     );
 }
 
-/// `verify_canonical_hash` checks canonicality against the height's canonical hash without
-/// mutating `BlockDataCache` hit/miss stats, returning `NonCanonicalBlock` for an orphan hash.
+/// `verify_canonical_hash` peeks `BlockDataCache` without mutating cache stats (skipping
+/// `eth_getHeaderByHash`), rejects non-canonical hashes with `NonCanonicalBlock`, and
+/// fast-fails unknown hashes with `BlockNotFound` on a single `null` upstream response.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn verify_canonical_hash_checks_canonicality_and_preserves_cache_stats() {
-    let tip = 200;
-    let canonical_header = consistent_header(tip);
-    let mut orphan_header = canonical_header.clone();
-    orphan_header.inner.extra_data = alloy_primitives::Bytes::from_static(b"orphan");
-    let orphan_hash = orphan_header.hash_slow();
-    orphan_header.hash = orphan_hash;
+async fn verify_canonical_hash_tiers_and_errors() {
+    use std::sync::atomic::AtomicUsize;
 
+    let tip = 200;
+    let canonical = consistent_header(tip);
+    let mut orphan = canonical.clone();
+    orphan.inner.extra_data = alloy_primitives::Bytes::from_static(b"orphan");
+    let orphan_hash = orphan.hash_slow();
+    orphan.hash = orphan_hash;
+    let missing = B256::repeat_byte(0xde);
+
+    let by_hash_hits = Arc::new(AtomicUsize::new(0));
     let (srv, url) = stateless_test_utils::mock_rpc::serve(
-        (canonical_header.clone(), orphan_header),
+        (canonical.clone(), orphan, Arc::clone(&by_hash_hits)),
         |module| {
             module
-                .register_method("eth_getHeaderByNumber", |_, (canon, _), _| {
+                .register_method("eth_getHeaderByNumber", |_, (canon, _, _), _| {
                     Ok::<_, jsonrpsee::types::ErrorObjectOwned>(canon.clone())
                 })
                 .unwrap();
             module
-                .register_method("eth_getHeaderByHash", |params, (canon, orphan), _| {
+                .register_method("eth_getHeaderByHash", |params, (canon, orphan, hits), _| {
+                    hits.fetch_add(1, Ordering::Relaxed);
                     let (h,): (B256,) = params.parse().unwrap();
-                    let header = if h == canon.hash { canon.clone() } else { orphan.clone() };
+                    let header = if h == canon.hash {
+                        Some(canon.clone())
+                    } else if h == orphan.hash {
+                        Some(orphan.clone())
+                    } else {
+                        None
+                    };
                     Ok::<_, jsonrpsee::types::ErrorObjectOwned>(header)
                 })
                 .unwrap();
@@ -1227,9 +1239,9 @@ async fn verify_canonical_hash_checks_canonicality_and_preserves_cache_stats() {
 
     let mut cached_data = test_support::fixture_block_data();
     cached_data.block.header.inner.number = tip;
-    cached_data.block.header.hash = canonical_header.hash;
+    cached_data.block.header.hash = canonical.hash;
     let cache = Arc::new(BlockDataCache::new(64 * 1024 * 1024));
-    cache.insert(canonical_header.hash, Arc::new(cached_data));
+    cache.insert(canonical.hash, Arc::new(cached_data));
 
     let provider = provider_with_tiers(
         &url,
@@ -1237,19 +1249,15 @@ async fn verify_canonical_hash_checks_canonicality_and_preserves_cache_stats() {
         Some(Arc::clone(&cache)),
         test_support::noop_contract_cache(),
     );
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(5);
 
-    assert_eq!(provider.verify_canonical_hash(canonical_header.hash, deadline).await.unwrap(), tip);
-    assert_eq!(
-        (cache.stats().hits, cache.stats().misses),
-        (0, 0),
-        "peeking cached height must not distort block-data cache accounting"
-    );
+    // 1. RAM-cached canonical hash skips `eth_getHeaderByHash` and leaves cache stats untouched.
+    assert_eq!(provider.verify_canonical_hash(canonical.hash, deadline).await.unwrap(), tip);
+    assert_eq!((cache.stats().hits, cache.stats().misses), (0, 0));
+    assert_eq!(by_hash_hits.load(Ordering::Relaxed), 0);
 
-    let err = provider
-        .verify_canonical_hash(orphan_hash, deadline)
-        .await
-        .expect_err("non-canonical hash must fail");
+    // 2. Orphan hash resolves its height upstream and fails with `NonCanonicalBlock`.
+    let err = provider.verify_canonical_hash(orphan_hash, deadline).await.unwrap_err();
     assert!(
         matches!(
             err,
@@ -1258,6 +1266,14 @@ async fn verify_canonical_hash_checks_canonicality_and_preserves_cache_stats() {
         ),
         "expected NonCanonicalBlock, got {err:?}"
     );
+
+    // 3. Unknown hash fast-fails with `BlockNotFound` on a single `null` response.
+    by_hash_hits.store(0, Ordering::Relaxed);
+    let start = Instant::now();
+    let err = provider.verify_canonical_hash(missing, deadline).await.unwrap_err();
+    assert!(matches!(err, DataProviderError::BlockNotFound(h) if h == missing), "got {err:?}");
+    assert_eq!(by_hash_hits.load(Ordering::Relaxed), 1, "must not retry null header");
+    assert!(start.elapsed() < Duration::from_secs(1), "must fast-fail, took {:?}", start.elapsed());
     srv.stop().unwrap();
 }
 
@@ -1457,7 +1473,7 @@ async fn in_flight_entry_cleaned_up_on_task_cancellation() {
     let handle = {
         let provider = Arc::clone(&provider);
         tokio::spawn(async move {
-            provider.get_block_data_by_hash(block_hash, provider.fetch_deadline()).await
+            provider.get_block_data(block_hash, None, provider.fetch_deadline()).await
         })
     };
 
@@ -1528,78 +1544,4 @@ fn witness_range_failure_is_internal_not_a_witness_timeout() {
         deadline_err,
         DataProviderError::Timeout { stage: TimeoutStage::Witness, .. }
     ));
-}
-
-/// `verify_canonical_hash` fast-fails with `BlockNotFound` on a single `null` upstream header
-/// response (zero retry spin), and consults local `ServerDB` after a RAM cache miss before
-/// falling back to upstream `eth_getHeaderByHash`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn verify_canonical_hash_fast_fails_on_missing_and_uses_local_db() {
-    use std::sync::atomic::AtomicUsize;
-
-    use stateless_test_utils::mock_rpc::serve;
-
-    use super::test_support::fixture_block_data;
-    use crate::server_db::{ServerDB, test_support::empty_light_witness};
-
-    let by_hash_hits = Arc::new(AtomicUsize::new(0));
-    let by_num_hits = Arc::new(AtomicUsize::new(0));
-    let (srv, url) = serve((Arc::clone(&by_hash_hits), Arc::clone(&by_num_hits)), |m| {
-        m.register_method("eth_getHeaderByHash", |_, (h, _), _| {
-            h.fetch_add(1, Ordering::Relaxed);
-            Ok::<_, jsonrpsee::types::ErrorObjectOwned>(serde_json::Value::Null)
-        })
-        .unwrap();
-        m.register_method("eth_getHeaderByNumber", |_, (_, n), _| {
-            n.fetch_add(1, Ordering::Relaxed);
-            Ok::<_, jsonrpsee::types::ErrorObjectOwned>(serde_json::Value::Null)
-        })
-        .unwrap();
-    })
-    .await;
-
-    // 1. Missing hash: fast-fails immediately with BlockNotFound in 1 upstream call.
-    let provider = provider_with(&url, None);
-    let missing = B256::repeat_byte(0xde);
-    let start = Instant::now();
-    let err = provider
-        .verify_canonical_hash(missing, Instant::now() + Duration::from_secs(5))
-        .await
-        .expect_err("missing hash must fail");
-    assert!(
-        matches!(err, DataProviderError::BlockNotFound(h) if h == missing),
-        "expected BlockNotFound, got {err:?}"
-    );
-    assert_eq!(by_hash_hits.load(Ordering::Relaxed), 1, "must not retry null header");
-    assert!(start.elapsed() < Duration::from_secs(1), "must fast-fail, took {:?}", start.elapsed());
-
-    // 2. Stored in ServerDB (no RAM cache): resolves number + canonical hash locally with 0 RPCs.
-    let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(ServerDB::new(dir.path().join("server.redb")).unwrap());
-    let fixture = fixture_block_data();
-    let block_num = fixture.block.header.number;
-    let block_hash = fixture.block.header.hash;
-    db.store_block_data(&[(&fixture.block, &empty_light_witness())]).unwrap();
-    stateless_core::ChainStore::advance_chain(
-        db.as_ref(),
-        &[stateless_core::db::BlockMeta {
-            block_number: block_num,
-            block_hash,
-            post_state_root: B256::ZERO,
-            post_withdrawals_root: B256::ZERO,
-        }],
-    )
-    .unwrap();
-
-    by_hash_hits.store(0, Ordering::Relaxed);
-    let db_provider = provider_with(&url, Some(db as Arc<dyn BlockStore>));
-    let verified = db_provider
-        .verify_canonical_hash(block_hash, Instant::now() + Duration::from_secs(5))
-        .await
-        .expect("locally stored canonical block must verify without RPC");
-    assert_eq!(verified, block_num);
-    assert_eq!(by_hash_hits.load(Ordering::Relaxed), 0, "DB hit must skip eth_getHeaderByHash");
-    assert_eq!(by_num_hits.load(Ordering::Relaxed), 0, "DB canonical row must skip upstream");
-
-    srv.stop().unwrap();
 }

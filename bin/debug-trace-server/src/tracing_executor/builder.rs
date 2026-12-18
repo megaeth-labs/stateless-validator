@@ -1100,48 +1100,30 @@ mod tests {
             state::{Account, Bytecode, EvmStorageSlot},
         };
 
+        let account_info = |balance: u64, nonce: u64, code: &Bytecode| {
+            AccountInfo::new(U256::from(balance), nonce, code.hash_slow(), code.clone())
+        };
         let unchanged_addr = Address::with_last_byte(0x10);
         let modified_addr = Address::with_last_byte(0x20);
         let unchanged_code = Bytecode::new_raw(Bytes::from_static(&[0x60, 0x00, 0x00]));
         let modified_code = Bytecode::new_raw(Bytes::from_static(&[0x60, 0x01, 0x00]));
 
-        let unchanged_info = AccountInfo::new(
-            U256::from(1_000),
-            3,
-            unchanged_code.hash_slow(),
-            unchanged_code.clone(),
-        );
-        let modified_pre_info = AccountInfo::new(
-            U256::from(5_000),
-            7,
-            modified_code.hash_slow(),
-            modified_code.clone(),
-        );
-        let modified_post_info = AccountInfo::new(
-            U256::from(4_500),
-            8,
-            modified_code.hash_slow(),
-            modified_code.clone(),
-        );
-
+        let unchanged_info = account_info(1_000, 3, &unchanged_code);
         let mut db = CacheDB::new(EmptyDB::default());
         db.insert_account_info(unchanged_addr, unchanged_info.clone());
-        db.insert_account_info(modified_addr, modified_pre_info);
+        db.insert_account_info(modified_addr, account_info(5_000, 7, &modified_code));
 
         let mut unchanged_acc = Account::from(unchanged_info);
         unchanged_acc.mark_touch();
-
-        let mut modified_acc = Account::from(modified_post_info);
+        let mut modified_acc = Account::from(account_info(4_500, 8, &modified_code));
         modified_acc.mark_touch();
         modified_acc.storage.insert(
             U256::from(1),
             EvmStorageSlot::new_changed(U256::from(10), U256::from(20), Default::default()),
         );
 
-        let mut state = EvmState::default();
-        state.insert(unchanged_addr, unchanged_acc);
-        state.insert(modified_addr, modified_acc);
-
+        let state =
+            EvmState::from_iter([(unchanged_addr, unchanged_acc), (modified_addr, modified_acc)]);
         let res_and_state: ResultAndState<revm::context_interface::result::HaltReason> =
             ResultAndState {
                 result: ExecutionResult::Success {
@@ -1166,20 +1148,20 @@ mod tests {
                 build_prestate_frame(&state, &cfg, &db, &default_ctx()).expect("local diff");
             assert_eq!(actual, expected, "disable_code={disable_code}");
 
-            let PreStateFrame::Diff(diff) = actual else {
-                panic!("expected DiffMode");
-            };
+            let PreStateFrame::Diff(diff) = actual else { panic!("expected DiffMode") };
             assert!(
                 !diff.pre.contains_key(&unchanged_addr) && !diff.post.contains_key(&unchanged_addr),
                 "accessed-but-unchanged account must be omitted (disable_code={disable_code})"
             );
             let pre_mod = diff.pre.get(&modified_addr).expect("modified account in pre");
             let post_mod = diff.post.get(&modified_addr).expect("modified account in post");
+            assert_eq!(
+                pre_mod.code,
+                (!disable_code).then(|| modified_code.original_bytes()),
+                "disable_code={disable_code}"
+            );
             if disable_code {
-                assert!(pre_mod.code.is_none(), "disableCode must omit pre code");
                 assert!(post_mod.code.is_none(), "disableCode must omit post code");
-            } else {
-                assert_eq!(pre_mod.code, Some(modified_code.original_bytes()));
             }
         }
     }

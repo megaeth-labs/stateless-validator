@@ -12,7 +12,7 @@ use std::{
 };
 
 use alloy_primitives::B256;
-use alloy_rpc_types_eth::{BlockId, BlockNumberOrTag, RpcBlockHash};
+use alloy_rpc_types_eth::{BlockId, BlockNumberOrTag};
 use alloy_rpc_types_trace::geth::GethDebugTracingOptions;
 use dashmap::DashMap;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
@@ -226,14 +226,12 @@ impl RpcContext {
             TraceError::Data(_) => (ErrorReason::TraceFailed, true, None),
             TraceError::Request(_) => (ErrorReason::TraceFailed, false, None),
             TraceError::ResponseTooLarge { limit } => {
-                metrics::record_response_oversized(method);
                 (ErrorReason::TraceLimitExceeded, false, Some(*limit as u64))
             }
             TraceError::Panic(_) => (ErrorReason::Internal, true, None),
             TraceError::Aborted(abort) => match abort {
                 TraceAbort::Timeout { .. } => (ErrorReason::TraceTimeout, false, None),
                 TraceAbort::StructLogBudget { limit } => {
-                    metrics::record_response_oversized(method);
                     (ErrorReason::TraceLimitExceeded, false, Some(*limit))
                 }
                 TraceAbort::CallFrameLimit { .. } | TraceAbort::LogLimit { .. } => {
@@ -247,10 +245,13 @@ impl RpcContext {
             BlockDataEvictionMetrics::new_for_method(method).record();
         }
         match oversized_limit {
-            Some(limit) => oversized_response_err(
-                format!("{}: {error}", jsonrpsee::types::error::OVERSIZED_RESPONSE_MSG),
-                limit,
-            ),
+            Some(limit) => {
+                metrics::record_response_oversized(method);
+                oversized_response_err(
+                    format!("{}: {error}", jsonrpsee::types::error::OVERSIZED_RESPONSE_MSG),
+                    limit,
+                )
+            }
             None => rpc_err(format!("Trace execution failed: {error}")),
         }
     }
@@ -273,44 +274,60 @@ impl RpcContext {
         Ok(module)
     }
 
-    /// The shared by-number prelude, encoding the reorg-safety invariant once for both
-    /// by-number handlers: resolve tag -> number -> canonical hash (local index first)
-    /// *before* the cache lookup, all on one request deadline; on a miss, fetch block data
-    /// by the resolved hash + number on the remaining budget (a tag resolution already
-    /// bound number -> hash in its one upstream response, so it skips the canonical-hash
-    /// step). Slow prelude stages are warned about here, where they are measured;
-    /// trace/serialize timing lives in [`compute_block_trace`] and cache-insert timing in
-    /// [`insert_cache`].
-    async fn lookup_block_by_number(
+    /// Shared block-lookup prelude for `debug_traceBlockByNumber`, `debug_traceBlockByHash`,
+    /// and `trace_block`: resolves `block_id` to its target hash (verifying canonicality for
+    /// by-number requests and EIP-1898 `requireCanonical: true` hashes *before* checking the
+    /// cache), checks [`ResponseCache`], and on a miss acquires an execution permit and fetches
+    /// block data under a single request deadline. Slow prelude stages are warned about here;
+    /// trace/serialize timing lives in [`compute_streaming_block_trace`] and cache-insert timing
+    /// in [`insert_cache`].
+    async fn lookup_block(
         &self,
         method: &'static str,
         resource: CachedResource,
         variant: Option<ResponseVariant>,
         weight: TraceWeight,
-        block_number: BlockNumberOrTag,
+        block_id: BlockId,
         start: Instant,
     ) -> Result<BlockLookup, jsonrpsee::types::ErrorObjectOwned> {
         let deadline = self.data_provider.fetch_deadline();
+        let (block_hash, known_number, resolve_ms, resolve_hash_ms) = match block_id {
+            BlockId::Number(block_number) => {
+                let t0 = Instant::now();
+                let (block_num, tag_hash) = self
+                    .data_provider
+                    .resolve_block_number(block_number, deadline)
+                    .await
+                    .map_err(|e| data_provider_failure(method, &e))?;
+                let resolve_ms = t0.elapsed().as_millis();
+                tracing::Span::current().record("block_number", block_num);
 
-        let t0 = Instant::now();
-        let (block_num, tag_hash) = self
-            .data_provider
-            .resolve_block_number(block_number, deadline)
-            .await
-            .map_err(|e| data_provider_failure(method, &e))?;
-        let resolve_ms = t0.elapsed().as_millis();
-        tracing::Span::current().record("block_number", block_num);
-
-        let t1 = Instant::now();
-        let block_hash = match tag_hash {
-            Some(hash) => hash,
-            None => self
-                .data_provider
-                .resolve_canonical_hash(block_num, deadline)
-                .await
-                .map_err(|e| data_provider_failure(method, &e))?,
+                let t1 = Instant::now();
+                let block_hash = match tag_hash {
+                    Some(hash) => hash,
+                    None => self
+                        .data_provider
+                        .resolve_canonical_hash(block_num, deadline)
+                        .await
+                        .map_err(|e| data_provider_failure(method, &e))?,
+                };
+                (block_hash, Some(block_num), resolve_ms, t1.elapsed().as_millis())
+            }
+            BlockId::Hash(rpc_hash) => {
+                let known_number = if rpc_hash.require_canonical == Some(true) {
+                    let num = self
+                        .data_provider
+                        .verify_canonical_hash(rpc_hash.block_hash, deadline)
+                        .await
+                        .map_err(|e| data_provider_failure(method, &e))?;
+                    tracing::Span::current().record("block_number", num);
+                    Some(num)
+                } else {
+                    None
+                };
+                (rpc_hash.block_hash, known_number, 0, 0)
+            }
         };
-        let resolve_hash_ms = t1.elapsed().as_millis();
 
         if let Some(cached) =
             check_cache(&self.response_cache, resource, block_hash, variant, method, start)
@@ -327,10 +344,13 @@ impl RpcContext {
         let t2 = Instant::now();
         let data = self
             .data_provider
-            .get_block_data(block_hash, Some(block_num), deadline)
+            .get_block_data(block_hash, known_number, deadline)
             .await
             .map_err(|e| data_provider_failure(method, &e))?;
         let fetch_ms = t2.elapsed().as_millis();
+        if known_number.is_none() {
+            tracing::Span::current().record("block_number", data.block.header.number);
+        }
 
         if resolve_ms >= SLOW_STAGE_THRESHOLD_MS ||
             resolve_hash_ms >= SLOW_STAGE_THRESHOLD_MS ||
@@ -338,61 +358,14 @@ impl RpcContext {
         {
             warn!(
                 method,
-                block_number = block_num,
+                block_number = data.block.header.number,
                 resolve_ms = resolve_ms as u64,
                 resolve_hash_ms = resolve_hash_ms as u64,
                 fetch_data_ms = fetch_ms as u64,
-                "by-number lookup slow stages detected"
+                "block lookup slow stages detected"
             );
         }
 
-        Ok(BlockLookup::Fetched(data, permit))
-    }
-
-    /// The shared by-hash prelude for `debug_traceBlockByHash` and hash-addressed `trace_block`:
-    /// verifies canonicality first when EIP-1898 `requireCanonical: true` is set, checks the
-    /// response cache under `block_hash`, and on a miss acquires an execution permit and fetches
-    /// block data under a single request deadline.
-    async fn lookup_block_by_hash(
-        &self,
-        method: &'static str,
-        resource: CachedResource,
-        variant: Option<ResponseVariant>,
-        weight: TraceWeight,
-        rpc_hash: RpcBlockHash,
-        start: Instant,
-    ) -> Result<BlockLookup, jsonrpsee::types::ErrorObjectOwned> {
-        let block_hash = rpc_hash.block_hash;
-        let (deadline, known_number) = if rpc_hash.require_canonical == Some(true) {
-            let deadline = self.data_provider.fetch_deadline();
-            let num = self
-                .data_provider
-                .verify_canonical_hash(block_hash, deadline)
-                .await
-                .map_err(|e| data_provider_failure(method, &e))?;
-            tracing::Span::current().record("block_number", num);
-            (Some(deadline), Some(num))
-        } else {
-            (None, None)
-        };
-
-        if let Some(cached) =
-            check_cache(&self.response_cache, resource, block_hash, variant, method, start)
-        {
-            return Ok(BlockLookup::Cached(cached));
-        }
-
-        // Minted once and used for both the permit wait and the fetch, so the queue is carved
-        // out of the request's budget rather than added on top of it; the permit moves into
-        // the blocking trace task and stays held until worker exit.
-        let deadline = deadline.unwrap_or_else(|| self.data_provider.fetch_deadline());
-        let permit = self.acquire_execution(method, weight, deadline).await?;
-        let data = match known_number {
-            Some(num) => self.data_provider.get_block_data(block_hash, Some(num), deadline).await,
-            None => self.data_provider.get_block_data_by_hash(block_hash, deadline).await,
-        }
-        .map_err(|e| data_provider_failure(method, &e))?;
-        tracing::Span::current().record("block_number", data.block.header.number);
         Ok(BlockLookup::Fetched(data, permit))
     }
 
@@ -522,7 +495,7 @@ impl RpcContext {
     }
 }
 
-/// Outcome of [`RpcContext::lookup_block_by_number`].
+/// Outcome of [`RpcContext::lookup_block`].
 enum BlockLookup {
     /// Served straight from the response cache.
     Cached(RawJson),
@@ -878,12 +851,12 @@ impl DebugTraceRpcServer for RpcContext {
             classify_and_gate(METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER, &opts)?;
 
         let (data, permit) = match self
-            .lookup_block_by_number(
+            .lookup_block(
                 METHOD_DEBUG_TRACE_BLOCK_BY_NUMBER,
                 CachedResource::DebugTraceBlock,
                 variant,
                 weight,
-                block_number,
+                BlockId::Number(block_number),
                 start,
             )
             .await?
@@ -911,7 +884,7 @@ impl DebugTraceRpcServer for RpcContext {
         Ok(result)
     }
 
-    #[tracing::instrument(level = "trace", skip(self, opts))]
+    #[tracing::instrument(level = "trace", skip(self, opts), fields(block_number))]
     async fn trace_block_by_hash(
         &self,
         block_hash: B256,
@@ -925,12 +898,12 @@ impl DebugTraceRpcServer for RpcContext {
             classify_and_gate(METHOD_DEBUG_TRACE_BLOCK_BY_HASH, &opts)?;
 
         let (data, permit) = match self
-            .lookup_block_by_hash(
+            .lookup_block(
                 METHOD_DEBUG_TRACE_BLOCK_BY_HASH,
                 CachedResource::DebugTraceBlock,
                 variant,
                 weight,
-                block_hash.into(),
+                BlockId::hash(block_hash),
                 start,
             )
             .await?
@@ -1079,31 +1052,17 @@ impl TraceRpcServer for RpcContext {
         metrics::record_request_shape(METHOD_TRACE_BLOCK, "default");
 
         // `trace_block` takes no tracer options, so its variant is always `Default`.
-        let lookup = match block_id {
-            BlockId::Number(block_number) => {
-                self.lookup_block_by_number(
-                    METHOD_TRACE_BLOCK,
-                    CachedResource::TraceBlock,
-                    Some(ResponseVariant::Default),
-                    TraceWeight::Normal,
-                    block_number,
-                    start,
-                )
-                .await?
-            }
-            BlockId::Hash(rpc_hash) => {
-                self.lookup_block_by_hash(
-                    METHOD_TRACE_BLOCK,
-                    CachedResource::TraceBlock,
-                    Some(ResponseVariant::Default),
-                    TraceWeight::Normal,
-                    rpc_hash,
-                    start,
-                )
-                .await?
-            }
-        };
-        let (data, permit) = match lookup {
+        let (data, permit) = match self
+            .lookup_block(
+                METHOD_TRACE_BLOCK,
+                CachedResource::TraceBlock,
+                Some(ResponseVariant::Default),
+                TraceWeight::Normal,
+                block_id,
+                start,
+            )
+            .await?
+        {
             BlockLookup::Cached(cached) => return Ok(cached),
             BlockLookup::Fetched(data, permit) => (data, permit),
         };
@@ -1137,7 +1096,7 @@ impl TraceRpcServer for RpcContext {
 
         // Refused capacity is surfaced as a real error, never degraded to the `null` below:
         // a client that reads `null` learns "no such transaction" and does not back off.
-        // One deadline for the wait and the fetch; see `trace_block_by_hash`.
+        // One deadline for the wait and the fetch; see `lookup_block`.
         let deadline = self.data_provider.fetch_deadline();
         let permit =
             self.acquire_execution(METHOD_TRACE_TRANSACTION, TraceWeight::Normal, deadline).await?;

@@ -53,7 +53,6 @@ pub trait BlockStore: ChainStore + DivergenceLookups {
         &self,
         block_hash: BlockHash,
     ) -> StoreResult<(Block<Transaction>, LightWitness)>;
-    fn get_block_number_by_hash(&self, block_hash: BlockHash) -> StoreResult<Option<BlockNumber>>;
 }
 
 /// Block storage and chain tracking database for debug-trace-server.
@@ -218,27 +217,6 @@ impl ServerDB {
 
         Ok((block, witness))
     }
-
-    /// Looks up the block number of a locally stored block by hash without decoding its
-    /// transactions or witness. Returns `Ok(None)` when absent from `BLOCK_DATA`.
-    pub fn get_block_number_by_hash(
-        &self,
-        block_hash: BlockHash,
-    ) -> StoreResult<Option<BlockNumber>> {
-        #[derive(serde::Deserialize)]
-        struct BlockNumberOnly {
-            number: alloy_primitives::U64,
-        }
-
-        let read_txn = self.store.begin_read()?;
-        let block_data = read_txn.open_table(BLOCK_DATA).store_err()?;
-        let Some(bytes) = block_data.get(block_hash.0).store_err()? else {
-            return Ok(None);
-        };
-        let parsed: BlockNumberOnly = serde_json::from_slice(&bytes.value())
-            .map_err(|e| StoreError::Corrupt(format!("block header number decode: {e}")))?;
-        Ok(Some(parsed.number.to()))
-    }
 }
 
 impl ContractStore for ServerDB {
@@ -298,10 +276,6 @@ impl BlockStore for ServerDB {
         block_hash: BlockHash,
     ) -> StoreResult<(Block<Transaction>, LightWitness)> {
         ServerDB::get_block_and_witness(self, block_hash)
-    }
-
-    fn get_block_number_by_hash(&self, block_hash: BlockHash) -> StoreResult<Option<BlockNumber>> {
-        ServerDB::get_block_number_by_hash(self, block_hash)
     }
 }
 
@@ -369,16 +343,6 @@ pub(crate) mod test_support {
             self.block_data
                 .clone()
                 .ok_or(StoreError::MissingData { kind: MissingDataKind::Block, block_hash })
-        }
-        fn get_block_number_by_hash(
-            &self,
-            block_hash: BlockHash,
-        ) -> StoreResult<Option<BlockNumber>> {
-            Ok(self
-                .block_data
-                .as_ref()
-                .filter(|(b, _)| b.header.hash == block_hash)
-                .map(|(b, _)| b.header.number))
         }
     }
 
@@ -558,8 +522,6 @@ mod tests {
             db.get_block_and_witness(BlockHash::from(block_hash)).unwrap();
         assert_eq!(retrieved_block.header.number, 10);
         assert_eq!(retrieved_block.header.hash, block_hash);
-        assert_eq!(db.get_block_number_by_hash(BlockHash::from(block_hash)).unwrap(), Some(10));
-        assert_eq!(db.get_block_number_by_hash(BlockHash::from([0xEEu8; 32])).unwrap(), None);
     }
 
     #[test]

@@ -163,7 +163,8 @@ pub enum ErrorReason {
     DeadlineWitness,
     /// The block-pipeline deadline elapsed (header, full block, contracts, tag resolution).
     DeadlineBlock,
-    /// Deterministically absent: unknown transaction, or a transaction still pending.
+    /// Deterministically absent or non-canonical: unknown or pending transaction, unknown block,
+    /// or non-canonical block under `requireCanonical: true`.
     NotFound,
     /// Rejected at the boundary before any fetch (malformed `tracerConfig`, invalid `timeout`,
     /// or unsupported tracer).
@@ -625,7 +626,7 @@ const CANONICAL_HASH_RESOLUTION_TOTAL: &str = "debug_trace_canonical_hash_resolu
 /// error, and upstream has no miss — a missing block is an error from the retry loop).
 /// `source = "tip_seed"` (`"ok"` | `"error"`) counts the throttled `eth_blockNumber`
 /// fetches that teach the memo's depth gate the tip when no other tip source exists.
-/// `source = "tag"` (`"ok"` | `"error"`) counts `latest`/`finalized`/`safe` resolutions,
+/// `source = "tag"` (`"ok"` | `"error"`) counts `latest`/`pending`/`finalized`/`safe` resolutions,
 /// which bind number → hash in their single header fetch instead of resolving through
 /// the tiers above.
 pub fn record_canonical_hash_resolution(source: &'static str, outcome: &'static str) {
@@ -968,7 +969,8 @@ fn pre_register_all_metrics() {
                 .increment(0);
         }
     }
-    // Only Parity `trace_transaction` degrades a failure to a null result.
+    // Only Parity `trace_transaction` degrades a failure to a null result (today only `NotFound`;
+    // `DeadlineWitness` / `DeadlineBlock` stay pre-registered at 0 for dashboard compatibility).
     for reason in [ErrorReason::DeadlineWitness, ErrorReason::DeadlineBlock, ErrorReason::NotFound]
     {
         counter!(RPC_NULL_RESULTS_TOTAL, "method" => METHOD_TRACE_TRANSACTION, "reason" => reason.as_str())

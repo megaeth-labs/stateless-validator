@@ -660,25 +660,21 @@ impl DataProvider {
         block_hash: B256,
         deadline: Instant,
     ) -> DataProviderResult<u64> {
-        let block_num = match self
-            .block_data_cache
-            .as_ref()
-            .and_then(|c| c.peek_block_number(&block_hash))
-            .or_else(|| self.db_block_number_by_hash(block_hash))
-        {
-            Some(num) => num,
-            None => {
-                self.rpc_client
-                    .find_header_with_deadline(
-                        BlockId::Hash(block_hash.into()),
-                        true,
-                        Some(deadline),
-                    )
-                    .await?
-                    .ok_or(DataProviderError::BlockNotFound(block_hash))?
-                    .number
-            }
-        };
+        let block_num =
+            match self.block_data_cache.as_ref().and_then(|c| c.peek_block_number(&block_hash)) {
+                Some(num) => num,
+                None => {
+                    self.rpc_client
+                        .find_header_with_deadline(
+                            BlockId::Hash(block_hash.into()),
+                            true,
+                            Some(deadline),
+                        )
+                        .await?
+                        .ok_or(DataProviderError::BlockNotFound(block_hash))?
+                        .number
+                }
+            };
         let canonical = self.resolve_canonical_hash(block_num, deadline).await?;
         if canonical != block_hash {
             return Err(DataProviderError::NonCanonicalBlock {
@@ -687,34 +683,6 @@ impl DataProvider {
             });
         }
         Ok(block_num)
-    }
-
-    /// Reads the block number for `block_hash` from the local DB when configured, logging and
-    /// falling through to upstream RPC on backend errors.
-    fn db_block_number_by_hash(&self, block_hash: B256) -> Option<u64> {
-        let db = self.db.as_deref()?;
-        match db.get_block_number_by_hash(block_hash) {
-            Ok(num) => num,
-            Err(e) => {
-                warn!(
-                    block_hash = %block_hash,
-                    error = %e,
-                    "Local block-number lookup failed; falling back to RPC",
-                );
-                None
-            }
-        }
-    }
-
-    /// Gets block data by block hash with single-flight coalescing, minting its own
-    /// deadline. Entry point for callers without a shared budget; handlers on a shared
-    /// per-request budget use [`Self::get_block_data`] with the tail of their deadline.
-    pub async fn get_block_data_by_hash(
-        &self,
-        block_hash: B256,
-        deadline: Instant,
-    ) -> DataProviderResult<Arc<BlockData>> {
-        self.get_block_data(block_hash, None, deadline).await
     }
 
     /// Tiered block-data lookup: memory cache → local DB → single-flight RPC fetch, all

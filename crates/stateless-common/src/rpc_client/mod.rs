@@ -744,8 +744,9 @@ impl RpcClient {
 
     /// Deadline-aware counterpart of [`Self::find_header`].
     ///
-    /// Returns `Ok(None)` immediately when the upstream endpoint answers `null` (no retry spin),
-    /// while transport, RPC, and header-verification failures still retry up to `deadline`.
+    /// Returns `Ok(None)` immediately when the queried provider answers `null` without retrying or
+    /// polling backup providers (consistent with [`Self::get_transaction_by_hash_with_deadline`]);
+    /// transport, RPC, and header-verification failures still retry up to `deadline`.
     pub async fn find_header_with_deadline(
         &self,
         block_id: BlockId,

@@ -219,7 +219,8 @@ fn test_context(
     chain_spec: ChainSpec,
 ) -> RpcContext {
     let url = crate::data_provider::test_support::hanging_url();
-    let provider = provider_for(&url, &url, block_data_cache, noop_contract_cache(), 1);
+    let provider =
+        provider_for(&url, &url, block_data_cache, noop_contract_cache(), Duration::from_secs(1));
     let trace_pool = TracePool::new(2, TraceLimits::default()).expect("test trace pool");
     RpcContext::new(provider, Arc::new(chain_spec), response_cache, None, trace_pool, usize::MAX)
 }
@@ -397,8 +398,9 @@ fn cache_status_context(
     )
 }
 
-/// Eviction rule at `trace_failure_to_rpc_err`: data errors drop cached block data, while
-/// bounded aborts (`CallFrameLimit`, `Timeout`, etc.) leave healthy block data intact.
+/// Eviction and error-code rule at `trace_failure_to_rpc_err`: data errors drop cached block
+/// data, while bounded aborts (`CallFrameLimit`, `Timeout`, etc.) leave healthy block data intact;
+/// both map to `-32000` with no oversized `data` payload.
 #[tokio::test]
 async fn trace_failure_evicts_block_data_only_for_data_errors() {
     let (syn_spec, syn_data) = synthetic_block_with_bytecode(wide_calls_bytecode(50), 5_000_000);
@@ -408,13 +410,15 @@ async fn trace_failure_evicts_block_data_only_for_data_errors() {
         TraceLimits { max_call_frames: 10, ..TraceLimits::default() },
         None,
     );
-    ctx.trace_block_by_hash(hash, Some(call_tracer())).await.unwrap_err();
+    let err = ctx.trace_block_by_hash(hash, Some(call_tracer())).await.unwrap_err();
+    assert_eq!((err.code(), err.data().is_none()), (ERROR_CODE_INTERNAL, true));
     assert_eq!(bc.stats().entry_count, 1, "bounded aborts must not evict healthy block data");
 
     let mut data = fixture_block_data();
     data.witness = crate::server_db::test_support::empty_light_witness().into();
     let (ctx, hash, bc) = cached_ctx(fixture_chain_spec(), data, TraceLimits::default(), None);
-    ctx.trace_block_by_hash(hash, None).await.unwrap_err();
+    let err = ctx.trace_block_by_hash(hash, None).await.unwrap_err();
+    assert_eq!((err.code(), err.data().is_none()), (ERROR_CODE_INTERNAL, true));
     assert_eq!(bc.stats().entry_count, 0, "a data error must evict the poisoned entry");
 }
 
@@ -484,32 +488,6 @@ fn invalid_tracer_config_maps_to_invalid_params() {
 }
 
 #[test]
-fn unsupported_tracer_maps_to_method_not_supported() {
-    for (payload, expected_msg) in [
-        (serde_json::json!({"tracer": "erc7562Tracer"}), "unsupported tracer: erc7562_tracer"),
-        (serde_json::json!({"tracer": "{fault: () => {}}"}), "unsupported tracer: js_tracer"),
-        (serde_json::json!({"tracer": "unknownTracer"}), "unsupported tracer: js_tracer"),
-        (
-            serde_json::json!({"tracer": "muxTracer", "tracerConfig": {"erc7562Tracer": {}}}),
-            "unsupported tracer: erc7562_tracer in mux_tracer",
-        ),
-        (
-            serde_json::json!({"tracer": "muxTracer", "tracerConfig": {"{fault: () => {}}": {}}}),
-            "unsupported tracer: js_tracer in mux_tracer",
-        ),
-        (
-            serde_json::json!({"tracer": "muxTracer", "tracerConfig": {"unknownTracer": {}}}),
-            "unsupported tracer: js_tracer in mux_tracer",
-        ),
-    ] {
-        let opts: GethDebugTracingOptions = serde_json::from_value(payload.clone()).unwrap();
-        let err = classify_and_gate("test_method", &opts).unwrap_err();
-        assert_eq!(err.code(), ERROR_CODE_UNSUPPORTED, "payload={payload}");
-        assert!(err.message().contains(expected_msg), "payload={payload}, msg={}", err.message());
-    }
-}
-
-#[test]
 fn test_timed_alias_duplicate_rejected() {
     // Registering the same alias twice should fail
     let mut module = jsonrpsee::server::RpcModule::new(());
@@ -535,7 +513,7 @@ fn provider_for(
     witness_url: &str,
     block_cache: Option<Arc<BlockDataCache>>,
     contracts: Arc<stateless_db::ContractCache>,
-    fetch_timeout_secs: u64,
+    fetch_timeout: Duration,
 ) -> Arc<DataProvider> {
     let rpc = RpcClient::new_with_config(
         &[block_url],
@@ -550,7 +528,7 @@ fn provider_for(
         block_cache,
         contracts,
         WitnessFetchConfig::with_defaults(DEFAULT_WITNESS_TIMEOUT_SECS),
-        Duration::from_secs(fetch_timeout_secs),
+        fetch_timeout,
         1024,
     ))
 }
@@ -593,7 +571,8 @@ async fn mock_tx_context(
     .await;
     let bc = Arc::new(BlockDataCache::new(64 * 1024 * 1024));
     bc.insert(data.block.header.hash, Arc::new(data));
-    let provider = provider_for(&url, &url, Some(bc), noop_contract_cache(), 5);
+    let provider =
+        provider_for(&url, &url, Some(bc), noop_contract_cache(), Duration::from_secs(5));
     let ctx = RpcContext::new(
         provider,
         Arc::new(spec),
@@ -713,6 +692,7 @@ async fn early_rejections_timeout_clamping_and_coalesced_deadlines() {
     let ctx = test_context(None, None, ChainSpec::default());
     for (json, expected_code, needle) in [
         (r#"{"tracer":"{fault:()=>{}}"}"#, ERROR_CODE_UNSUPPORTED, "unsupported tracer: js_tracer"),
+        (r#"{"tracer":"unknownTracer"}"#, ERROR_CODE_UNSUPPORTED, "unsupported tracer: js_tracer"),
         (
             r#"{"tracer":"erc7562Tracer"}"#,
             ERROR_CODE_UNSUPPORTED,
@@ -725,6 +705,11 @@ async fn early_rejections_timeout_clamping_and_coalesced_deadlines() {
         ),
         (
             r#"{"tracer":"muxTracer","tracerConfig":{"{fault:()=>{}}":{}}}"#,
+            ERROR_CODE_UNSUPPORTED,
+            "unsupported tracer: js_tracer in mux_tracer",
+        ),
+        (
+            r#"{"tracer":"muxTracer","tracerConfig":{"unknownTracer":{}}}"#,
             ERROR_CODE_UNSUPPORTED,
             "unsupported tracer: js_tracer in mux_tracer",
         ),
@@ -823,7 +808,7 @@ async fn client_timeout_does_not_cancel_slow_witness_fetch_and_warms_cache() {
         contracts.insert(&fixture.contracts.into_iter().collect::<Vec<_>>()).unwrap();
         let bc = Arc::new(BlockDataCache::new(64 * 1024 * 1024));
         let ctx = RpcContext::new(
-            provider_for(&b_url, &w_url, Some(Arc::clone(&bc)), contracts, 5),
+            provider_for(&b_url, &w_url, Some(Arc::clone(&bc)), contracts, Duration::from_secs(5)),
             Arc::new(fixture_chain_spec()),
             None,
             None,
@@ -850,8 +835,7 @@ async fn client_timeout_does_not_cancel_slow_witness_fetch_and_warms_cache() {
 }
 
 /// Oversized struct-logger and streaming responses return `-32008` (`OVERSIZED_RESPONSE_CODE`)
-/// with structured `data` without evicting cached block data, while genuine internal/limit/timeout
-/// failures remain `-32000`.
+/// with structured `data` without evicting cached block data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversized_struct_log_and_response_map_to_32008_with_data() {
     let assert_oversized = |err: jsonrpsee::types::ErrorObjectOwned, limit: u64| {
@@ -890,25 +874,60 @@ async fn oversized_struct_log_and_response_map_to_32008_with_data() {
     tx_ctx.max_response_size = 16;
     let err = tx_ctx.trace_transaction(tx_hash, Some(call_tracer())).await.unwrap_err();
     assert_oversized(err, 16);
+}
 
-    // 4. Genuine execution/limit/timeout/data failures remain -32000 with no oversized data.
-    let (w_spec, w_data) = synthetic_block_with_bytecode(wide_calls_bytecode(50), 5_000_000);
-    let (ctx, hash, _) = cached_ctx(
-        w_spec,
-        w_data,
-        TraceLimits { max_call_frames: 10, ..TraceLimits::default() },
+fn fixture_ctx(
+    block_url: &str,
+    witness_url: &str,
+    block_cache: Option<Arc<BlockDataCache>>,
+    fetch_timeout: Duration,
+) -> RpcContext {
+    RpcContext::new(
+        provider_for(block_url, witness_url, block_cache, noop_contract_cache(), fetch_timeout),
+        Arc::new(fixture_chain_spec()),
         None,
-    );
-    let err = ctx.trace_block_by_hash(hash, Some(call_tracer())).await.unwrap_err();
-    assert_eq!(err.code(), ERROR_CODE_INTERNAL);
-    assert!(err.data().is_none());
+        None,
+        TracePool::new(1, TraceLimits::default()).unwrap(),
+        usize::MAX,
+    )
+}
 
-    let mut bad = fixture_block_data();
-    bad.witness = crate::server_db::test_support::empty_light_witness().into();
-    let (ctx, hash, _) = cached_ctx(fixture_chain_spec(), bad, TraceLimits::default(), None);
-    let err = ctx.trace_block_by_hash(hash, None).await.unwrap_err();
-    assert_eq!(err.code(), ERROR_CODE_INTERNAL);
-    assert!(err.data().is_none());
+async fn rpc_call(
+    module: &jsonrpsee::server::RpcModule<()>,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let req = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        .to_string();
+    let (resp, _) = module.raw_json_request(&req, 1).await.unwrap();
+    serde_json::from_str(resp.get()).unwrap()
+}
+
+fn with_metrics_rt<T, F: Future<Output = T>>(f: F) -> (T, impl Fn(&str, ErrorReason) -> u64) {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let out = ::metrics::with_local_recorder(&recorder, || rt.block_on(f));
+    let snap = snapshotter.snapshot().into_vec();
+    let errors = move |method: &str, reason: ErrorReason| -> u64 {
+        snap.iter()
+            .filter_map(|(ck, _, _, val)| match val {
+                metrics_util::debugging::DebugValue::Counter(v)
+                    if ck.key().name() == "debug_trace_rpc_errors_total" &&
+                        ck.key()
+                            .labels()
+                            .any(|l| l.key() == "method" && l.value() == method) &&
+                        ck.key()
+                            .labels()
+                            .any(|l| l.key() == "reason" && l.value() == reason.as_str()) =>
+                {
+                    Some(*v)
+                }
+                _ => None,
+            })
+            .sum()
+    };
+    (out, errors)
 }
 
 /// `"pending"` resolves as `"latest"` on both `debug_traceBlockByNumber` and `trace_block`;
@@ -947,41 +966,29 @@ async fn pending_tag_and_trace_block_block_id_variants() {
 
     let bc = Arc::new(BlockDataCache::new(64 * 1024 * 1024));
     bc.insert(block_hash, Arc::new(fixture));
-    let ctx = RpcContext::new(
-        provider_for(&url, &url, Some(bc), noop_contract_cache(), 5),
-        Arc::new(fixture_chain_spec()),
-        None,
-        None,
-        TracePool::new(2, TraceLimits::default()).unwrap(),
-        usize::MAX,
-    );
-    let module = ctx.into_rpc_module().unwrap();
-
-    let call = |method: &str, params: serde_json::Value| {
-        let req =
-            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-                .to_string();
-        let module = module.clone();
-        async move {
-            let (resp, _) = module.raw_json_request(&req, 1).await.unwrap();
-            serde_json::from_str::<serde_json::Value>(resp.get()).unwrap()
-        }
-    };
+    let module =
+        fixture_ctx(&url, &url, Some(bc), Duration::from_secs(5)).into_rpc_module().unwrap();
 
     // debug_traceBlockByNumber("pending") matches numeric block trace.
     let num_hex = format!("{block_num:#x}");
-    let by_num =
-        call("debug_traceBlockByNumber", serde_json::json!([num_hex, {"tracer": "callTracer"}]))
-            .await;
-    let by_pending =
-        call("debug_traceBlockByNumber", serde_json::json!(["pending", {"tracer": "callTracer"}]))
-            .await;
+    let by_num = rpc_call(
+        &module,
+        "debug_traceBlockByNumber",
+        serde_json::json!([num_hex, {"tracer": "callTracer"}]),
+    )
+    .await;
+    let by_pending = rpc_call(
+        &module,
+        "debug_traceBlockByNumber",
+        serde_json::json!(["pending", {"tracer": "callTracer"}]),
+    )
+    .await;
     assert_eq!(by_pending["result"], by_num["result"]);
     assert!(by_pending["result"].is_array());
 
     // trace_block accepts numeric, pending, bare 32-byte hash, EIP-1898 blockNumber/blockHash,
     // and canonical requireCanonical=true — all returning identical Parity traces.
-    let expected_parity = call("trace_block", serde_json::json!([num_hex])).await;
+    let expected_parity = rpc_call(&module, "trace_block", serde_json::json!([num_hex])).await;
     assert!(expected_parity["result"].is_array());
     for param in [
         serde_json::json!("pending"),
@@ -992,12 +999,13 @@ async fn pending_tag_and_trace_block_block_id_variants() {
         serde_json::json!({"blockHash": block_hash, "requireCanonical": false}),
         serde_json::json!({"blockHash": block_hash, "requireCanonical": true}),
     ] {
-        let resp = call("trace_block", serde_json::json!([param])).await;
+        let resp = rpc_call(&module, "trace_block", serde_json::json!([param])).await;
         assert_eq!(resp["result"], expected_parity["result"], "param={param}");
     }
 
     // EIP-1898 requireCanonical=true rejects a non-canonical block hash with -32001.
-    let non_canon = call(
+    let non_canon = rpc_call(
+        &module,
         "trace_block",
         serde_json::json!([{"blockHash": other_hash, "requireCanonical": true}]),
     )
@@ -1009,7 +1017,7 @@ async fn pending_tag_and_trace_block_block_id_variants() {
         ("debug_traceBlockByNumber", serde_json::json!(["certified", {}])),
         ("trace_block", serde_json::json!(["certified"])),
     ] {
-        let resp = call(method, params).await;
+        let resp = rpc_call(&module, method, params).await;
         assert_eq!(
             resp["error"]["code"],
             jsonrpsee::types::error::INVALID_PARAMS_CODE,
@@ -1020,164 +1028,75 @@ async fn pending_tag_and_trace_block_block_id_variants() {
     srv.stop().unwrap();
 }
 
-fn recorded_error_count(
-    snap: &[(
-        metrics_util::CompositeKey,
-        Option<::metrics::Unit>,
-        Option<::metrics::SharedString>,
-        metrics_util::debugging::DebugValue,
-    )],
-    method: &str,
-    reason: &str,
-) -> u64 {
-    snap.iter()
-        .filter_map(|(ck, _, _, val)| {
-            let k = ck.key();
-            if k.name() != "debug_trace_rpc_errors_total" {
-                return None;
-            }
-            let labels: Vec<(&str, &str)> = k.labels().map(|l| (l.key(), l.value())).collect();
-            if labels.contains(&("method", method)) && labels.contains(&("reason", reason)) {
-                match val {
-                    metrics_util::debugging::DebugValue::Counter(v) => Some(*v),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        })
-        .sum()
-}
-
 /// `trace_transaction` returns `null` only when the transaction is genuinely missing or still
 /// pending, and propagates fetch timeouts (both tx-lookup and witness timeouts) as EIP-1474
 /// `-32002` (`Resource unavailable`) RPC errors with `deadline_block` / `deadline_witness`
 /// metric attribution rather than `-32001` or silent `null`.
 #[test]
 fn trace_transaction_returns_null_on_not_found_and_errors_on_timeout() {
-    use metrics_util::debugging::DebuggingRecorder;
+    let ((), errors) = with_metrics_rt(async {
+        let fixture = fixture_block_data();
+        let mined_tx = fixture.block.transactions.as_transactions().unwrap()[0].clone();
+        let mined_hash = mined_tx.inner.tx_hash();
+        let pending_hash = B256::repeat_byte(0x02);
+        let missing_hash = B256::repeat_byte(0x01);
+        let mut pending_tx = mined_tx.clone();
+        pending_tx.block_hash = None;
+        pending_tx.transaction_index = None;
 
-    let recorder = DebuggingRecorder::new();
-    let snapshotter = recorder.snapshotter();
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-
-    ::metrics::with_local_recorder(&recorder, || {
-        rt.block_on(async {
-            let fixture = fixture_block_data();
-            let mined_tx = fixture.block.transactions.as_transactions().unwrap()[0].clone();
-            let tx_hash = mined_tx.inner.tx_hash();
-            let mut pending_tx = mined_tx.clone();
-            pending_tx.block_hash = None;
-            pending_tx.transaction_index = None;
-
-            let make_ctx = |block_url: &str, witness_url: &str| {
-                let cfg = RpcClientConfig {
-                    rpc_retry: stateless_common::BackoffPolicy::new(
-                        Duration::from_millis(1),
-                        Duration::from_millis(2),
-                    ),
-                    per_attempt_timeout: Duration::from_millis(100),
-                    ..RpcClientConfig::trace_server()
+        let (srv, url) = serve((mined_tx, pending_tx, fixture.block.clone()), |m| {
+            m.register_method("eth_getTransactionByHash", move |params, (mined, pending, _), _| {
+                let (h,): (B256,) = params.parse().unwrap();
+                let resp = if h == mined_hash {
+                    serde_json::to_value(mined).unwrap()
+                } else if h == pending_hash {
+                    serde_json::to_value(pending).unwrap()
+                } else {
+                    serde_json::Value::Null
                 };
-                let rpc =
-                    RpcClient::new_with_config(&[block_url], &[witness_url], cfg, None).unwrap();
-                let provider = Arc::new(DataProvider::new(
-                    Arc::new(rpc),
-                    None,
-                    None,
-                    noop_contract_cache(),
-                    WitnessFetchConfig::with_defaults(1),
-                    Duration::from_millis(300),
-                    1024,
-                ));
-                RpcContext::new(
-                    provider,
-                    Arc::new(fixture_chain_spec()),
-                    None,
-                    None,
-                    TracePool::new(1, TraceLimits::default()).unwrap(),
-                    usize::MAX,
-                )
-            };
-
-            // 1. TransactionNotFound (`eth_getTransactionByHash` -> null) returns JSON `null`.
-            let (srv_none, url_none) = serve((), |m| {
-                m.register_method("eth_getTransactionByHash", |_, _, _| {
-                    Ok::<_, jsonrpsee::types::ErrorObjectOwned>(serde_json::Value::Null)
-                })
-                .unwrap();
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(resp)
             })
-            .await;
-            let res =
-                make_ctx(&url_none, &url_none).trace_parity_transaction(tx_hash).await.unwrap();
-            assert_eq!(res.as_str(), "null");
-            srv_none.stop().unwrap();
-
-            // 2. TransactionPending (no block_hash) returns JSON `null`.
-            let (srv_pending, url_pending) = serve(pending_tx, |m| {
-                m.register_method("eth_getTransactionByHash", |_, tx, _| {
-                    Ok::<_, jsonrpsee::types::ErrorObjectOwned>(tx.clone())
-                })
-                .unwrap();
+            .unwrap();
+            m.register_method("eth_getBlockByHash", |_, (_, _, b), _| {
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(b.clone())
             })
-            .await;
-            let res = make_ctx(&url_pending, &url_pending)
-                .trace_parity_transaction(tx_hash)
-                .await
-                .unwrap();
-            assert_eq!(res.as_str(), "null");
-            srv_pending.stop().unwrap();
-
-            // 3. Block/tx lookup Timeout propagates as -32002 (NOT -32001, NOT `null`).
-            let hanging = crate::data_provider::test_support::hanging_url();
-            let err = make_ctx(&hanging, &hanging)
-                .trace_parity_transaction(tx_hash)
-                .await
-                .expect_err("lookup timeout must propagate as RPC error");
-            assert_eq!(err.code(), ERROR_CODE_RESOURCE_UNAVAILABLE);
-            assert_ne!(err.code(), ERROR_CODE_NOT_FOUND);
-            assert!(err.message().contains("exceeded deadline"), "message: {}", err.message());
-
-            // 4. Witness fetch Timeout after successful tx resolution propagates as -32002.
-            let (srv_block, url_block) = serve((mined_tx, fixture.block.clone()), |m| {
-                m.register_method("eth_getTransactionByHash", |_, (tx, _), _| {
-                    Ok::<_, jsonrpsee::types::ErrorObjectOwned>(tx.clone())
-                })
-                .unwrap();
-                m.register_method("eth_getBlockByHash", |_, (_, b), _| {
-                    Ok::<_, jsonrpsee::types::ErrorObjectOwned>(b.clone())
-                })
-                .unwrap();
-            })
-            .await;
-            let err = make_ctx(&url_block, &hanging)
-                .trace_parity_transaction(tx_hash)
-                .await
-                .expect_err("witness timeout must propagate as RPC error");
-            assert_eq!(err.code(), ERROR_CODE_RESOURCE_UNAVAILABLE);
-            assert_ne!(err.code(), ERROR_CODE_NOT_FOUND);
-            assert!(
-                err.message().contains("witness fetch exceeded deadline"),
-                "msg: {}",
-                err.message()
-            );
-            srv_block.stop().unwrap();
+            .unwrap();
         })
+        .await;
+
+        let make_ctx = |b: &str, w: &str| fixture_ctx(b, w, None, Duration::from_millis(300));
+        let hanging = crate::data_provider::test_support::hanging_url();
+
+        // 1 & 2. Missing and pending txs both return JSON `null`.
+        let ok_ctx = make_ctx(&url, &url);
+        for h in [missing_hash, pending_hash] {
+            assert_eq!(ok_ctx.trace_parity_transaction(h).await.unwrap().as_str(), "null");
+        }
+
+        // 3. Block/tx lookup Timeout propagates as -32002 (NOT -32001, NOT `null`).
+        let err = make_ctx(&hanging, &hanging)
+            .trace_parity_transaction(mined_hash)
+            .await
+            .expect_err("lookup timeout must propagate as RPC error");
+        assert_eq!(err.code(), ERROR_CODE_RESOURCE_UNAVAILABLE);
+        assert!(err.message().contains("exceeded deadline"), "message: {}", err.message());
+
+        // 4. Witness fetch Timeout after successful tx resolution propagates as -32002.
+        let err = make_ctx(&url, &hanging)
+            .trace_parity_transaction(mined_hash)
+            .await
+            .expect_err("witness timeout must propagate as RPC error");
+        assert_eq!(err.code(), ERROR_CODE_RESOURCE_UNAVAILABLE);
+        assert!(
+            err.message().contains("witness fetch exceeded deadline"),
+            "msg: {}",
+            err.message()
+        );
+        srv.stop().unwrap();
     });
 
-    let snap = snapshotter.snapshot().into_vec();
-    assert_eq!(
-        recorded_error_count(&snap, METHOD_TRACE_TRANSACTION, ErrorReason::DeadlineBlock.as_str()),
-        1
-    );
-    assert_eq!(
-        recorded_error_count(
-            &snap,
-            METHOD_TRACE_TRANSACTION,
-            ErrorReason::DeadlineWitness.as_str()
-        ),
-        1
-    );
+    assert_eq!(errors(METHOD_TRACE_TRANSACTION, ErrorReason::DeadlineBlock), 1);
+    assert_eq!(errors(METHOD_TRACE_TRANSACTION, ErrorReason::DeadlineWitness), 1);
 }
 
 /// `trace_block({"blockHash": "0x...", "requireCanonical": true})` for a non-existent hash
@@ -1187,50 +1106,31 @@ fn trace_transaction_returns_null_on_not_found_and_errors_on_timeout() {
 fn trace_block_require_canonical_missing_hash_fast_fails_as_not_found() {
     use std::sync::atomic::AtomicUsize;
 
-    use metrics_util::debugging::DebuggingRecorder;
-
-    let recorder = DebuggingRecorder::new();
-    let snapshotter = recorder.snapshotter();
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_for_srv = Arc::clone(&hits);
 
-    let (resp, elapsed) = ::metrics::with_local_recorder(&recorder, || {
-        rt.block_on(async {
-            let (srv, url) = serve(hits_for_srv, |m| {
-                m.register_method("eth_getHeaderByHash", |_, hits, _| {
-                    hits.fetch_add(1, Ordering::Relaxed);
-                    Ok::<_, jsonrpsee::types::ErrorObjectOwned>(serde_json::Value::Null)
-                })
-                .unwrap();
+    let ((resp, elapsed), errors) = with_metrics_rt(async {
+        let (srv, url) = serve(hits_for_srv, |m| {
+            m.register_method("eth_getHeaderByHash", |_, hits, _| {
+                hits.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(serde_json::Value::Null)
             })
-            .await;
-
-            let ctx = RpcContext::new(
-                provider_for(&url, &url, None, noop_contract_cache(), 5),
-                Arc::new(fixture_chain_spec()),
-                None,
-                None,
-                TracePool::new(1, TraceLimits::default()).unwrap(),
-                usize::MAX,
-            );
-            let module = ctx.into_rpc_module().unwrap();
-            let missing = B256::repeat_byte(0xde);
-            let req = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "trace_block",
-                "params": [{"blockHash": missing, "requireCanonical": true}]
-            })
-            .to_string();
-
-            let start = Instant::now();
-            let (raw, _) = module.raw_json_request(&req, 1).await.unwrap();
-            let elapsed = start.elapsed();
-            let resp: serde_json::Value = serde_json::from_str(raw.get()).unwrap();
-            srv.stop().unwrap();
-            (resp, elapsed)
+            .unwrap();
         })
+        .await;
+
+        let module =
+            fixture_ctx(&url, &url, None, Duration::from_secs(5)).into_rpc_module().unwrap();
+        let start = Instant::now();
+        let resp = rpc_call(
+            &module,
+            "trace_block",
+            serde_json::json!([{"blockHash": B256::repeat_byte(0xde), "requireCanonical": true}]),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        srv.stop().unwrap();
+        (resp, elapsed)
     });
 
     assert_eq!(resp["error"]["code"], ERROR_CODE_NOT_FOUND);
@@ -1240,11 +1140,6 @@ fn trace_block_require_canonical_missing_hash_fast_fails_as_not_found() {
     );
     assert_eq!(hits.load(Ordering::Relaxed), 1, "missing hash must not spin retrying upstream");
     assert!(elapsed < Duration::from_secs(1), "missing hash must fast-fail; elapsed={elapsed:?}");
-
-    let snap = snapshotter.snapshot().into_vec();
-    assert_eq!(recorded_error_count(&snap, METHOD_TRACE_BLOCK, ErrorReason::NotFound.as_str()), 1);
-    assert_eq!(
-        recorded_error_count(&snap, METHOD_TRACE_BLOCK, ErrorReason::DeadlineBlock.as_str()),
-        0
-    );
+    assert_eq!(errors(METHOD_TRACE_BLOCK, ErrorReason::NotFound), 1);
+    assert_eq!(errors(METHOD_TRACE_BLOCK, ErrorReason::DeadlineBlock), 0);
 }
