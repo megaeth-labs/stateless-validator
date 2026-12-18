@@ -161,12 +161,19 @@ fn tx_info_at(block: &Block<OpTransaction>, tx: &OpTransaction, index: usize) ->
 /// Why a trace failed — the discriminant the RPC layer keys cache hygiene off.
 ///
 /// [`Self::Data`] and [`Self::Panic`] may evict the block's entry from the block-data cache.
-/// [`Self::Request`] and [`Self::Aborted`] say nothing about the block's data and never evict.
+/// [`Self::Request`], [`Self::ResponseTooLarge`], and [`Self::Aborted`] say nothing about the
+/// block's data and never evict.
 #[derive(Debug, thiserror::Error)]
 pub enum TraceError {
     /// The request is at fault; the block data is fine.
     #[error("{0}")]
     Request(String),
+    /// Serialized trace output exceeded the configured `--max-response-size` ceiling.
+    #[error(
+        "response exceeds the {limit}-byte limit; use a lighter tracer, or request fewer blocks \
+         per batch"
+    )]
+    ResponseTooLarge { limit: usize },
     /// The trace was halted early because a resource limit, timeout, or cancellation fired.
     #[error(transparent)]
     Aborted(#[from] TraceAbort),
@@ -250,7 +257,7 @@ fn builtin_tracer_kind(
             .into_flat_call_config()
             .map(TracerKind::FlatCall)
             .map_err(|e| request_error("invalid flatCallTracer tracerConfig", e)),
-        // Unsupported: normally rejected by `RequestShape::classify` (-32602) before
+        // Unsupported: normally rejected by `RequestShape::classify` (-32004) before
         // the executor runs; the dispatchers route it here so the message has one home.
         GethDebugBuiltInTracerType::Erc7562Tracer => {
             Err(request_error("Unsupported tracer", "erc7562Tracer"))
@@ -345,13 +352,7 @@ macro_rules! extract_trace_frame {
                 $executor
                     .inspector()
                     .build_with(|_, ctx| {
-                        build_prestate_frame(
-                            &result_and_state.state,
-                            prestate_config,
-                            db,
-                            true,
-                            ctx,
-                        )
+                        build_prestate_frame(&result_and_state.state, prestate_config, db, ctx)
                     })
                     .map(GethTrace::from)
             }
@@ -1389,14 +1390,10 @@ pub(crate) mod tests {
     }
 
     /// Streaming block traces match `Vec` output across all tracers, abort mid-block when
-    /// `max_response_size` is hit, verify `expected_tx_hash`, and honor cancellation in
-    /// `add_accessed_unchanged_accounts`.
+    /// `max_response_size` is hit, verify `expected_tx_hash`, and match standalone
+    /// `prestateTracer` (`diffMode: true`, with and without `disableCode`) against `muxTracer`.
     #[test]
-    fn streaming_block_traces_tx_hash_check_and_prestate_cancel() {
-        use alloy_primitives::Address;
-        use alloy_rpc_types_trace::geth::pre_state::DiffMode;
-        use revm::{database::EmptyDB, state::Account};
-
+    fn streaming_block_traces_tx_hash_check_and_prestate_diff_parity() {
         use crate::raw_json::{BoundedJsonArrayWriter, RawJsonError};
 
         let spec = ChainSpec::from_genesis(
@@ -1428,6 +1425,7 @@ pub(crate) mod tests {
                 |e| {
                     w.push(&e).map_err(|err| match err {
                         RawJsonError::Aborted(a) => TraceError::Aborted(a),
+                        RawJsonError::TooLarge { limit } => TraceError::ResponseTooLarge { limit },
                         other => TraceError::Request(other.to_string()),
                     })?;
                     emitted += 1;
@@ -1489,10 +1487,11 @@ pub(crate) mod tests {
         .len();
         let (res, emitted) = stream_geth(&ms, &md, call_tracer(), full / 3);
         assert!(
-            matches!(res, Err(TraceError::Request(_))) && emitted < md.block.transactions.len()
+            matches!(res, Err(TraceError::ResponseTooLarge { .. })) &&
+                emitted < md.block.transactions.len()
         );
 
-        // Mismatched tx hash rejected by both single-tx tracers; prestate diff honors cancel.
+        // Mismatched tx hash rejected by both single-tx tracers.
         let wrong = B256::from([0xee; 32]);
         let r1 = trace_transaction(
             &spec,
@@ -1516,18 +1515,59 @@ pub(crate) mod tests {
         assert!(matches!(r1, Err(TraceError::Request(m)) if m.contains("hash mismatch")));
         assert!(matches!(r2, Err(TraceError::Request(m)) if m.contains("hash mismatch")));
 
-        let ctx = default_ctx();
-        ctx.cancel.cancel();
-        let state = [(Address::with_last_byte(1), Account::default())].into_iter().collect();
-        assert_eq!(
-            builder::add_accessed_unchanged_accounts(
-                PreStateFrame::Diff(DiffMode::default()),
-                &state,
-                &EmptyDB::default(),
-                &ctx
+        // Standalone prestateTracer (diffMode: true) matches muxTracer's prestateTracer output
+        // byte-for-byte and honors `disableCode: true` across every tx in the fixture block.
+        for cfg in [
+            serde_json::json!({"diffMode": true}),
+            serde_json::json!({"diffMode": true, "disableCode": true}),
+        ] {
+            let standalone_opts = GethDebugTracingOptions {
+                tracer_config: GethDebugTracerConfig(cfg.clone()),
+                ..builtin(GethDebugBuiltInTracerType::PreStateTracer)
+            };
+            let mux_opts = GethDebugTracingOptions {
+                tracer_config: GethDebugTracerConfig(serde_json::json!({"prestateTracer": cfg})),
+                ..builtin(GethDebugBuiltInTracerType::MuxTracer)
+            };
+            let standalone = trace_block(
+                &spec,
+                &d.block,
+                &d.witness,
+                &d.contracts,
+                standalone_opts,
+                default_ctx(),
             )
-            .unwrap_err(),
-            TraceAbort::Cancelled
-        );
+            .unwrap();
+            let muxed =
+                trace_block(&spec, &d.block, &d.witness, &d.contracts, mux_opts, default_ctx())
+                    .unwrap();
+            assert_eq!(standalone.len(), muxed.len());
+            let disable_code = cfg.get("disableCode").and_then(|v| v.as_bool()).unwrap_or(false);
+            for (s_res, m_res) in standalone.into_iter().zip(muxed) {
+                let TraceResult::Success { result: GethTrace::PreStateTracer(s_frame), .. } = s_res
+                else {
+                    panic!("expected standalone PreStateFrame");
+                };
+                let TraceResult::Success { result: GethTrace::MuxTracer(m_frame), .. } = m_res
+                else {
+                    panic!("expected MuxFrame");
+                };
+                let Some(GethTrace::PreStateTracer(m_prestate)) = m_frame.0.get(
+                    &GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::PreStateTracer),
+                ) else {
+                    panic!("expected prestateTracer inside mux frame");
+                };
+                assert_eq!(&s_frame, m_prestate, "standalone and mux prestate diff must match");
+                if disable_code {
+                    let PreStateFrame::Diff(diff) = &s_frame else {
+                        panic!("expected DiffMode");
+                    };
+                    assert!(
+                        diff.pre.values().chain(diff.post.values()).all(|acc| acc.code.is_none()),
+                        "disableCode: true must omit code from all accounts"
+                    );
+                }
+            }
+        }
     }
 }

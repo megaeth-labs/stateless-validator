@@ -42,8 +42,10 @@ async fn keyless_constructor_counts_toward_the_response_limit() {
     let Err(err) = ctx.trace_block_by_hash(hash, Some(call_tracer())).await else {
         panic!("the constructor exceeds the response limit");
     };
-    assert_eq!(err.code(), ERROR_CODE_INTERNAL);
+    assert_eq!(err.code(), jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE);
     assert!(err.message().contains("exceeds"), "{err}");
+    let data: String = serde_json::from_str(err.data().expect("structured data").get()).unwrap();
+    assert_eq!(data, format!("Exceeded max limit of {without_constructor}"));
     assert!(responses.get(CachedResource::DebugTraceBlock, hash, variant).is_none());
     assert!(blocks.get(&hash).is_some());
 

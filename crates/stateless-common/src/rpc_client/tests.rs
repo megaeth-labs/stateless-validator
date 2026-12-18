@@ -1067,44 +1067,73 @@ async fn set_validated_chain_speaks_the_receivers_wire_shape() {
     data.stop().unwrap();
 }
 
-/// `find_header` reports a block the endpoint answers `null` for as `None` without retrying,
-/// and a block it has as the header, by hash and by number alike.
+/// `find_header` / `find_header_with_deadline` return `None` without retrying on a `null` answer
+/// (by hash and by number), retry transient RPC errors, and respect the caller's deadline.
 #[tokio::test]
 async fn find_header_reports_an_unknown_block_as_none() {
     let known = consistent_header(7);
-    let (handle, url) = serve(known.clone(), |m| {
-        m.register_method("eth_getHeaderByHash", |params, known, _| {
-            let (hash,): (B256,) = params.parse().unwrap();
-            Ok::<_, ErrorObjectOwned>((hash == known.hash).then(|| known.clone()))
+    let unknown = B256::repeat_byte(0xee);
+    let err_hash = B256::repeat_byte(0xbb);
+    let (null_hits, err_hits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (handle, url) =
+        serve((known.clone(), Arc::clone(&null_hits), Arc::clone(&err_hits)), |m| {
+            m.register_method("eth_getHeaderByHash", move |params, (known, nulls, errs), _| {
+                let (hash,): (B256,) = params.parse().unwrap();
+                if hash == known.hash {
+                    Ok::<Option<Header>, ErrorObjectOwned>(Some(known.clone()))
+                } else if hash == err_hash {
+                    errs.fetch_add(1, Ordering::Relaxed);
+                    Err(ErrorObjectOwned::owned(-32000, "transient error", None::<()>))
+                } else {
+                    nulls.fetch_add(1, Ordering::Relaxed);
+                    Ok(None)
+                }
+            })
+            .unwrap();
+            m.register_method("eth_getHeaderByNumber", |params, (known, _, _), _| {
+                let (hex,): (String,) = params.parse().unwrap();
+                Ok::<_, ErrorObjectOwned>((parse_hex_u64(&hex) == 7).then(|| known.clone()))
+            })
+            .unwrap();
         })
-        .unwrap();
-        m.register_method("eth_getHeaderByNumber", |params, known, _| {
-            let (hex,): (String,) = params.parse().unwrap();
-            Ok::<_, ErrorObjectOwned>((parse_hex_u64(&hex) == 7).then(|| known.clone()))
-        })
-        .unwrap();
-    })
-    .await;
-    let client = client_at(&url);
+        .await;
+    let cfg = RpcClientConfig {
+        rpc_retry: BackoffPolicy::new(Duration::from_millis(2), Duration::from_millis(5)),
+        per_attempt_timeout: Duration::from_millis(100),
+        ..RpcClientConfig::trace_server()
+    };
+    let client = RpcClient::new_with_config(&[&url], &[&url], cfg, None).unwrap();
 
-    let by_hash = |hash: B256| client.find_header(BlockId::Hash(hash.into()), true);
-    let by_number = |n: u64| client.find_header(BlockId::Number(n.into()), false);
+    let by_hash = |h: B256| client.find_header(BlockId::Hash(h.into()), true);
+    let by_num = |n: u64| client.find_header(BlockId::Number(n.into()), false);
     let found = tokio::time::timeout(Duration::from_secs(5), async {
-        (
-            by_hash(known.hash).await,
-            by_hash(B256::repeat_byte(0xee)).await,
-            by_number(7).await,
-            by_number(8).await,
-        )
+        (by_hash(known.hash).await, by_hash(unknown).await, by_num(7).await, by_num(8).await)
     })
     .await
     .expect("a null answer must not be retried");
-
     assert_eq!(found.0.map(|h| h.hash), Some(known.hash));
-    assert!(found.1.is_none());
+    assert!(found.1.is_none() && found.3.is_none());
     assert_eq!(found.2.map(|h| h.hash), Some(known.hash));
-    assert!(found.3.is_none());
 
+    // Deadline-aware: `null` fast-fails in 1 call; RPC errors retry until the deadline expires.
+    null_hits.store(0, Ordering::Relaxed);
+    let start = Instant::now();
+    let res = client
+        .find_header_with_deadline(unknown.into(), true, Some(start + Duration::from_secs(5)))
+        .await;
+    assert!(matches!(res, Ok(None)) && null_hits.load(Ordering::Relaxed) == 1);
+    assert!(start.elapsed() < Duration::from_secs(1), "null header must fast-fail");
+
+    let err = client
+        .find_header_with_deadline(
+            err_hash.into(),
+            true,
+            Some(Instant::now() + Duration::from_millis(300)),
+        )
+        .await
+        .expect_err("transient RPC error must time out at deadline");
+    assert_eq!(err.method, RpcMethod::EthGetHeader);
+    assert!(err_hits.load(Ordering::Relaxed) >= 2, "errors must retry before deadline");
     handle.stop().unwrap();
 }
 

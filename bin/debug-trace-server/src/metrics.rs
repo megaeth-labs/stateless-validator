@@ -163,16 +163,18 @@ pub enum ErrorReason {
     DeadlineWitness,
     /// The block-pipeline deadline elapsed (header, full block, contracts, tag resolution).
     DeadlineBlock,
-    /// Deterministically absent: unknown transaction, or a transaction still pending.
+    /// Deterministically absent or non-canonical: unknown or pending transaction, unknown block,
+    /// or non-canonical block under `requireCanonical: true`.
     NotFound,
-    /// Rejected at the boundary before any fetch — currently a type-malformed `tracerConfig`.
+    /// Rejected at the boundary before any fetch (malformed `tracerConfig`, invalid `timeout`,
+    /// or unsupported tracer).
     InvalidParams,
     /// The tracer ran and failed, or its output could not be serialized.
     TraceFailed,
     /// Per-request trace execution exceeded its configured wall-clock timeout.
     TraceTimeout,
-    /// Trace execution exceeded a configured resource limit (call frames, logs, or struct-log
-    /// bytes).
+    /// Trace execution exceeded a configured resource limit (call frames, logs, struct-log
+    /// bytes, or response size).
     TraceLimitExceeded,
     /// Transport decode, DB, or another internal fault.
     Internal,
@@ -624,7 +626,7 @@ const CANONICAL_HASH_RESOLUTION_TOTAL: &str = "debug_trace_canonical_hash_resolu
 /// error, and upstream has no miss — a missing block is an error from the retry loop).
 /// `source = "tip_seed"` (`"ok"` | `"error"`) counts the throttled `eth_blockNumber`
 /// fetches that teach the memo's depth gate the tip when no other tip source exists.
-/// `source = "tag"` (`"ok"` | `"error"`) counts `latest`/`finalized`/`safe` resolutions,
+/// `source = "tag"` (`"ok"` | `"error"`) counts `latest`/`pending`/`finalized`/`safe` resolutions,
 /// which bind number → hash in their single header fetch instead of resolving through
 /// the tiers above.
 pub fn record_canonical_hash_resolution(source: &'static str, outcome: &'static str) {
@@ -967,12 +969,14 @@ fn pre_register_all_metrics() {
                 .increment(0);
         }
     }
-    // Only Parity `trace_transaction` degrades a failure to a null result.
-    for reason in [ErrorReason::DeadlineWitness, ErrorReason::DeadlineBlock, ErrorReason::NotFound]
-    {
-        counter!(RPC_NULL_RESULTS_TOTAL, "method" => METHOD_TRACE_TRANSACTION, "reason" => reason.as_str())
-            .increment(0);
-    }
+    // Only Parity `trace_transaction` degrades a failure to a null result (only `NotFound`,
+    // for missing or pending transactions; fetch/witness timeouts propagate as RPC errors).
+    counter!(
+        RPC_NULL_RESULTS_TOTAL,
+        "method" => METHOD_TRACE_TRANSACTION,
+        "reason" => ErrorReason::NotFound.as_str()
+    )
+    .increment(0);
 
     // Request Layer: global
     let _ = RpcGlobalMetrics::create();
@@ -1401,5 +1405,38 @@ mod tests {
         for &(alias, original) in TIMED_METHOD_ALIASES {
             assert_eq!(strip_timed_prefix(alias), original);
         }
+    }
+
+    #[test]
+    fn pre_register_null_results_only_registers_not_found() {
+        use metrics_util::debugging::DebuggingRecorder;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, pre_register_all_metrics);
+
+        let null_result_labels: Vec<(String, String)> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, _, _, _)| key.key().name() == RPC_NULL_RESULTS_TOTAL)
+            .map(|(key, _, _, _)| {
+                let mut method = String::new();
+                let mut reason = String::new();
+                for label in key.key().labels() {
+                    match label.key() {
+                        "method" => method = label.value().to_owned(),
+                        "reason" => reason = label.value().to_owned(),
+                        _ => {}
+                    }
+                }
+                (method, reason)
+            })
+            .collect();
+
+        assert_eq!(
+            null_result_labels,
+            vec![(METHOD_TRACE_TRANSACTION.to_owned(), ErrorReason::NotFound.as_str().to_owned())],
+        );
     }
 }
