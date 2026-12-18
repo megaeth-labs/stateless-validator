@@ -40,7 +40,9 @@ use revm_inspectors::tracing::{
     types::{CallTraceNode, CallTraceStep},
 };
 
-use super::{TraceAbort, TraceError, TraceExecutionContext, frame_build_error};
+use super::{
+    TraceAbort, TraceError, TraceExecutionContext, frame_build_error, guard::TraceRecorder,
+};
 
 /// Bitmask controlling how often frame builders check the wall-clock deadline and cancel flag
 /// (every 256 items).
@@ -752,6 +754,12 @@ impl GuardedMuxInspector {
 
         ctx.check_runtime()?;
         Ok(MuxFrame(frame))
+    }
+}
+
+impl TraceRecorder for GuardedMuxInspector {
+    fn tracing_mut(&mut self) -> Option<&mut TracingInspector> {
+        self.tracing.as_mut()
     }
 }
 
