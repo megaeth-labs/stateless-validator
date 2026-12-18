@@ -42,9 +42,9 @@ alloy-trie = { version = "0.9.4", default-features = false }
 
 # mega
 mega-evm = { git = "https://github.com/megaeth-labs/mega-evm.git", tag = "v1.7.4", default-features = false }
-salt = { git = "https://github.com/megaeth-labs/salt.git", tag = "v1.1.0", default-features = false }
+salt = { git = "https://github.com/megaeth-labs/salt.git", tag = "v1.1.1", default-features = false }
 
-# kona (private repo; consumed only by the opt-in `kona` feature of stateless-validator)
+# Mega-Kona (consumed only by the opt-in `kona` feature of stateless-validator)
 #
 # kona still builds its L2 execution types on the alloy 1.x line while mega-evm v1.7.4 (revm
 # 40) moved to alloy 2.x, so the `*-v1` aliases below pin the exact 1.x versions kona resolves
@@ -57,13 +57,13 @@ salt = { git = "https://github.com/megaeth-labs/salt.git", tag = "v1.1.0", defau
 # `cargo update` moves any of them, move all of them.
 alloy-consensus-v1 = { package = "alloy-consensus", version = "=1.6.3", default-features = false }
 alloy-rpc-types-engine-v1 = { package = "alloy-rpc-types-engine", version = "=1.6.3", default-features = false }
-kona-driver = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.0", package = "kona-driver", default-features = false }
-kona-executor = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.0", package = "kona-executor", default-features = false }
-kona-genesis = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.0", package = "kona-genesis", features = ["serde"], default-features = false }
-kona-megaevm = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.0", package = "kona-megaevm", default-features = false }
-kona-mpt = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.0", package = "kona-mpt", default-features = false }
-kona-proof = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.0", package = "kona-proof", default-features = false }
-kona-registry = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.0", package = "kona-registry", default-features = false }
+kona-driver = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.2", package = "kona-driver", default-features = false }
+kona-executor = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.2", package = "kona-executor", default-features = false }
+kona-genesis = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.2", package = "kona-genesis", features = ["serde"], default-features = false }
+kona-megaevm = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.2", package = "kona-megaevm", default-features = false }
+kona-mpt = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.2", package = "kona-mpt", default-features = false }
+kona-proof = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.2", package = "kona-proof", default-features = false }
+kona-registry = { git = "https://github.com/megaeth-labs/mega-kona.git", tag = "v1.3.2", package = "kona-registry", default-features = false }
 op-alloy-rpc-types-engine-v1 = { package = "op-alloy-rpc-types-engine", version = "=0.22.4", default-features = false }
 
 # op
