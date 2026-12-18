@@ -969,13 +969,14 @@ fn pre_register_all_metrics() {
                 .increment(0);
         }
     }
-    // Only Parity `trace_transaction` degrades a failure to a null result (today only `NotFound`;
-    // `DeadlineWitness` / `DeadlineBlock` stay pre-registered at 0 for dashboard compatibility).
-    for reason in [ErrorReason::DeadlineWitness, ErrorReason::DeadlineBlock, ErrorReason::NotFound]
-    {
-        counter!(RPC_NULL_RESULTS_TOTAL, "method" => METHOD_TRACE_TRANSACTION, "reason" => reason.as_str())
-            .increment(0);
-    }
+    // Only Parity `trace_transaction` degrades a failure to a null result (only `NotFound`,
+    // for missing or pending transactions; fetch/witness timeouts propagate as RPC errors).
+    counter!(
+        RPC_NULL_RESULTS_TOTAL,
+        "method" => METHOD_TRACE_TRANSACTION,
+        "reason" => ErrorReason::NotFound.as_str()
+    )
+    .increment(0);
 
     // Request Layer: global
     let _ = RpcGlobalMetrics::create();
@@ -1404,5 +1405,38 @@ mod tests {
         for &(alias, original) in TIMED_METHOD_ALIASES {
             assert_eq!(strip_timed_prefix(alias), original);
         }
+    }
+
+    #[test]
+    fn pre_register_null_results_only_registers_not_found() {
+        use metrics_util::debugging::DebuggingRecorder;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, pre_register_all_metrics);
+
+        let null_result_labels: Vec<(String, String)> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, _, _, _)| key.key().name() == RPC_NULL_RESULTS_TOTAL)
+            .map(|(key, _, _, _)| {
+                let mut method = String::new();
+                let mut reason = String::new();
+                for label in key.key().labels() {
+                    match label.key() {
+                        "method" => method = label.value().to_owned(),
+                        "reason" => reason = label.value().to_owned(),
+                        _ => {}
+                    }
+                }
+                (method, reason)
+            })
+            .collect();
+
+        assert_eq!(
+            null_result_labels,
+            vec![(METHOD_TRACE_TRANSACTION.to_owned(), ErrorReason::NotFound.as_str().to_owned())],
+        );
     }
 }

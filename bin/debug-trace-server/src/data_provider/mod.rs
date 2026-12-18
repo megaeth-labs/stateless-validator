@@ -153,6 +153,11 @@ pub const DEFAULT_BLOCK_FETCH_TIMEOUT_SECS: u64 = 13;
 /// covers a full-history crawl's working set many times over.
 pub const DEFAULT_CANONICAL_HASH_MEMO_CAPACITY: u64 = 8_000_000;
 
+/// Entry cap for the immutable `block_hash → block_number` cache used by
+/// [`DataProvider::verify_canonical_hash`]. Bounded independently of
+/// [`DEFAULT_CANONICAL_HASH_MEMO_CAPACITY`] while still respecting smaller memo capacities.
+const MAX_BLOCK_HASH_TO_NUMBER_CAPACITY: usize = 65_536;
+
 /// Minimum depth below the observed tip before an upstream-resolved number → hash binding
 /// may be memoized. A memoized binding is served without re-checking upstream for as long
 /// as it stays cached, so this margin carries the memo's safety argument. The operating
@@ -299,19 +304,27 @@ type BlockDataFetchFuture = Pin<Box<dyn Future<Output = BlockDataOutcome> + Send
 /// waker. If the primary is cancelled, any remaining waiter keeps polling it to completion.
 type BlockDataFuture = Shared<BlockDataFetchFuture>;
 
-/// RAII cleanup for the `in_flight` map. The primary inserts into the map and then holds
-/// this guard for the duration of its fetch; `Drop` removes the entry unconditionally on
-/// **any** exit — normal return, `?`, panic unwind, or task cancellation while
-/// `shared.await` is parked. Without this, a cancelled primary would leave the
-/// `Shared<_>` — and with it, the `Arc<BlockData>` (megabytes) it caches — pinned in the
-/// map until the process exits, and later callers for the same hash would subscribe to a
-/// stalled future.
-struct InFlightGuard<'a> {
-    map: &'a DashMap<B256, BlockDataFuture>,
+/// Outcome of a shared `block_hash → block_number` lookup.
+type HeaderNumberOutcome = std::result::Result<u64, Arc<DataProviderError>>;
+
+/// `'static + Send` header-number fetch future stored in [`HeaderNumberFuture`].
+type HeaderNumberFetchFuture = Pin<Box<dyn Future<Output = HeaderNumberOutcome> + Send>>;
+
+/// Shared in-flight future coalescing concurrent `eth_getHeaderByHash` misses for the same hash.
+type HeaderNumberFuture = Shared<HeaderNumberFetchFuture>;
+
+/// RAII cleanup for single-flight maps keyed by block hash. The primary inserts into the map
+/// and holds this guard for the duration of its fetch; `Drop` removes the entry unconditionally
+/// on **any** exit — normal return, `?`, panic unwind, or task cancellation while `shared.await`
+/// is parked. Without this, a cancelled primary would leave the `Shared<_>` pinned in the map
+/// until the process exits, and later callers for the same hash would subscribe to a stalled
+/// future.
+struct InFlightGuard<'a, V> {
+    map: &'a DashMap<B256, V>,
     key: B256,
 }
 
-impl Drop for InFlightGuard<'_> {
+impl<V> Drop for InFlightGuard<'_, V> {
     fn drop(&mut self) {
         self.map.remove(&self.key);
     }
@@ -365,6 +378,14 @@ pub(crate) struct DataProvider {
     /// hot path is a refcount bump. The map holds the shared future's handle for the
     /// duration of the fetch; the primary task removes it after `.await` completes.
     in_flight: DashMap<B256, BlockDataFuture>,
+    /// Bounded in-memory cache of cryptographically immutable `block_hash → block_number`
+    /// bindings populated exclusively from hash-verified (`verify_hash = true`) headers.
+    /// Lets `ResponseCache`-hit `requireCanonical: true` requests resolve heights in O(1) RAM
+    /// even when `BlockDataCache` has evicted the block or is disabled.
+    block_hash_to_number: Arc<Cache<B256, u64>>,
+    /// Single-flight coalescing map for upstream `eth_getHeaderByHash` misses in
+    /// [`Self::verify_canonical_hash`].
+    hash_number_in_flight: DashMap<B256, HeaderNumberFuture>,
     /// Bounded in-memory memo of depth-final number → canonical-hash bindings, filled by
     /// upstream resolutions for heights the sync window no longer (or never) covers and
     /// by `finalized`-tag bindings.
@@ -462,6 +483,10 @@ impl DataProvider {
             r2_witness: None,
             block_fetch_timeout,
             in_flight: DashMap::new(),
+            block_hash_to_number: Arc::new(Cache::new(
+                canonical_hash_memo_capacity.min(MAX_BLOCK_HASH_TO_NUMBER_CAPACITY),
+            )),
+            hash_number_in_flight: DashMap::new(),
             canonical_hash_memo: CanonicalHashMemo::new(canonical_hash_memo_capacity),
             tip_hint: AtomicU64::new(0),
             tip_seed_next: Mutex::new(Instant::now()),
@@ -587,7 +612,32 @@ impl DataProvider {
         block_num: u64,
         deadline: Instant,
     ) -> DataProviderResult<B256> {
-        if let Some(db) = &self.db {
+        self.resolve_canonical_hash_inner(block_num, deadline, true).await
+    }
+
+    /// Shared implementation of [`Self::resolve_canonical_hash`] and
+    /// [`Self::verify_canonical_hash`].
+    ///
+    /// When `trust_shallow_db` is `true` (by-number lookups), the local `CANONICAL_CHAIN`
+    /// window is consulted at any height. When `false` (EIP-1898 `requireCanonical: true`
+    /// verification), local DB rows are trusted only when strictly deeper than
+    /// [`CANONICAL_MEMO_MIN_DEPTH`] below `db_tip` itself — never anchored on `tip_hint`,
+    /// because an upstream tip advancing past a stalled sync window does not make stale local
+    /// DB rows final. Near-tip heights skip `ServerDB` and verify against the depth-final
+    /// `canonical_hash_memo` or upstream `eth_getHeaderByNumber`, avoiding local/upstream
+    /// split-brain during reorg windows.
+    async fn resolve_canonical_hash_inner(
+        &self,
+        block_num: u64,
+        deadline: Instant,
+        trust_shallow_db: bool,
+    ) -> DataProviderResult<B256> {
+        if let Some(db) = &self.db &&
+            (trust_shallow_db ||
+                db_tip_height(Some(db.as_ref())).is_some_and(|tip| {
+                    block_num < tip.saturating_sub(CANONICAL_MEMO_MIN_DEPTH)
+                }))
+        {
             match db.get_block_hash(block_num) {
                 Ok(Some(hash)) => {
                     record_canonical_hash_resolution("db", "ok");
@@ -653,6 +703,75 @@ impl DataProvider {
         Ok(header.hash)
     }
 
+    /// Resolves `block_hash` to its block number via RAM `BlockDataCache`, the bounded
+    /// immutable `block_hash_to_number` cache, or a single-flight upstream
+    /// `eth_getHeaderByHash` (`verify_hash = true`) lookup.
+    ///
+    /// Only hash-verified headers populate `block_hash_to_number`: because `block_hash`
+    /// commits to `header.number`, the mapping is cryptographically immutable across reorgs
+    /// (orphans still belong to their height; canonicality is checked separately). Unknown
+    /// hashes (`Ok(None)`) and transient errors are never cached so random hashes cannot
+    /// evict valid entries.
+    async fn resolve_block_number_by_hash(
+        &self,
+        block_hash: B256,
+        deadline: Instant,
+    ) -> DataProviderResult<u64> {
+        if let Some(num) =
+            self.block_data_cache.as_ref().and_then(|c| c.peek_block_number(&block_hash))
+        {
+            return Ok(num);
+        }
+        if let Some(num) = self.block_hash_to_number.get(&block_hash) {
+            return Ok(num);
+        }
+
+        let (shared, _guard) = match self.hash_number_in_flight.entry(block_hash) {
+            dashmap::Entry::Occupied(occupied) => {
+                let fut = occupied.get().clone();
+                drop(occupied);
+                let start = Instant::now();
+                return match tokio::time::timeout_at(deadline.into(), fut).await {
+                    Ok(res) => shared_to_result(res),
+                    Err(_) => Err(DataProviderError::Timeout {
+                        stage: TimeoutStage::Block,
+                        elapsed: start.elapsed(),
+                    }),
+                };
+            }
+            dashmap::Entry::Vacant(vacant) => {
+                // Re-check under the shard lock in case a primary completed and removed its
+                // in-flight entry between the fast-path lookup and acquiring this entry.
+                if let Some(num) = self.block_hash_to_number.get(&block_hash) {
+                    return Ok(num);
+                }
+                let rpc_client = Arc::clone(&self.rpc_client);
+                let cache = Arc::clone(&self.block_hash_to_number);
+                let fut: HeaderNumberFetchFuture = Box::pin(async move {
+                    let header = rpc_client
+                        .find_header_with_deadline(
+                            BlockId::Hash(block_hash.into()),
+                            true,
+                            Some(deadline),
+                        )
+                        .await
+                        .map_err(|e| Arc::new(DataProviderError::from(e)))?
+                        .ok_or_else(|| Arc::new(DataProviderError::BlockNotFound(block_hash)))?;
+                    // Insert inside the shared future so exactly one insert runs per fetch,
+                    // even if the primary is cancelled while a coalesced waiter finishes it.
+                    cache.insert(block_hash, header.number);
+                    Ok(header.number)
+                });
+                let shared = fut.shared();
+                vacant.insert(shared.clone());
+                let guard = InFlightGuard { map: &self.hash_number_in_flight, key: block_hash };
+                (shared, guard)
+            }
+        };
+
+        shared_to_result(shared.await)
+    }
+
     /// Verifies that `block_hash` is currently canonical (EIP-1898 `requireCanonical: true`) and
     /// returns its block number so callers can reuse it as `known_number` on a cache miss.
     pub async fn verify_canonical_hash(
@@ -660,22 +779,8 @@ impl DataProvider {
         block_hash: B256,
         deadline: Instant,
     ) -> DataProviderResult<u64> {
-        let block_num =
-            match self.block_data_cache.as_ref().and_then(|c| c.peek_block_number(&block_hash)) {
-                Some(num) => num,
-                None => {
-                    self.rpc_client
-                        .find_header_with_deadline(
-                            BlockId::Hash(block_hash.into()),
-                            true,
-                            Some(deadline),
-                        )
-                        .await?
-                        .ok_or(DataProviderError::BlockNotFound(block_hash))?
-                        .number
-                }
-            };
-        let canonical = self.resolve_canonical_hash(block_num, deadline).await?;
+        let block_num = self.resolve_block_number_by_hash(block_hash, deadline).await?;
+        let canonical = self.resolve_canonical_hash_inner(block_num, deadline, false).await?;
         if canonical != block_hash {
             return Err(DataProviderError::NonCanonicalBlock {
                 block_hash,
@@ -1060,8 +1165,8 @@ impl DataProvider {
     }
 }
 
-/// Unwraps a `Result<Arc<BlockData>, Arc<DataProviderError>>` (the output type of the shared
-/// future) into the owned `DataProviderResult<Arc<BlockData>>` callers expect.
+/// Unwraps a `Result<T, Arc<DataProviderError>>` (the output type of a shared single-flight
+/// future) into the owned `DataProviderResult<T>` callers expect.
 ///
 /// `DataProviderError` isn't `Clone`, so `Shared` hands every caller an `Arc<_>`. `Arc::try_unwrap`
 /// isn't a viable extraction path here: `Shared`'s internal `Inner` holds its own clone of the
@@ -1072,9 +1177,7 @@ impl DataProvider {
 /// chain) across coalesced waiters. The RPC layer keeps seeing `-32001` for `Timeout` etc.
 /// regardless of how many callers coalesced on the same fetch, and operators still see the
 /// full "caused by" trail for redb / bincode / transport decode errors.
-fn shared_to_result(
-    r: std::result::Result<Arc<BlockData>, Arc<DataProviderError>>,
-) -> DataProviderResult<Arc<BlockData>> {
+fn shared_to_result<T>(r: std::result::Result<T, Arc<DataProviderError>>) -> DataProviderResult<T> {
     r.map_err(|arc| match arc.as_ref() {
         DataProviderError::Timeout { stage, elapsed } => {
             DataProviderError::Timeout { stage: *stage, elapsed: *elapsed }
