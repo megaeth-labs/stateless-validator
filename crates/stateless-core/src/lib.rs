@@ -35,8 +35,9 @@ pub use data_types::{PlainKey, PlainValue, collect_code_hashes, iter_code_hashes
 pub mod executor;
 pub use executor::{
     BlockInput, BlockValidator, MegaEvmValidator, ParentAnchor, ValidationError, ValidationInput,
-    ValidationOptions, ValidationStats, replay_block, validate_block,
-    validate_block_deriving_updates,
+    ValidationOptions, ValidationStats, VerifiedValidationInput, VerifiedWitness,
+    WitnessVerification, replay_block, validate_block, validate_block_deriving_updates,
+    validate_block_with_verified_witness,
 };
 #[cfg(feature = "std")]
 pub mod pipeline;

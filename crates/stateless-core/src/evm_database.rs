@@ -21,7 +21,7 @@ use revm::{
 };
 use salt::{
     BucketId, BucketMeta, EphemeralSaltState, METADATA_KEYS_RANGE, SaltKey, SaltValue, SaltWitness,
-    hasher, traits::StateReader, try_bucket_id_from_metadata_key,
+    constant::MIN_BUCKET_SIZE, hasher, traits::StateReader, try_bucket_id_from_metadata_key,
 };
 use tracing::trace;
 
@@ -58,6 +58,12 @@ impl DBErrorMarker for WitnessDatabaseError {}
 /// # Type Parameter
 /// * `W` - The witness type implementing `StateReader`. Can be `salt::Witness` for standard
 ///   witnesses or `LightWitnessExecutor` for fast deserialized witnesses.
+///
+/// # Security
+///
+/// `WitnessDatabase` reads state directly from `witness` without verifying cryptographic proofs.
+/// Callers executing against untrusted witnesses MUST verify them first via
+/// [`crate::executor::VerifiedWitness::verify`] (or source the witness from trusted storage).
 #[derive(Debug)]
 pub struct WitnessDatabase<'a, W> {
     /// The block header containing number, parent hash, and other metadata
@@ -98,30 +104,32 @@ where
 {
     type Error = WitnessDatabaseError;
 
-    /// Provides basic account information from the witness
+    /// Provides basic account information from the witness.
+    ///
+    /// Rejects non-`Account` values (e.g. re-sliced `kv_hash` payloads) instead of silently
+    /// treating the account as absent.
     fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
         trace!(?address, "basic_ref");
 
-        let salt_value = self.find(PlainKey::account_key_bytes(&address))?;
-
-        match salt_value.and_then(|v| match PlainValue::decode(v.value()) {
-            PlainValue::Account(acc) => Some(acc),
-            _ => None,
-        }) {
-            Some(acc) => {
-                let code = acc.codehash.and_then(|hash| self.contracts.get(&hash)).cloned();
-                Ok(Some(AccountInfo {
-                    balance: acc.balance,
-                    nonce: acc.nonce,
-                    code_hash: acc.codehash.unwrap_or(KECCAK_EMPTY),
-                    code,
-                    // Witness state is keyed by address only; the id-based storage
-                    // lookup fast path is never used.
-                    account_id: None,
-                }))
-            }
-            None => Ok(None),
-        }
+        let Some(v) = self.find(PlainKey::account_key_bytes(&address))? else {
+            return Ok(None);
+        };
+        let PlainValue::Account(acc) = PlainValue::decode(v.value()) else {
+            return Err(WitnessDatabaseError(format!(
+                "invalid account value for {address}: unexpected length {} bytes",
+                v.value().len()
+            )));
+        };
+        let code = acc.codehash.and_then(|hash| self.contracts.get(&hash)).cloned();
+        Ok(Some(AccountInfo {
+            balance: acc.balance,
+            nonce: acc.nonce,
+            code_hash: acc.codehash.unwrap_or(KECCAK_EMPTY),
+            code,
+            // Witness state is keyed by address only; the id-based storage
+            // lookup fast path is never used.
+            account_id: None,
+        }))
     }
 
     /// Provides contract bytecode by its hash
@@ -137,19 +145,24 @@ where
             .ok_or_else(|| WitnessDatabaseError("Code not found".to_string()))
     }
 
-    /// Provides a storage slot's value for a given account
+    /// Provides a storage slot's value for a given account.
+    ///
+    /// Rejects non-`Storage` values (e.g. re-sliced `kv_hash` payloads) instead of silently
+    /// returning zero.
     fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
         trace!(?address, index = %format_args!("{:#x}", index), "storage_ref");
 
-        let salt_value =
-            self.find(PlainKey::storage_key_bytes(address, index.into()).as_slice())?;
-
-        Ok(salt_value
-            .and_then(|v| match PlainValue::decode(v.value()) {
-                PlainValue::Storage(value) => Some(value),
-                _ => None,
-            })
-            .unwrap_or_default())
+        let Some(v) = self.find(PlainKey::storage_key_bytes(address, index.into()).as_slice())?
+        else {
+            return Ok(U256::ZERO);
+        };
+        let PlainValue::Storage(value) = PlainValue::decode(v.value()) else {
+            return Err(WitnessDatabaseError(format!(
+                "invalid storage value for {address} slot {index:#x}: unexpected length {} bytes",
+                v.value().len()
+            )));
+        };
+        Ok(value)
     }
 
     /// Retrieves historical block hashes according to [EIP-2935](https://eips.ethereum.org/EIPS/eip-2935).
@@ -221,8 +234,15 @@ impl WitnessExternalEnv {
     ///
     /// # Errors
     ///
-    /// Fails on a malformed witness: an invalid metadata key, a missing metadata value, or a
-    /// value that does not deserialize into a valid `BucketMeta`.
+    /// Fails on a malformed witness: an invalid metadata key, a missing metadata value, a value
+    /// that does not deserialize into a valid `BucketMeta`, a duplicate metadata entry, or a
+    /// bucket capacity below `MIN_BUCKET_SIZE`.
+    ///
+    /// # Security
+    ///
+    /// Performs structural metadata validation only — it does **not** verify cryptographic proofs.
+    /// Callers consuming untrusted witnesses MUST verify them first via
+    /// [`crate::executor::VerifiedWitness::verify`] (or source the witness from trusted storage).
     pub fn new(
         salt_witness: &SaltWitness,
         block_number: BlockNumber,
@@ -231,19 +251,25 @@ impl WitnessExternalEnv {
     }
 
     /// Shared constructor body: collects bucket capacities from the metadata key range of
-    /// a witness's `kvs` map.
+    /// a witness's `kvs` map, rejecting duplicate `BucketId` entries.
     fn from_metadata_entries<'a>(
         entries: impl Iterator<Item = (&'a SaltKey, &'a Option<SaltValue>)>,
         block_number: BlockNumber,
     ) -> Result<Self, WitnessDatabaseError> {
-        let bucket_capacities = entries
-            .map(|(key, value)| Self::parse_metadata_entry(key, value))
-            .collect::<Result<HashMap<_, _>, _>>()?;
+        let mut bucket_capacities = HashMap::default();
+        for (key, value) in entries {
+            let (bucket_id, capacity) = Self::parse_metadata_entry(key, value)?;
+            if bucket_capacities.insert(bucket_id, capacity).is_some() {
+                return Err(WitnessDatabaseError(format!(
+                    "duplicate metadata entry for bucket {bucket_id}"
+                )));
+            }
+        }
 
         Ok(Self { block_number, bucket_capacities })
     }
 
-    /// Parses a single metadata entry from the witness.
+    /// Parses and validates a single metadata entry from the witness.
     fn parse_metadata_entry(
         key: &SaltKey,
         value: &Option<SaltValue>,
@@ -258,6 +284,13 @@ impl WitnessExternalEnv {
         let meta: BucketMeta = salt_value.try_into().map_err(|e| {
             WitnessDatabaseError(format!("bad metadata for bucket {bucket_id}: {e}"))
         })?;
+
+        if meta.capacity < MIN_BUCKET_SIZE as u64 {
+            return Err(WitnessDatabaseError(format!(
+                "capacity {} below MIN_BUCKET_SIZE for bucket {bucket_id}",
+                meta.capacity
+            )));
+        }
 
         Ok((bucket_id, meta.capacity))
     }
@@ -394,5 +427,127 @@ mod tests {
         // Absent hash errors.
         let err = db.code_by_hash_ref(B256::from([0xAB; 32])).unwrap_err();
         assert!(err.0.contains("Code not found"));
+    }
+
+    fn executor_with_single_entry(plain_key: &[u8], plain_val: &[u8]) -> LightWitnessExecutor {
+        let bucket_id = hasher::bucket_id(plain_key);
+        let kvs = std::collections::BTreeMap::from([
+            (salt::bucket_metadata_key(bucket_id), Some(BucketMeta::default().into())),
+            (SaltKey::from((bucket_id, 0u64)), Some(SaltValue::new(plain_key, plain_val))),
+        ]);
+        LightWitnessExecutor::from(LightWitness { kvs, levels: Default::default() })
+    }
+
+    /// `basic_ref` and `storage_ref` must error on unknown or mismatched `Account`/`Storage`
+    /// variants instead of silently returning `None` or `0`.
+    #[test]
+    fn db_reads_reject_nonmatching_values() {
+        let header = Header::default();
+        let contracts = HashMap::default();
+        let addr = Address::from([0x11; 20]);
+        let slot = U256::from(0x22u64);
+
+        // Storage value under an account key -> basic_ref errors.
+        let ex = executor_with_single_entry(addr.as_slice(), &PlainValue::Storage(slot).encode());
+        let db = WitnessDatabase { header: &header, witness: &ex, contracts: &contracts };
+        assert!(db.basic_ref(addr).unwrap_err().0.contains("unexpected length 32"));
+
+        // Unknown value under a storage key -> storage_ref errors.
+        let storage_key = PlainKey::Storage(addr, slot.into()).encode();
+        let ex = executor_with_single_entry(&storage_key, &[0x99; 15]);
+        let db = WitnessDatabase { header: &header, witness: &ex, contracts: &contracts };
+        assert!(db.storage_ref(addr, slot).unwrap_err().0.contains("unexpected length 15"));
+
+        // Account value under a storage key -> storage_ref errors.
+        let account_val = PlainValue::Account(crate::data_types::Account {
+            nonce: 1,
+            balance: U256::from(10u64),
+            codehash: None,
+        })
+        .encode();
+        let ex = executor_with_single_entry(&storage_key, &account_val);
+        let db = WitnessDatabase { header: &header, witness: &ex, contracts: &contracts };
+        assert!(db.storage_ref(addr, slot).unwrap_err().0.contains("unexpected length 40"));
+    }
+
+    /// `WitnessExternalEnv` rejects invalid metadata keys, duplicate `BucketId`s, `None`
+    /// tombstones, trailing value bytes, and capacities outside `[MIN_BUCKET_SIZE,
+    /// MAX_BUCKET_SIZE]`.
+    #[test]
+    fn external_env_validates_metadata_entries() {
+        let valid_meta = SaltValue::from(BucketMeta::default());
+        let key = SaltKey::from((256u32, 0u64));
+
+        // Out-of-range metadata slots and non-metadata buckets fail cleanly.
+        for bad_key in [
+            SaltKey::from((256u32, salt::constant::META_BUCKET_SIZE as u64)),
+            SaltKey::from((256u32, (1u64 << 32) | 5)),
+            SaltKey::from((salt::constant::NUM_META_BUCKETS as u32, 0u64)),
+        ] {
+            let err = WitnessExternalEnv::parse_metadata_entry(&bad_key, &Some(valid_meta.clone()))
+                .unwrap_err();
+            assert!(err.0.contains("invalid metadata key"), "{bad_key:?}: {err}");
+        }
+        let aliased = LightWitness {
+            kvs: std::collections::BTreeMap::from([
+                (key, Some(valid_meta.clone())),
+                (SaltKey::from((256u32, (1u64 << 32) | 5)), Some(valid_meta.clone())),
+            ]),
+            levels: Default::default(),
+        };
+        assert!(
+            WitnessExternalEnv::from_light_witness(&aliased, 1)
+                .unwrap_err()
+                .0
+                .contains("invalid metadata key")
+        );
+
+        // Duplicate target BucketId is rejected.
+        let v1 = Some(valid_meta.clone());
+        let v2 = Some(SaltValue::from(BucketMeta { nonce: 0, capacity: 4096, used: None }));
+        let err =
+            WitnessExternalEnv::from_metadata_entries([(&key, &v1), (&key, &v2)].into_iter(), 1)
+                .unwrap_err();
+        assert!(err.0.contains("duplicate metadata entry for bucket 65536"));
+
+        // `None` tombstone via `from_light_witness` fails without panicking.
+        let light = LightWitness {
+            kvs: std::collections::BTreeMap::from([(SaltKey::from((256u32, 7u64)), None)]),
+            levels: Default::default(),
+        };
+        assert!(WitnessExternalEnv::from_light_witness(&light, 1).unwrap_err().0.contains("None"));
+
+        // Trailing value bytes are rejected.
+        let trailing = SaltValue::new(&BucketMeta::default().to_bytes(), &[0x01]);
+        assert!(
+            WitnessExternalEnv::parse_metadata_entry(&key, &Some(trailing))
+                .unwrap_err()
+                .0
+                .contains("bad metadata")
+        );
+
+        // Capacities outside `[MIN_BUCKET_SIZE, MAX_BUCKET_SIZE]` are rejected; valid ones succeed.
+        for cap in [0u64, salt::constant::MAX_BUCKET_SIZE + 1, u64::MAX] {
+            let raw = BucketMeta { nonce: 0, capacity: cap, used: None }.to_bytes();
+            let err =
+                WitnessExternalEnv::parse_metadata_entry(&key, &Some(SaltValue::new(&raw, &[])))
+                    .unwrap_err();
+            assert!(err.0.contains("bad metadata"), "cap {cap}: {err}");
+        }
+        for cap in [1u64, MIN_BUCKET_SIZE as u64 - 1] {
+            let meta = BucketMeta { nonce: 0, capacity: cap, used: None };
+            let err =
+                WitnessExternalEnv::parse_metadata_entry(&key, &Some(meta.into())).unwrap_err();
+            assert!(err.0.contains("below MIN_BUCKET_SIZE"), "cap {cap}: {err}");
+        }
+        for cap in
+            [MIN_BUCKET_SIZE as u64, MIN_BUCKET_SIZE as u64 * 3, salt::constant::MAX_BUCKET_SIZE]
+        {
+            let meta = BucketMeta { nonce: 0, capacity: cap, used: None };
+            assert_eq!(
+                WitnessExternalEnv::parse_metadata_entry(&key, &Some(meta.into())).unwrap(),
+                (65536, cap)
+            );
+        }
     }
 }

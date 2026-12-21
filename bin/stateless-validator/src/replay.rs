@@ -8,9 +8,9 @@
 //! block that passes here is accepted by the production validator.
 //!
 //! Nothing here touches the canonical chain: no anchor is set, no tip advances, and nothing is
-//! reported upstream. Each block is validated on its own, which means a pass establishes that
-//! the witness is self-consistent and that replaying the block reproduces its header, but not
-//! that the witness's pre-state is the parent block's post-state.
+//! reported upstream. Each block is validated on its own — anchored to its parent header's state
+//! root before fetching contract bytecodes, but without chaining blocks in the DB or checking the
+//! withdrawals pre-root against the parent.
 
 use std::{
     collections::BTreeMap,

@@ -520,6 +520,23 @@ mod tests {
         validator_for(fx).validate_block(input)
     }
 
+    /// Kona's `execute_payload` verifies the SALT witness internally in one pass, so the
+    /// backend keeps backend-side witness verification and declares the parent-header need.
+    #[test]
+    fn kona_validator_delegates_witness_verification_to_backend() {
+        use stateless_core::executor::WitnessVerification;
+
+        let fx = TestFixtures::mainnet_shared();
+        let validator = validator_for(fx);
+        assert!(<KonaValidator as BlockValidator<Block<Transaction>>>::requires_parent_header(
+            &validator
+        ));
+        assert_eq!(
+            <KonaValidator as BlockValidator<Block<Transaction>>>::witness_verification(&validator),
+            WitnessVerification::Backend
+        );
+    }
+
     #[test]
     fn kona_validator_requires_parent_header() {
         let fx = TestFixtures::mainnet_shared();
