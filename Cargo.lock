@@ -3269,8 +3269,8 @@ dependencies = [
 
 [[package]]
 name = "mega-evm"
-version = "1.7.4"
-source = "git+https://github.com/megaeth-labs/mega-evm.git?rev=9292d09ea38b92a5ff1097de12d45b1fce6b944e#9292d09ea38b92a5ff1097de12d45b1fce6b944e"
+version = "1.7.5"
+source = "git+https://github.com/megaeth-labs/mega-evm.git?tag=v1.7.5#01c43ac8d2671ffe173aededc64b765df769fb07"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -3298,8 +3298,8 @@ dependencies = [
 
 [[package]]
 name = "mega-system-contracts"
-version = "1.7.4"
-source = "git+https://github.com/megaeth-labs/mega-evm.git?rev=9292d09ea38b92a5ff1097de12d45b1fce6b944e#9292d09ea38b92a5ff1097de12d45b1fce6b944e"
+version = "1.7.5"
+source = "git+https://github.com/megaeth-labs/mega-evm.git?tag=v1.7.5#01c43ac8d2671ffe173aededc64b765df769fb07"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
