@@ -38,9 +38,9 @@ alloy-signer-local = "2.0.5"
 alloy-trie = { version = "0.9.4", default-features = false }
 
 # mega
-mega-evm = { git = "https://github.com/megaeth-labs/mega-evm.git", rev = "f7521f2a8505917819f6f8aae578cc8031ee4e35", default-features = false }
-mega-executor = { git = "https://github.com/megaeth-labs/mega-evm.git", rev = "f7521f2a8505917819f6f8aae578cc8031ee4e35", default-features = false }
-mega-hardforks = { git = "https://github.com/megaeth-labs/mega-evm.git", rev = "f7521f2a8505917819f6f8aae578cc8031ee4e35", default-features = false }
+mega-evm = { git = "https://github.com/megaeth-labs/mega-evm.git", rev = "3abf07c0b08b6fa3f0deaabd259da33adc2554ef", default-features = false }
+mega-executor = { git = "https://github.com/megaeth-labs/mega-evm.git", rev = "3abf07c0b08b6fa3f0deaabd259da33adc2554ef", default-features = false }
+mega-hardforks = { git = "https://github.com/megaeth-labs/mega-evm.git", rev = "3abf07c0b08b6fa3f0deaabd259da33adc2554ef", default-features = false }
 salt = { git = "https://github.com/megaeth-labs/salt.git", tag = "v1.1.1", default-features = false }
 
 # op

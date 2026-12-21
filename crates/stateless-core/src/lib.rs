@@ -58,3 +58,42 @@ pub fn load_chain_config_from_file(path: impl AsRef<std::path::Path>) -> eyre::R
     ChainConfig::from_genesis_json(&bytes)
         .map_err(|e| eyre::eyre!("parse genesis {}: {e}", path.display()))
 }
+
+#[cfg(test)]
+mod tests {
+    use mega_hardforks::alloy_hardforks::ForkCondition;
+    use stateless_test_utils::fixtures::TestFixtures;
+
+    use super::*;
+
+    /// Every fork the pinned `mega-evm` declares (`MegaHardfork::VARIANTS`) must be scheduled by
+    /// the shipped mainnet genesis file, minus an explicit not-yet-scheduled allowlist.
+    ///
+    /// `ChainConfig::from_genesis_json` validates only the forks present in the file, and fixture
+    /// replays only exercise currently-activated forks. A `mega-evm` bump introducing a new fork
+    /// without its `<fork>Time` field in `test_data/mainnet/genesis.json` fails here at test time
+    /// instead of silently passing and failing every block past the activation boundary.
+    #[test]
+    fn mainnet_genesis_schedules_every_canonical_hardfork() {
+        // Forks mainnet has deliberately not scheduled yet — empty today, every fork through
+        // Rex6 is live. Once a listed fork lands in genesis, the assertion below demands removing
+        // it here so the allowlist cannot rot into shadowing the check.
+        const NOT_YET_SCHEDULED: &[MegaHardfork] = &[];
+
+        let genesis_bytes = TestFixtures::mainnet_shared()
+            .load_genesis_bytes()
+            .expect("read mainnet genesis bytes");
+        let config = ChainConfig::from_genesis_json(&genesis_bytes).expect("parse mainnet genesis");
+
+        for &fork in MegaHardfork::VARIANTS {
+            let activation = config.mega_fork_activation(fork);
+            let is_scheduled = matches!(activation, ForkCondition::Timestamp(_));
+            assert_eq!(
+                is_scheduled,
+                !NOT_YET_SCHEDULED.contains(&fork),
+                "mainnet genesis hardfork mismatch for {fork} (activation: {activation:?}); \
+                 add its genesis field or update NOT_YET_SCHEDULED"
+            );
+        }
+    }
+}

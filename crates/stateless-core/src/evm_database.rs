@@ -529,5 +529,17 @@ mod tests {
                 (65536, cap)
             );
         }
+
+        // `from_light_witness_executor` exposes the same metadata capacities as
+        // `from_light_witness`.
+        let valid_light = LightWitness {
+            kvs: std::collections::BTreeMap::from([(key, Some(valid_meta))]),
+            levels: Default::default(),
+        };
+        let env = WitnessExternalEnv::from_light_witness_executor(&LightWitnessExecutor::from(
+            valid_light,
+        ))
+        .unwrap();
+        assert_eq!(env.get_bucket_capacity(65536).unwrap(), MIN_BUCKET_SIZE as u64);
     }
 }

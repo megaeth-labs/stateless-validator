@@ -1574,4 +1574,35 @@ mod tests {
             Err(ProofError::StateReadError { reason }) if reason.contains("missing metadata value")
         ));
     }
+
+    /// `replay_block` surfaces both `ReplayBlockError::Config` and `ReplayBlockError::Execution`
+    /// through their respective `ValidationError` variants.
+    #[test]
+    fn replay_block_maps_config_and_execution_errors() {
+        let fx = TestFixtures::mainnet_shared();
+        let (_, hash) = *fx.paired_blocks().first().expect("paired mainnet fixtures");
+        let block = &fx.blocks[&hash];
+
+        let empty_hardforks = ChainConfig {
+            hardforks: mega_hardforks::MegaHardforkConfig::empty(),
+            ..chain_config()
+        };
+        let err = replay_block(
+            &empty_hardforks,
+            block,
+            &revm::database::EmptyDB::default(),
+            empty_ext_env().into_external_envs(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ValidationError::ExecutorConfigInvalid(_)), "{err:?}");
+
+        let err = replay_block(
+            &chain_config(),
+            block,
+            &revm::database::EmptyDB::default(),
+            empty_ext_env().into_external_envs(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ValidationError::BlockReplayFailed(_)), "{err:?}");
+    }
 }
