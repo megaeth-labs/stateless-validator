@@ -517,24 +517,21 @@ impl RpcClient {
             .await
     }
 
-    /// [`Self::call_with_deadline_at`] with the retry loop's *finalize* step exposed: `f` runs
-    /// under the per-attempt window, `finish` after it, bounded by the deadline alone. Post-
-    /// transport CPU work belongs in `finish` so it neither burns the rotation reserve nor
-    /// reads as a provider stall, while a failure there still counts as that provider's error
-    /// and rotates.
-    ///
-    /// This is the data path's single funnel into [`round_robin_with_backoff`] — every data
-    /// method's provider rotation, concurrency and attempt-cap policy is assembled here and
-    /// nowhere else. The witness path has its own funnel in [`Self::witness_round_robin`].
-    async fn call_with_finish<W: Send + 'static, T: Send + 'static>(
+    /// Data-path funnel into [`round_robin_probe`] — every data method's provider rotation,
+    /// concurrency, and attempt-cap policy is assembled here and nowhere else. The witness path
+    /// has its own funnel in [`Self::witness_round_robin`].
+    async fn call_data_probe<W: Send + 'static, T: Send + 'static, FFin>(
         &self,
         method: RpcMethod,
         deadline: Option<Instant>,
         best_effort: bool,
         f: impl Fn(RootProvider<Optimism>) -> BoxFuture<Result<W>>,
-        finish: impl Fn(W) -> BoxFuture<Result<T>>,
-    ) -> std::result::Result<T, RpcDeadlineExceeded> {
-        round_robin_with_backoff(
+        finish: impl Fn(W) -> FFin,
+    ) -> std::result::Result<Option<T>, RpcDeadlineExceeded>
+    where
+        FFin: std::future::Future<Output = Result<Option<T>>> + Send,
+    {
+        round_robin_probe(
             &self.data_providers,
             &self.data_provider_labels,
             &self.data_concurrency,
@@ -549,6 +546,27 @@ impl RpcClient {
             |v, _provider_label| finish(v),
         )
         .await
+    }
+
+    /// [`Self::call_with_deadline_at`] with the retry loop's *finalize* step exposed: `f` runs
+    /// under the per-attempt window, `finish` after it, bounded by the deadline alone. Post-
+    /// transport CPU work belongs in `finish` so it neither burns the rotation reserve nor
+    /// reads as a provider stall, while a failure there still counts as that provider's error
+    /// and rotates.
+    async fn call_with_finish<W: Send + 'static, T: Send + 'static>(
+        &self,
+        method: RpcMethod,
+        deadline: Option<Instant>,
+        best_effort: bool,
+        f: impl Fn(RootProvider<Optimism>) -> BoxFuture<Result<W>>,
+        finish: impl Fn(W) -> BoxFuture<Result<T>>,
+    ) -> std::result::Result<T, RpcDeadlineExceeded> {
+        self.call_data_probe(method, deadline, best_effort, f, |v| {
+            let fut = finish(v);
+            async move { fut.await.map(Some) }
+        })
+        .await
+        .map(|opt| opt.expect("call_with_finish always wraps values in Some"))
     }
 
     /// Gets contract bytecode for a code hash. Retries forever.
@@ -731,8 +749,12 @@ impl RpcClient {
         self.get_header(BlockId::Number(BlockNumberOrTag::Number(block_number)), false).await.hash
     }
 
-    /// Like [`Self::get_header`], except that a block the endpoint answers `null` for is `None`
-    /// instead of a failure to retry. Transport and verification failures still retry forever.
+    /// Like [`Self::get_header`], except that a block every configured data endpoint answers
+    /// `null` for is `None` instead of a failure to retry.
+    ///
+    /// See [`Self::find_header_with_deadline`] for the multi-provider `null` and transient-error
+    /// invariant; with no deadline, transport, RPC, and verification failures retry forever until
+    /// a provider returns a verified header or every provider has confirmed `null`.
     ///
     /// For lookups where "no such block" is itself the answer — checking an operator-supplied
     /// block against the canonical chain — rather than for a block that must exist.
@@ -744,23 +766,44 @@ impl RpcClient {
 
     /// Deadline-aware counterpart of [`Self::find_header`].
     ///
-    /// Returns `Ok(None)` immediately when the queried provider answers `null` without retrying or
-    /// polling backup providers (consistent with [`Self::get_transaction_by_hash_with_deadline`]);
-    /// transport, RPC, and header-verification failures still retry up to `deadline`.
+    /// # Multi-provider `null` and transient-error invariant
+    ///
+    /// Starting from [`Self::next_data_rr_start`], probes each configured data provider at most
+    /// once for a `null` answer with **zero backoff sleep** between `null` responses so a lagging
+    /// replica cannot cause a false `Ok(None)` on fresh tip blocks:
+    /// - As soon as any provider returns a valid (and, if `verify_hash`, hash-verified) header,
+    ///   returns `Ok(Some(header))` immediately.
+    /// - A provider answering `null` (`Ok(None)`) is marked settled and skipped in any later retry
+    ///   rounds; the loop advances immediately (zero backoff sleep) to the remaining unsettled
+    ///   providers.
+    /// - Transport, RPC, per-attempt timeout, and header-verification failures leave that provider
+    ///   unsettled and are retried across rounds with round-level backoff up to `deadline`.
+    /// - `Ok(None)` is returned **only** once every configured data provider has answered `null` (1
+    ///   call when `N == 1`, exact `N` calls with zero backoff when all `N` providers answer
+    ///   `null`).
+    /// - If `deadline` expires while any provider remains unsettled (still failing transiently),
+    ///   returns `Err(RpcDeadlineExceeded)` rather than misclassifying a transient error as an
+    ///   authoritative `null`.
     pub async fn find_header_with_deadline(
         &self,
         block_id: BlockId,
         verify_hash: bool,
         deadline: Option<Instant>,
     ) -> std::result::Result<Option<Header>, RpcDeadlineExceeded> {
-        self.call_with_deadline(RpcMethod::EthGetHeader, deadline, move |provider| {
-            Box::pin(async move {
-                do_find_header(&provider, block_id, verify_hash).await.map_err(|e| {
-                    trace!(?block_id, error = %e, "find_header failed");
-                    e
+        self.call_data_probe(
+            RpcMethod::EthGetHeader,
+            deadline,
+            false,
+            move |provider| {
+                Box::pin(async move {
+                    do_find_header(&provider, block_id, verify_hash).await.map_err(|e| {
+                        trace!(?block_id, error = %e, "find_header failed");
+                        e
+                    })
                 })
-            })
-        })
+            },
+            |opt| async move { Ok(opt) },
+        )
         .await
     }
 
@@ -1214,32 +1257,9 @@ const MIN_RESERVE_HALF_ATTEMPT: Duration = Duration::from_millis(25);
 
 /// Runs a round-robin RPC call with round-level exponential backoff and an optional deadline.
 ///
-/// Each round attempts every provider once in round-robin starting at `rr_start`. If any
-/// provider succeeds, returns the result. If every provider in a round fails, sleeps for
-/// round-level exponential backoff (capped at `policy.max`, with jitter up to 50%) and starts
-/// a new round with the backoff doubled.
-///
-/// When `deadline` is `Some`, the loop returns [`RpcDeadlineExceeded`] once the deadline
-/// elapses, and clamps each permit wait, attempt, and inter-round sleep so none of them
-/// overshoots it. When `deadline` is `None`, retry is unbounded — the function never
-/// returns an error.
-///
-/// Used by both the data-method `call()` (rotates `rr_start` per call for load balancing) and
-/// `get_witness()` (pins `rr_start=0` for primary-failover).
-///
-/// `providers`/`provider_labels` may be parallel slices of the caller's full configured list;
-/// attempts are identified in logs and errors by their label alone, which bakes in the
-/// endpoint's index in the full list at construction, so slicing never misattributes an
-/// attempt.
-// 12-argument retry primitive. Each field plays a distinct role (providers, their metric/log
-// labels, concurrency, backoff policy, per-attempt cap policy, starting provider, method label,
-// metrics sink, deadline, give-up disposition, windowed per-attempt closure, finalize closure)
-// and bundling them into a struct would be ceremony without encapsulation — there are exactly two
-// call sites in this crate. Prefer clarity at the definition over fewer commas at the call.
-// `provider_labels` is parallel to `providers` by index. `f` runs under the attempt window;
-// `finish` runs after it (bounded by the deadline alone): post-transport CPU work — the witness
-// light decode — must neither burn the rotation reserve nor read as a provider stall, while its
-// failure still counts as the provider's `Error` so corrupt-payload rotation is preserved.
+/// Non-nullable wrapper around [`round_robin_probe`] for callers where every `Ok` ends the call
+/// (used by [`RpcClient::witness_round_robin`] and unit tests; data methods funnel through
+/// [`RpcClient::call_data_probe`]).
 #[allow(clippy::too_many_arguments)]
 async fn round_robin_with_backoff<N, W, T>(
     providers: &[RootProvider<N>],
@@ -1260,11 +1280,85 @@ where
     W: Send + 'static,
     T: Send + 'static,
 {
+    round_robin_probe(
+        providers,
+        provider_labels,
+        semaphore,
+        policy,
+        attempt_cap,
+        rr_start,
+        method,
+        metrics,
+        deadline,
+        best_effort,
+        f,
+        |w, label| {
+            let fut = finish(w, label);
+            async move { fut.await.map(Some) }
+        },
+    )
+    .await
+    .map(|opt| opt.expect("round_robin_with_backoff always wraps values in Some"))
+}
+
+/// Core multi-provider retry primitive backing both [`round_robin_with_backoff`] (every `Ok`
+/// returns `Some`) and nullable lookups such as [`RpcClient::find_header_with_deadline`].
+///
+/// Each round attempts every still-unsettled provider once in round-robin starting at `rr_start`:
+/// - `Ok(Some(v))` ends the call immediately with `Ok(Some(v))`.
+/// - `Ok(None)` records [`RpcAttemptOutcome::Success`] (no retry metric, no backoff sleep), settles
+///   that provider slot so later rounds skip it, and advances immediately to the remaining
+///   unsettled providers; once every provider has answered `Ok(None)`, the call returns `Ok(None)`
+///   without sleeping.
+/// - Transient errors and per-attempt timeouts leave the provider slot unsettled and retry across
+///   rounds with round-level exponential backoff (capped at `policy.max`, with jitter up to 50%) up
+///   to `deadline`, so a transient failure on one provider is never misclassified as an
+///   authoritative `None`.
+///
+/// When `deadline` is `Some`, the loop returns [`RpcDeadlineExceeded`] once the deadline elapses,
+/// and clamps each permit wait, attempt, and inter-round sleep so none of them overshoots it.
+/// When `deadline` is `None`, retry is unbounded — the function never returns an error.
+///
+/// `providers`/`provider_labels` may be parallel slices of the caller's full configured list;
+/// attempts are identified in logs and errors by their label alone, which bakes in the endpoint's
+/// index in the full list at construction, so slicing never misattributes an attempt.
+// 12-argument retry primitive. Each field plays a distinct role (providers, their metric/log
+// labels, concurrency, backoff policy, per-attempt cap policy, starting provider, method label,
+// metrics sink, deadline, give-up disposition, windowed per-attempt closure, finalize closure)
+// and bundling them into a struct would be ceremony without encapsulation — there are only two
+// production callers (`call_data_probe` and `round_robin_with_backoff`). Prefer clarity at the
+// definition over fewer commas at the call. `provider_labels` is parallel to `providers` by
+// index. `f` runs under the attempt window; `finish` runs after it (bounded by the deadline
+// alone): post-transport CPU work — the witness light decode or block verification — must neither
+// burn the rotation reserve nor read as a provider stall, while its failure still counts as the
+// provider's `Error` so corrupt-payload rotation is preserved.
+#[allow(clippy::too_many_arguments)]
+async fn round_robin_probe<N, W, T, FFin>(
+    providers: &[RootProvider<N>],
+    provider_labels: &[Arc<str>],
+    semaphore: &Semaphore,
+    policy: &BackoffPolicy,
+    attempt_cap: AttemptCap,
+    rr_start: usize,
+    method: RpcMethod,
+    metrics: Option<&Arc<dyn RpcMetrics>>,
+    deadline: Option<Instant>,
+    best_effort: bool,
+    f: impl Fn(RootProvider<N>, Arc<str>) -> BoxFuture<Result<W>>,
+    finish: impl Fn(W, Arc<str>) -> FFin,
+) -> std::result::Result<Option<T>, RpcDeadlineExceeded>
+where
+    N: alloy_provider::Network,
+    W: Send + 'static,
+    T: Send + 'static,
+    FFin: std::future::Future<Output = Result<Option<T>>> + Send,
+{
     debug_assert_eq!(
         providers.len(),
         provider_labels.len(),
         "provider_labels must be parallel to providers (indexed by the same slot)",
     );
+    debug_assert!(!providers.is_empty(), "providers must be non-empty");
 
     /// Round index from which retry logs escalate DEBUG → WARN. Short blips typically resolve
     /// within the first few rounds (with `initial=500ms, max=30s` defaults that's rounds 0/1/2
@@ -1273,6 +1367,11 @@ where
     const WARN_AT_ROUND: u32 = 3;
 
     let n = providers.len();
+    // Provider slots that already answered `Ok(None)` are settled and skipped on later rounds.
+    // Allocated lazily on the first non-final `Ok(None)` so non-nullable calls and `n == 1`
+    // fast-paths incur zero heap allocation.
+    let mut answered_not_found: Option<Vec<bool>> = None;
+    let mut unresolved = n;
     let mut backoff = policy.schedule();
     let mut round = 0u32;
     let call_start = Instant::now();
@@ -1316,8 +1415,16 @@ where
         // First few rounds are DEBUG — a transient blip shouldn't page anyone. After the
         // threshold the same logs escalate to WARN so sustained failures surface to ops.
         let warn_level = round >= WARN_AT_ROUND;
+        // Exact count of still-unsettled providers remaining to try in this round.
+        let mut remaining_in_round = unresolved;
 
         for offset in 0..n {
+            let slot = (rr_start + offset) % n;
+            if answered_not_found.as_ref().is_some_and(|done| done[slot]) {
+                continue;
+            }
+            remaining_in_round -= 1;
+
             let queued = Instant::now();
             // Bail before eating the next permit if the deadline already fired — avoids
             // queueing behind the semaphore just to immediately bail.
@@ -1326,7 +1433,6 @@ where
             {
                 return Err(record_deadline(GiveUpPhase::BeforeAttempt, round));
             }
-            let slot = (rr_start + offset) % n;
             let provider_label: &str = &provider_labels[slot];
             // The wait sits inside the caller's deadline (metering rationale:
             // `RpcMetrics::on_rpc_permit_wait`), so the acquire is clamped to it — on a
@@ -1376,7 +1482,7 @@ where
                     // The ceiling still bounds every window, which is what cuts the
                     // incident-shaped stall on a full stage and keeps a retry round
                     // reachable there.
-                    let has_untried_provider = offset + 1 < n;
+                    let has_untried_provider = remaining_in_round > 0;
                     if has_untried_provider && half >= MIN_RESERVE_HALF_ATTEMPT {
                         half
                     } else {
@@ -1387,7 +1493,7 @@ where
             };
             // Classify the attempt into a value or a (typed error, reason) pair, so the failure
             // reason — a returned error vs a per-attempt stall — survives to the metrics and logs.
-            let attempt: std::result::Result<T, (eyre::Error, RpcAttemptOutcome)> =
+            let attempt: std::result::Result<Option<T>, (eyre::Error, RpcAttemptOutcome)> =
                 match tokio::time::timeout(
                     attempt_timeout,
                     f(providers[slot].clone(), Arc::clone(&provider_labels[slot])),
@@ -1434,7 +1540,7 @@ where
             drop(permit);
 
             let (err, mut outcome) = match attempt {
-                Ok(v) => {
+                Ok(Some(v)) => {
                     if let Some(m) = metrics {
                         m.on_rpc_attempt(
                             method,
@@ -1443,7 +1549,30 @@ where
                             attempt_elapsed.as_secs_f64(),
                         );
                     }
-                    return Ok(v);
+                    return Ok(Some(v));
+                }
+                Ok(None) => {
+                    if let Some(m) = metrics {
+                        m.on_rpc_attempt(
+                            method,
+                            provider_label,
+                            RpcAttemptOutcome::Success,
+                            attempt_elapsed.as_secs_f64(),
+                        );
+                    }
+                    unresolved -= 1;
+                    if unresolved == 0 {
+                        return Ok(None);
+                    }
+                    answered_not_found.get_or_insert_with(|| vec![false; n])[slot] = true;
+                    trace!(
+                        method = method.as_str(),
+                        provider = %provider_label,
+                        round,
+                        remaining = unresolved,
+                        "RPC provider returned null, probing remaining providers",
+                    );
+                    continue;
                 }
                 Err(pair) => pair,
             };
@@ -1492,10 +1621,10 @@ where
             if let Some(m) = metrics {
                 m.on_rpc_retry(method);
             }
-            // Log "trying next" only for a returned error with a next provider in this round: a
-            // stall already logged its own WARN above, and the last provider's error is carried
-            // into the round-summary log below.
-            let has_next = offset + 1 < n;
+            // Log "trying next" only for a returned error with another unsettled provider in this
+            // round: a stall already logged its own WARN above, and the last provider's error is
+            // carried into the round-summary log below.
+            let has_next = remaining_in_round > 0;
             if has_next && outcome != RpcAttemptOutcome::Timeout {
                 log_at!(
                     warn_level,
@@ -1509,10 +1638,11 @@ where
             last_err = Some(err);
         }
 
-        // Every provider in this round failed — summarize with the last error + sleep.
-        // `last_err` is always `Some` here: `n >= 1` is enforced by the `RpcClient`
-        // constructor and we only reach this point after `n` iterations that each set it.
-        let last_err = last_err.expect("last_err set when every provider failed this round");
+        // Every still-unsettled provider in this round failed — summarize with the last error +
+        // sleep before retrying only the unsettled providers.
+        // `last_err` is always `Some` here: any round where every unsettled provider answered
+        // `Ok(None)` drops `unresolved` to 0 and returns `Ok(None)` inside the loop above.
+        let last_err = last_err.expect("last_err set when every unsettled provider failed");
         let mut sleep_ms = backoff.next_sleep_ms();
         // Clamp the sleep so it doesn't overshoot the caller's deadline — if no time is
         // left we bail immediately rather than sleeping past the deadline and then bailing.
@@ -1529,7 +1659,7 @@ where
             warn_level,
             method = method.as_str(),
             round,
-            providers = n,
+            providers = unresolved,
             sleep_ms,
             error = %last_err,
             "All providers failed this round, backing off",
