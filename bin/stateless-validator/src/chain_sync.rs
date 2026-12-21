@@ -22,12 +22,8 @@ use revm::state::Bytecode;
 use salt::SaltWitness;
 use stateless_common::{CodeFetchError, RpcClient};
 use stateless_core::{
-    data_types::collect_code_hashes,
     db::BlockMeta,
-    executor::{
-        BlockInput, BlockValidator, ValidationInput, VerifiedValidationInput, VerifiedWitness,
-        WitnessVerification,
-    },
+    executor::{BlockValidator, VerifiedValidationInput, VerifiedWitness},
     pipeline::{BlockFetcher, BlockProcessor, ErrorAction, PipelineHooks, ProcessedBlock},
     withdrawals::MptWitness,
 };
@@ -45,7 +41,8 @@ const PARENT_HEADER_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum number of hash-verified `(block_hash -> state_root)` entries retained in
 /// [`ValidatorFetcher`]'s parent-root cache. Covers normal in-flight prefetch windows and recent
-/// reorg history (~64 KiB) so steady-state chain sync incurs zero extra parent-header RPCs.
+/// reorg history (~64 KiB) so steady-state chain sync incurs zero extra parent-header RPCs when
+/// the backend does not require parent headers to be fetched directly.
 const PARENT_STATE_ROOT_CACHE_CAPACITY: usize = 1024;
 
 /// Bounded wait for a cache-miss `eth_getHeaderByHash` parent-header lookup.
@@ -57,10 +54,11 @@ const PARENT_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Bounded wait for `eth_getCodeByHash` contract bytecode fetches inside [`ValidatorProcessor`].
 ///
-/// Primary defense against forged codehashes is anchoring the witness state root against the
-/// hash-verified parent header's `state_root` before calling `get_codes_with_deadline`. This
-/// timeout adds defense-in-depth (including against reorg-pruned bytecode on a stale fork) while
-/// mapping expiry to a transient retry so legitimate RPC sync lag never halts the validator.
+/// Witness proof verification and anchoring the verified witness state root against the
+/// hash-verified parent header's `state_root` always run before any code hash is extracted or
+/// fetched. This timeout adds defense-in-depth (including against reorg-pruned bytecode on a stale
+/// fork) while mapping expiry to a transient retry so legitimate RPC sync lag never halts the
+/// validator.
 const CODE_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Bounded FIFO cache of hash-verified `(block_hash -> state_root)` pairs.
@@ -71,10 +69,15 @@ struct RecentStateRoots {
 
 impl RecentStateRoots {
     fn new() -> Self {
-        Self {
-            entries: HashMap::with_capacity(PARENT_STATE_ROOT_CACHE_CAPACITY),
-            order: VecDeque::with_capacity(PARENT_STATE_ROOT_CACHE_CAPACITY),
-        }
+        Self::with_capacity(PARENT_STATE_ROOT_CACHE_CAPACITY)
+    }
+
+    fn empty() -> Self {
+        Self::with_capacity(0)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self { entries: HashMap::with_capacity(capacity), order: VecDeque::with_capacity(capacity) }
     }
 
     fn get(&self, hash: &BlockHash) -> Option<B256> {
@@ -111,7 +114,9 @@ pub struct ValidatorFetcher {
     /// as frontier.
     remote_head: AtomicU64,
     /// Recently fetched hash-verified `(block_hash -> state_root)` pairs so consecutive fetches
-    /// resolve `expected_parent_state_root` without an extra RPC round trip.
+    /// resolve `expected_parent_state_root` without an extra RPC round trip. Only populated and
+    /// consulted when `fetch_parent_header` is false; backends that attach the parent header
+    /// resolve the expected root directly from it.
     recent_state_roots: Mutex<RecentStateRoots>,
 }
 
@@ -123,12 +128,17 @@ impl ValidatorFetcher {
         r2_witness: Option<Arc<R2WitnessClient>>,
         fetch_parent_header: bool,
     ) -> Self {
+        let recent_state_roots = Mutex::new(if fetch_parent_header {
+            RecentStateRoots::empty()
+        } else {
+            RecentStateRoots::new()
+        });
         Self {
             rpc_client,
             r2_witness,
             fetch_parent_header,
             remote_head: AtomicU64::new(0),
-            recent_state_roots: Mutex::new(RecentStateRoots::new()),
+            recent_state_roots,
         }
     }
 
@@ -181,15 +191,18 @@ impl BlockFetcher for ValidatorFetcher {
     type Output = ValidationTask;
 
     async fn fetch(&self, block_number: u64) -> Result<ValidationTask> {
-        // Fetch the hash-verified header (same RPC as `get_block_hash`) and cache its
-        // `(hash -> state_root)` immediately so concurrent `block_number + 1` fetches hit the
-        // parent-root cache without an extra RPC round trip.
+        // Fetch the hash-verified header (same RPC as `get_block_hash`). When the backend does
+        // not require the parent header, cache its `(hash -> state_root)` immediately so
+        // concurrent `block_number + 1` fetches hit the parent-root cache without an extra RPC
+        // round trip.
         let header = self
             .rpc_client
             .get_header(BlockId::Number(BlockNumberOrTag::Number(block_number)), true)
             .await;
         let block_hash = header.hash;
-        self.record_state_root(block_hash, header.state_root);
+        if !self.fetch_parent_header {
+            self.record_state_root(block_hash, header.state_root);
+        }
         // Fetch by hash (not number) so a reorg between the hash lookup and the block fetch
         // surfaces as a hash mismatch rather than silently swapping the block under us.
         let block_fut = self.rpc_client.get_block(BlockId::Hash(block_hash.into()), true);
@@ -206,7 +219,6 @@ impl BlockFetcher for ValidatorFetcher {
                     Some(Instant::now() + PARENT_HEADER_FETCH_TIMEOUT),
                 )
                 .await?;
-            self.record_state_root(header.hash, header.state_root);
             Some(header.inner)
         } else {
             None
@@ -256,9 +268,9 @@ pub struct ValidationTask {
     /// Hash-verified `state_root` of `block.header.parent_hash`, populated by
     /// [`ValidatorFetcher`].
     ///
-    /// [`ValidatorProcessor`] checks the witness state root against this root (resolving the
-    /// parent header on demand if omitted for a non-genesis block) strictly before issuing
-    /// `eth_getCodeByHash` RPCs.
+    /// [`ValidatorProcessor`] verifies the SALT witness and checks its state root against this
+    /// root (resolving the parent header on demand if omitted for a non-genesis block) strictly
+    /// before extracting code hashes or issuing `eth_getCodeByHash` RPCs.
     pub expected_parent_state_root: Option<B256>,
 }
 
@@ -327,9 +339,10 @@ pub struct ValidationFailure {
     pub transient: bool,
 }
 
-/// Block processor for the validator: resolves contract code, then validates each block
-/// through the [`BlockValidator`] backend `V` (production wiring uses
-/// [`stateless_core::MegaEvmValidator`]; alternative executor binaries supply their own).
+/// Block processor for the validator: verifies each block's SALT witness, anchors its state root
+/// to the hash-verified parent header, resolves contract code, then validates through the
+/// [`BlockValidator`] backend `V` (production wiring uses [`stateless_core::MegaEvmValidator`];
+/// the Kona binary uses its own backend through the same verified-witness route).
 pub struct ValidatorProcessor<V> {
     pub validator: Arc<V>,
     pub contract_cache: Arc<ContractCache>,
@@ -381,40 +394,23 @@ where
             .withdrawals_root
             .ok_or_else(|| fail("Withdrawals root not found in block".to_string(), false))?;
 
-        // Processor-verifying backends verify the witness strictly before extracting code
-        // hashes or fetching bytecodes. Single-pass backends (e.g. Kona) verify the proof
-        // internally, so only anchor their witness commitment root without a local proof check.
-        let (verified, pre_state_root, raw_witness) = match self.validator.witness_verification() {
-            WitnessVerification::Processor => {
-                let verified = task::spawn_blocking(move || VerifiedWitness::verify(salt_witness))
-                    .await
-                    .map_err(|e| fail(format!("Witness verification task panicked: {e}"), false))?
-                    .map_err(|e| {
-                        error!(block_number, error = %e, "Failed to validate block");
-                        fail(e.to_string(), false)
-                    })?;
-                let root = verified.state_root();
-                (Some(verified), root, None)
-            }
-            WitnessVerification::Backend => {
-                let (salt_witness, root) = task::spawn_blocking(move || {
-                    let root = B256::from(salt_witness.state_root().map_err(|e| e.to_string())?);
-                    Ok::<_, String>((salt_witness, root))
-                })
-                .await
-                .map_err(|e| fail(format!("Witness root task panicked: {e}"), false))?
-                .map_err(|e| {
-                    error!(block_number, error = %e, "Failed to compute witness state root");
-                    fail(format!("Failed to compute state root: {e}"), false)
-                })?;
-                (None, root, Some(salt_witness))
-            }
-        };
+        // Verify the SALT witness strictly before extracting code hashes, touching the contract
+        // cache, or issuing `eth_getCodeByHash` RPCs. This runs for every backend: single-pass
+        // backends (e.g. Kona) also verify the proof internally during execution, and that
+        // duplicate verification is accepted until upstream exposes a post-verify hook.
+        let verified = task::spawn_blocking(move || VerifiedWitness::verify(salt_witness))
+            .await
+            .map_err(|e| fail(format!("Witness verification task panicked: {e}"), false))?
+            .map_err(|e| {
+                error!(block_number, error = %e, "Failed to validate block");
+                fail(e.to_string(), false)
+            })?;
+        let pre_state_root = verified.state_root();
 
-        // Anchor the witness state root against the hash-verified parent header before extracting
-        // code hashes or calling `eth_getCodeByHash`. Prevents a compromised witness source from
-        // forging a self-consistent fake root with nonexistent codehashes to stall workers and
-        // amplify code RPCs before continuity checking runs.
+        // Anchor the verified witness state root against the hash-verified parent header before
+        // extracting code hashes or calling `eth_getCodeByHash`. Prevents a compromised witness
+        // source from forging a self-consistent fake root with nonexistent codehashes to stall
+        // workers and amplify code RPCs before continuity checking runs.
         let expected_parent_state_root = match expected_parent_state_root {
             Some(root) => Some(root),
             None if block_number > 0 => {
@@ -446,12 +442,8 @@ where
 
         // Resolve contract codes via the shared three-tier chain. Memory/disk hits
         // are trusted; the RPC tier verifies each bytecode's hash inside
-        // `get_codes_with_deadline`.
-        let codehashes: Vec<B256> = match (&verified, &raw_witness) {
-            (Some(verified), _) => verified.code_hashes(),
-            (None, Some(witness)) => collect_code_hashes(&witness.kvs),
-            (None, None) => unreachable!("witness verification policy always yields a witness"),
-        };
+        // `get_codes_with_deadline`. Code hashes come from the verified witness only.
+        let codehashes: Vec<B256> = verified.code_hashes();
         let (mut contracts, missing_contracts) = self
             .contract_cache
             .get(&codehashes)
@@ -488,28 +480,17 @@ where
             contracts.extend(new_bytecodes);
         }
 
-        // Replay and validate in a blocking thread using the matching input shape.
+        // Replay and validate in a blocking thread using the verified-witness input shape for
+        // every backend. The trait's default `validate_block_with_verified_witness` converts back
+        // to a raw witness for backends that only implement `validate_block` (e.g. Kona).
         let validator = Arc::clone(&self.validator);
-        let validation_result = task::spawn_blocking(move || match (verified, raw_witness) {
-            (Some(verified), _) => {
-                let input = VerifiedValidationInput::new(&block, verified, mpt_witness, &contracts);
-                match &parent_header {
-                    Some(parent_header) => validator.validate_block_with_verified_witness(
-                        input.with_parent_header(parent_header),
-                    ),
-                    None => validator.validate_block_with_verified_witness(input),
-                }
+        let validation_result = task::spawn_blocking(move || {
+            let input = VerifiedValidationInput::new(&block, verified, mpt_witness, &contracts);
+            match &parent_header {
+                Some(parent_header) => validator
+                    .validate_block_with_verified_witness(input.with_parent_header(parent_header)),
+                None => validator.validate_block_with_verified_witness(input),
             }
-            (None, Some(salt_witness)) => {
-                let input = ValidationInput::new(&block, salt_witness, mpt_witness, &contracts);
-                match &parent_header {
-                    Some(parent_header) => {
-                        validator.validate_block(input.with_parent_header(parent_header))
-                    }
-                    None => validator.validate_block(input),
-                }
-            }
-            (None, None) => unreachable!("witness verification policy always yields a witness"),
         })
         .await
         .map_err(|e| fail(format!("Validation task panicked: {e}"), false))?;
@@ -597,7 +578,7 @@ mod tests {
     use stateless_common::{BackoffPolicy, RpcClientConfig};
     use stateless_core::{
         ContractStore, MegaEvmValidator, ValidationStats, chain_spec::ChainSpec,
-        pipeline::ProcessedBlock,
+        data_types::collect_code_hashes, executor::ValidationInput, pipeline::ProcessedBlock,
     };
     use stateless_db::ContractCache;
     use stateless_test_utils::{fixtures::TestFixtures, mock_rpc::serve_with_config};
@@ -634,6 +615,21 @@ mod tests {
             contract_cache: Arc::new(ContractCache::new(db as Arc<dyn ContractStore>)),
             rpc_client: Arc::new(RpcClient::new(&[url], &[url]).unwrap()),
         };
+        (tmp, processor)
+    }
+
+    fn processor_with_contracts<V>(
+        validator: V,
+        url: &str,
+        fx: &TestFixtures,
+    ) -> (tempfile::TempDir, ValidatorProcessor<V>)
+    where
+        V: BlockValidator<Block<Transaction>> + Send + Sync + 'static,
+    {
+        let (tmp, processor) = processor_with_validator(validator, url);
+        let contracts: Vec<(B256, Bytecode)> =
+            fx.contracts.iter().map(|(hash, code)| (*hash, code.clone())).collect();
+        processor.contract_cache.insert(&contracts).unwrap();
         (tmp, processor)
     }
 
@@ -770,16 +766,17 @@ mod tests {
         handle.stop().unwrap();
     }
 
-    /// Backend-verified (single-pass) backends keep raw-witness delivery, and the processor still
-    /// anchors the witness commitment root to the parent state root before any code RPC.
+    /// A backend that only implements raw `validate_block` (the Kona-style route) must not be
+    /// reached when the verified witness state root mismatches the parent root; no code RPC is
+    /// issued either.
     #[tokio::test]
-    async fn processor_backend_policy_anchors_before_fetching_codes() {
+    async fn processor_anchors_before_forwarding_to_backend() {
         #[derive(Debug, thiserror::Error)]
-        #[error("backend should not be called after root mismatch")]
+        #[error("backend must not be called after root mismatch")]
         struct NoCallError;
 
-        struct BackendPolicyProbe;
-        impl BlockValidator<Block<Transaction>> for BackendPolicyProbe {
+        struct AnchorProbe;
+        impl BlockValidator<Block<Transaction>> for AnchorProbe {
             type Error = NoCallError;
 
             fn validate_block(
@@ -790,16 +787,10 @@ mod tests {
             }
         }
 
-        assert_eq!(
-            <BackendPolicyProbe as BlockValidator<Block<Transaction>>>::witness_verification(
-                &BackendPolicyProbe
-            ),
-            WitnessVerification::Backend
-        );
         let fx = TestFixtures::synthetic_shared();
         let (_, hash) = *fx.paired_blocks().first().expect("paired synthetic fixtures");
         let (handle, url, code_requests) = mock_code_server().await;
-        let (_tmp, processor) = processor_with_validator(BackendPolicyProbe, &url);
+        let (_tmp, processor) = processor_with_validator(AnchorProbe, &url);
 
         let task = ValidationTask {
             block: fx.blocks[&hash].clone(),
@@ -814,6 +805,125 @@ mod tests {
             .unwrap_err();
         assert!(!err.transient, "root mismatch must halt deterministically: {err:?}");
         assert!(err.error.contains("State root mismatch"), "unexpected error: {err}");
+        assert_eq!(code_requests.load(Ordering::SeqCst), 0);
+        handle.stop().unwrap();
+    }
+
+    /// The processor verifies the witness and passes `VerifiedValidationInput` to backends that
+    /// override `validate_block_with_verified_witness`, preserving the parent header without
+    /// touching the raw `validate_block` route or issuing code RPCs when contracts are cached.
+    #[tokio::test]
+    async fn processor_routes_verified_witness_to_consuming_backend() {
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("raw validate_block route must not be used")]
+        struct RawRouteError;
+
+        struct VerifiedProbe {
+            calls: Arc<StdMutex<Option<(B256, B256)>>>,
+        }
+        impl BlockValidator<Block<Transaction>> for VerifiedProbe {
+            type Error = RawRouteError;
+
+            fn validate_block(
+                &self,
+                _input: ValidationInput<'_, Block<Transaction>>,
+            ) -> Result<ValidationStats, RawRouteError> {
+                Err(RawRouteError)
+            }
+
+            fn validate_block_with_verified_witness(
+                &self,
+                input: VerifiedValidationInput<'_, Block<Transaction>>,
+            ) -> Result<ValidationStats, RawRouteError> {
+                let parent = input.parent_header.expect("parent header must reach backend");
+                *self.calls.lock().unwrap() =
+                    Some((input.verified_witness.state_root(), parent.hash_slow()));
+                Ok(ValidationStats::default())
+            }
+        }
+
+        let fx = TestFixtures::synthetic_shared();
+        let (_, hash) = *fx.paired_blocks().first().expect("paired synthetic fixtures");
+        let block = &fx.blocks[&hash];
+        let parent =
+            &fx.blocks.get(&block.header.parent_hash).expect("parent block fixture").header.inner;
+        let witness_root = B256::from(fx.salt_witnesses[&hash].state_root().unwrap());
+        let (handle, url, code_requests) = mock_code_server().await;
+        let calls = Arc::new(StdMutex::new(None));
+        let probe = VerifiedProbe { calls: Arc::clone(&calls) };
+        let (_tmp, processor) = processor_with_contracts(probe, &url, fx);
+
+        let task = ValidationTask {
+            block: block.clone(),
+            parent_header: Some(parent.clone()),
+            salt_witness: fx.salt_witnesses[&hash].clone(),
+            mpt_witness: fx.mpt_witness(&hash),
+            expected_parent_state_root: Some(parent.state_root),
+        };
+        let validated = tokio::time::timeout(Duration::from_secs(5), processor.process(task))
+            .await
+            .expect("processor must not hang")
+            .expect("mock backend must accept the verified input");
+        assert_eq!(validated.pre_state_root, witness_root);
+        assert_eq!(*calls.lock().unwrap(), Some((witness_root, block.header.parent_hash)));
+        assert_eq!(code_requests.load(Ordering::SeqCst), 0);
+        handle.stop().unwrap();
+    }
+
+    /// Backends that only implement `validate_block` (e.g. Kona) receive the verified witness
+    /// through the default `validate_block_with_verified_witness` forwarding: the parent header is
+    /// preserved and the raw witness is re-verified internally by the backend.
+    #[tokio::test]
+    async fn processor_default_forwarding_preserves_parent_header_for_raw_backend() {
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("unexpected probe error")]
+        struct ProbeError;
+
+        struct RawRouteProbe {
+            calls: Arc<StdMutex<Option<(B256, B256)>>>,
+        }
+        impl BlockValidator<Block<Transaction>> for RawRouteProbe {
+            type Error = ProbeError;
+
+            fn validate_block(
+                &self,
+                input: ValidationInput<'_, Block<Transaction>>,
+            ) -> Result<ValidationStats, ProbeError> {
+                let parent = input.parent_header.expect("parent header must reach backend");
+                let root = B256::from(input.salt_witness.state_root().unwrap());
+                *self.calls.lock().unwrap() = Some((root, parent.hash_slow()));
+                Ok(ValidationStats::default())
+            }
+        }
+
+        let fx = TestFixtures::synthetic_shared();
+        let (_, hash) = *fx.paired_blocks().first().expect("paired synthetic fixtures");
+        let block = &fx.blocks[&hash];
+        let parent =
+            &fx.blocks.get(&block.header.parent_hash).expect("parent block fixture").header.inner;
+        let witness_root = B256::from(fx.salt_witnesses[&hash].state_root().unwrap());
+        let (handle, url, code_requests) = mock_code_server().await;
+        let calls = Arc::new(StdMutex::new(None));
+        let probe = RawRouteProbe { calls: Arc::clone(&calls) };
+        let (_tmp, processor) = processor_with_contracts(probe, &url, fx);
+
+        let task = ValidationTask {
+            block: block.clone(),
+            parent_header: Some(parent.clone()),
+            salt_witness: fx.salt_witnesses[&hash].clone(),
+            mpt_witness: fx.mpt_witness(&hash),
+            expected_parent_state_root: Some(parent.state_root),
+        };
+        let validated = tokio::time::timeout(Duration::from_secs(5), processor.process(task))
+            .await
+            .expect("processor must not hang")
+            .expect("mock backend must accept forwarded input");
+        assert_eq!(validated.pre_state_root, witness_root);
+        assert_eq!(*calls.lock().unwrap(), Some((witness_root, block.header.parent_hash)));
         assert_eq!(code_requests.load(Ordering::SeqCst), 0);
         handle.stop().unwrap();
     }

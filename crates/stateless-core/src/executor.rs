@@ -469,8 +469,11 @@ impl<'a, B> ValidationInput<'a, B> {
 /// Per-block inputs consumed by a [`BlockValidator`] after the pipeline has already verified the
 /// SALT witness via [`VerifiedWitness::verify`].
 ///
-/// Mirrors [`ValidationInput`] except the raw witness is replaced by its verification token, so a
-/// processor-verifying backend does not re-run IPA verification.
+/// Mirrors [`ValidationInput`] except the raw witness is replaced by its verification token. It is
+/// only constructed after the pipeline processor has verified the witness; backends that can
+/// consume the token directly do not re-run IPA verification, while the default
+/// [`BlockValidator::validate_block_with_verified_witness`] converts it back to the raw witness for
+/// backends that verify internally (e.g. Kona).
 #[non_exhaustive]
 pub struct VerifiedValidationInput<'a, B> {
     /// The block to validate.
@@ -503,22 +506,6 @@ impl<'a, B> VerifiedValidationInput<'a, B> {
     }
 }
 
-/// Who verifies the SALT witness proof before block execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WitnessVerification {
-    /// The pipeline processor verifies the witness once via [`VerifiedWitness::verify`] (IPA
-    /// proof + plain key/value policy + metadata capacity floor), anchors its
-    /// [`VerifiedWitness::state_root`] to the hash-verified parent header, extracts code hashes,
-    /// fetches bytecodes, and then calls [`BlockValidator::validate_block_with_verified_witness`].
-    Processor,
-    /// The backend verifies the witness internally during [`BlockValidator::validate_block`]
-    /// (e.g. a single-pass execution backend whose runtime verifies the SALT proof itself). The
-    /// processor does not run local cryptographic witness verification; it still anchors the
-    /// witness commitment root to the hash-verified parent header and extracts code hashes via
-    /// the hardened [`collect_code_hashes`] before fetching bytecodes.
-    Backend,
-}
-
 /// A pluggable stateless block-validation backend — the executor seam.
 ///
 /// [`validate_block`] hard-codes the in-repo execution engine (mega-evm replay + SALT root
@@ -543,6 +530,14 @@ pub enum WitnessVerification {
 /// generic over `B` (like [`MegaEvmValidator`]) work with any block source, while a backend
 /// may instead require one concrete projection. The trait is object-safe:
 /// `dyn BlockValidator<B, Error = E>` works where runtime backend selection is needed.
+///
+/// # Witness verification
+///
+/// The shared pipeline processor always verifies the SALT witness via
+/// [`VerifiedWitness::verify`] before consuming any witness data (code-hash extraction, bytecode
+/// fetches, or execution) and passes the verification token through
+/// [`Self::validate_block_with_verified_witness`]. Direct callers of [`Self::validate_block`]
+/// remain responsible for verifying the witness proof themselves.
 pub trait BlockValidator<B: BlockInput> {
     /// Backend-specific validation error.
     type Error: core::error::Error + Send + Sync + 'static;
@@ -561,22 +556,15 @@ pub trait BlockValidator<B: BlockInput> {
         false
     }
 
-    /// Who verifies the SALT witness proof before block execution.
-    ///
-    /// Defaults to [`WitnessVerification::Backend`]: existing backends verify the witness inside
-    /// [`Self::validate_block`], so the processor must not duplicate that work. Backends opting
-    /// into [`WitnessVerification::Processor`] should override
-    /// [`Self::validate_block_with_verified_witness`] to consume the verified token without a
-    /// second proof verification.
-    fn witness_verification(&self) -> WitnessVerification {
-        WitnessVerification::Backend
-    }
-
     /// Validates one block from a witness already verified by the pipeline processor.
     ///
-    /// Only called when [`Self::witness_verification`] returns [`WitnessVerification::Processor`].
-    /// The default converts back to the raw witness and delegates to [`Self::validate_block`];
-    /// backends opting into processor verification should override this to avoid re-verifying.
+    /// The shared pipeline processor always verifies the SALT witness proof before calling this
+    /// method (and before extracting code hashes or fetching bytecodes). Backends whose engine
+    /// can consume the verification token directly should override this method to avoid
+    /// re-running proof verification. The default converts back to the raw witness and delegates
+    /// to [`Self::validate_block`]; single-pass backends that verify the witness inside their own
+    /// execution path (e.g. Kona) rely on this default and duplicate the processor's verification
+    /// until upstream exposes a post-verify hook.
     fn validate_block_with_verified_witness(
         &self,
         input: VerifiedValidationInput<'_, B>,
@@ -633,10 +621,6 @@ impl<B: BlockInput> BlockValidator<B> for MegaEvmValidator {
             input.mpt_witness,
             input.contracts,
         )
-    }
-
-    fn witness_verification(&self) -> WitnessVerification {
-        WitnessVerification::Processor
     }
 
     fn validate_block_with_verified_witness(
@@ -920,6 +904,9 @@ fn timed<T, E>(f: impl FnOnce() -> Result<T, E>) -> Result<(T, f64), E> {
 /// (e.g. extracting code hashes to fetch bytecodes asynchronously) call [`Self::verify`] once and
 /// pass the token into [`validate_block_with_verified_witness`] (or
 /// [`BlockValidator::validate_block_with_verified_witness`]) without re-running IPA verification.
+/// Backends that need raw witness bytes (e.g. Kona) receive them through the default
+/// [`BlockValidator::validate_block_with_verified_witness`] forwarding, which re-verifies
+/// internally.
 #[derive(Debug, Clone)]
 pub struct VerifiedWitness {
     witness: Witness,
@@ -1198,7 +1185,9 @@ pub fn validate_block_deriving_updates<B: BlockInput>(
 #[cfg(test)]
 mod tests {
     use salt::{METADATA_KEYS_RANGE, ProofError};
-    use stateless_test_utils::{fixtures::TestFixtures, logging::init_test_logging};
+    use stateless_test_utils::fixtures::TestFixtures;
+    #[cfg(not(feature = "test-bucket-resize"))]
+    use stateless_test_utils::logging::init_test_logging;
 
     use super::*;
 
@@ -1337,6 +1326,7 @@ mod tests {
 
     /// Asserts that replay-derived `updates` reproduce the block header's state root when fed
     /// through the SALT trie update (read directly off the borrowed witness).
+    #[cfg(not(feature = "test-bucket-resize"))]
     fn assert_updates_reproduce_state_root(
         salt_witness: &SaltWitness,
         updates: &StateUpdates,
@@ -1399,6 +1389,7 @@ mod tests {
     /// consensus surface against real headers — the post-state root, plus the withdrawals
     /// root, receipts root, logs bloom and `gas_used` that `verify_replay_outputs` checks —
     /// so a replayed value that stops matching what a mainnet header claims fails here.
+    #[cfg(not(feature = "test-bucket-resize"))]
     #[test]
     fn validate_block_mainnet_fixtures() {
         let _logging = init_test_logging("stateless_core");
@@ -1417,6 +1408,7 @@ mod tests {
     /// returned updates must reproduce the header's state root when fed through the SALT trie
     /// update, locking its equivalence with the `validate_block` path the helpers were
     /// extracted from.
+    #[cfg(not(feature = "test-bucket-resize"))]
     #[test]
     fn validate_block_deriving_updates_mainnet_fixtures() {
         let _logging = init_test_logging("stateless_core");
@@ -1559,6 +1551,7 @@ mod tests {
     /// The executor seam end-to-end: `MegaEvmValidator` validates a mainnet fixture through
     /// the `BlockValidator` trait, and `parent_header` is genuinely optional context for it —
     /// attaching one must not change the outcome.
+    #[cfg(not(feature = "test-bucket-resize"))]
     #[test]
     fn mega_evm_validator_through_the_trait() {
         let _logging = init_test_logging("stateless_core");
@@ -1644,6 +1637,7 @@ mod tests {
     /// `VerifiedWitness::verify` accepts a well-formed fixture witness, exposes the same
     /// commitment root as `SaltWitness::state_root`, and extracts the same code hashes as the
     /// hardened helper; `validate_block_with_verified_witness` then validates the block over it.
+    #[cfg(not(feature = "test-bucket-resize"))]
     #[test]
     fn verified_witness_reuses_verification_for_fixture_block() {
         let _logging = init_test_logging("stateless_core");
@@ -1670,20 +1664,14 @@ mod tests {
         });
     }
 
-    /// `MegaEvmValidator` opts into processor-side witness verification and consumes the
-    /// `VerifiedWitness` token through the trait seam without re-verifying the proof.
+    /// `MegaEvmValidator` consumes the `VerifiedWitness` token through the trait seam without
+    /// re-verifying the proof.
+    #[cfg(not(feature = "test-bucket-resize"))]
     #[test]
     fn mega_evm_validator_accepts_verified_witness_via_trait() {
         let _logging = init_test_logging("stateless_core");
         let fx = TestFixtures::mainnet_shared();
         let validator = MegaEvmValidator::new(chain_spec());
-        assert_eq!(
-            <MegaEvmValidator as BlockValidator<Block<OpTransaction>>>::witness_verification(
-                &validator
-            ),
-            WitnessVerification::Processor
-        );
-
         let (number, hash) = *fx.paired_blocks().first().expect("paired mainnet fixtures");
         let block = &fx.blocks[&hash];
         let verified = VerifiedWitness::verify(fx.salt_witnesses[&hash].clone()).unwrap();
