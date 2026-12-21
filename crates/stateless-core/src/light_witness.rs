@@ -433,7 +433,9 @@ mod tests {
             kvs: BTreeMap::from([
                 (good_salt_key, Some(SaltValue::new(&good_key, &[0x55u8; 40]))),
                 (
-                    SaltKey::from((other_bucket, 0u64)),
+                    // Use a separate slot even when the resized bucket space puts the good key
+                    // in `other_bucket`.
+                    SaltKey::from((other_bucket, 2u64)),
                     Some(SaltValue::new(&wrong_key, &[0x66u8; 40])),
                 ),
                 (SaltKey::from((good_bucket, 1u64)), Some(overrun)),

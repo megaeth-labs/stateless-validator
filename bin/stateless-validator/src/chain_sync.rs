@@ -23,7 +23,7 @@ use salt::SaltWitness;
 use stateless_common::{CodeFetchError, RpcClient};
 use stateless_core::{
     db::BlockMeta,
-    executor::{BlockValidator, VerifiedValidationInput, VerifiedWitness},
+    executor::{BlockInput, BlockValidator, VerifiedValidationInput, VerifiedWitness},
     pipeline::{BlockFetcher, BlockProcessor, ErrorAction, PipelineHooks, ProcessedBlock},
     withdrawals::MptWitness,
 };
@@ -570,22 +570,31 @@ impl PipelineHooks for ValidatorHooks {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "test-bucket-resize"))]
     use std::sync::atomic::AtomicUsize;
 
+    #[cfg(not(feature = "test-bucket-resize"))]
     use jsonrpsee::server::ServerConfigBuilder;
+    #[cfg(not(feature = "test-bucket-resize"))]
     use jsonrpsee_types::error::ErrorObject;
+    #[cfg(not(feature = "test-bucket-resize"))]
     use salt::{METADATA_KEYS_RANGE, SaltValue};
+    #[cfg(not(feature = "test-bucket-resize"))]
     use stateless_common::{BackoffPolicy, RpcClientConfig};
+    #[cfg(not(feature = "test-bucket-resize"))]
     use stateless_core::{
         ContractStore, MegaEvmValidator, ValidationStats, chain_spec::ChainSpec,
         data_types::collect_code_hashes, executor::ValidationInput, pipeline::ProcessedBlock,
     };
-    use stateless_db::ContractCache;
+    #[cfg(not(feature = "test-bucket-resize"))]
     use stateless_test_utils::{fixtures::TestFixtures, mock_rpc::serve_with_config};
 
     use super::*;
-    use crate::{ValidatorDB, test_support::make_block_meta};
+    #[cfg(not(feature = "test-bucket-resize"))]
+    use crate::ValidatorDB;
+    use crate::test_support::make_block_meta;
 
+    #[cfg(not(feature = "test-bucket-resize"))]
     async fn mock_code_server() -> (jsonrpsee::server::ServerHandle, String, Arc<AtomicUsize>) {
         let code_requests = Arc::new(AtomicUsize::new(0));
         let (handle, url) = serve_with_config(
@@ -604,6 +613,7 @@ mod tests {
         (handle, url, code_requests)
     }
 
+    #[cfg(not(feature = "test-bucket-resize"))]
     fn processor_with_validator<V>(
         validator: V,
         url: &str,
@@ -618,6 +628,7 @@ mod tests {
         (tmp, processor)
     }
 
+    #[cfg(not(feature = "test-bucket-resize"))]
     fn processor_with_contracts<V>(
         validator: V,
         url: &str,
@@ -706,6 +717,7 @@ mod tests {
 
     /// `ValidatorProcessor::process` must verify the `SaltWitness` before extracting code hashes
     /// or issuing any `eth_getCodeByHash` RPC calls.
+    #[cfg(not(feature = "test-bucket-resize"))]
     #[tokio::test]
     async fn processor_verifies_witness_before_fetching_codes() {
         let fx = TestFixtures::mainnet_shared();
@@ -741,6 +753,7 @@ mod tests {
 
     /// A witness whose state root does not match the hash-verified parent header must be rejected
     /// before any `eth_getCodeByHash` RPC is issued (processor-verified Mega-EVM path).
+    #[cfg(not(feature = "test-bucket-resize"))]
     #[tokio::test]
     async fn processor_rejects_mismatched_parent_state_root_before_fetching_codes() {
         let fx = TestFixtures::synthetic_shared();
@@ -769,6 +782,7 @@ mod tests {
     /// A backend that only implements raw `validate_block` (the Kona-style route) must not be
     /// reached when the verified witness state root mismatches the parent root; no code RPC is
     /// issued either.
+    #[cfg(not(feature = "test-bucket-resize"))]
     #[tokio::test]
     async fn processor_anchors_before_forwarding_to_backend() {
         #[derive(Debug, thiserror::Error)]
@@ -812,6 +826,7 @@ mod tests {
     /// The processor verifies the witness and passes `VerifiedValidationInput` to backends that
     /// override `validate_block_with_verified_witness`, preserving the parent header without
     /// touching the raw `validate_block` route or issuing code RPCs when contracts are cached.
+    #[cfg(not(feature = "test-bucket-resize"))]
     #[tokio::test]
     async fn processor_routes_verified_witness_to_consuming_backend() {
         use std::sync::Mutex as StdMutex;
@@ -875,6 +890,7 @@ mod tests {
     /// Backends that only implement `validate_block` (e.g. Kona) receive the verified witness
     /// through the default `validate_block_with_verified_witness` forwarding: the parent header is
     /// preserved and the raw witness is re-verified internally by the backend.
+    #[cfg(not(feature = "test-bucket-resize"))]
     #[tokio::test]
     async fn processor_default_forwarding_preserves_parent_header_for_raw_backend() {
         use std::sync::Mutex as StdMutex;
@@ -930,6 +946,7 @@ mod tests {
 
     /// Defense-in-depth: even when the witness state root matches the parent root, an unresponsive
     /// `eth_getCodeByHash` returning `"0x"` must time out cleanly as a transient `Retry`.
+    #[cfg(not(feature = "test-bucket-resize"))]
     #[tokio::test]
     async fn processor_bounds_code_fetch_and_classifies_timeout_as_transient() {
         let fx = TestFixtures::mainnet_shared();
