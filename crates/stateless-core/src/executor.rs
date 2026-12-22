@@ -30,7 +30,7 @@
 //! The module integrates with the Salt witness system for state reconstruction
 //! and uses Revm for transaction execution.
 
-use std::{boxed::Box, collections::BTreeMap, fmt::Debug, vec::Vec};
+use std::{boxed::Box, collections::BTreeMap, fmt::Debug, format, string::ToString, vec::Vec};
 
 use alloy_consensus::{TxReceipt, proofs::calculate_receipt_root, transaction::Recovered};
 use alloy_evm::{EvmEnv, block::BlockExecutor};
@@ -56,13 +56,16 @@ use revm::{
     primitives::{B256, KECCAK_EMPTY, U256, eip4844::BLOB_BASE_FEE_UPDATE_FRACTION_CANCUN},
     state::Bytecode,
 };
-use salt::{EphemeralSaltState, SaltValue, SaltWitness, StateRoot, StateUpdates, Witness};
+use salt::{
+    BucketMeta, EphemeralSaltState, METADATA_KEYS_RANGE, SaltValue, SaltWitness, StateRoot,
+    StateUpdates, Witness, constant::MIN_BUCKET_SIZE,
+};
 use thiserror::Error;
 use tracing::debug;
 
 use crate::{
     chain_spec::ChainSpec,
-    data_types::{Account, PlainKey, PlainValue},
+    data_types::{Account, PlainKey, PlainValue, collect_code_hashes, is_valid_plain_kv},
     evm_database::{WitnessDatabase, WitnessDatabaseError, WitnessExternalEnv},
     withdrawals::{self, ADDRESS_L2_TO_L1_MESSAGE_PASSER, MptWitness},
 };
@@ -463,6 +466,46 @@ impl<'a, B> ValidationInput<'a, B> {
     }
 }
 
+/// Per-block inputs consumed by a [`BlockValidator`] after the pipeline has already verified the
+/// SALT witness via [`VerifiedWitness::verify`].
+///
+/// Mirrors [`ValidationInput`] except the raw witness is replaced by its verification token. It is
+/// only constructed after the pipeline processor has verified the witness; backends that can
+/// consume the token directly do not re-run IPA verification, while the default
+/// [`BlockValidator::validate_block_with_verified_witness`] converts it back to the raw witness for
+/// backends that verify internally (e.g. Kona).
+#[non_exhaustive]
+pub struct VerifiedValidationInput<'a, B> {
+    /// The block to validate.
+    pub block: &'a B,
+    /// Consensus header of `block`'s parent.
+    pub parent_header: Option<&'a alloy_consensus::Header>,
+    /// SALT witness already verified by the pipeline processor.
+    pub verified_witness: VerifiedWitness,
+    /// MPT witness for withdrawals-root verification.
+    pub mpt_witness: MptWitness,
+    /// Bytecode for every code hash referenced by the witness.
+    pub contracts: &'a HashMap<B256, Bytecode>,
+}
+
+impl<'a, B> VerifiedValidationInput<'a, B> {
+    /// Creates an input from the required fields; optional context defaults to `None`.
+    pub fn new(
+        block: &'a B,
+        verified_witness: VerifiedWitness,
+        mpt_witness: MptWitness,
+        contracts: &'a HashMap<B256, Bytecode>,
+    ) -> Self {
+        Self { block, parent_header: None, verified_witness, mpt_witness, contracts }
+    }
+
+    /// Attaches the parent consensus header for backends that derive header fields from it.
+    pub fn with_parent_header(mut self, parent_header: &'a alloy_consensus::Header) -> Self {
+        self.parent_header = Some(parent_header);
+        self
+    }
+}
+
 /// A pluggable stateless block-validation backend — the executor seam.
 ///
 /// [`validate_block`] hard-codes the in-repo execution engine (mega-evm replay + SALT root
@@ -487,6 +530,14 @@ impl<'a, B> ValidationInput<'a, B> {
 /// generic over `B` (like [`MegaEvmValidator`]) work with any block source, while a backend
 /// may instead require one concrete projection. The trait is object-safe:
 /// `dyn BlockValidator<B, Error = E>` works where runtime backend selection is needed.
+///
+/// # Witness verification
+///
+/// The shared pipeline processor always verifies the SALT witness via
+/// [`VerifiedWitness::verify`] before consuming any witness data (code-hash extraction, bytecode
+/// fetches, or execution) and passes the verification token through
+/// [`Self::validate_block_with_verified_witness`]. Direct callers of [`Self::validate_block`]
+/// remain responsible for verifying the witness proof themselves.
 pub trait BlockValidator<B: BlockInput> {
     /// Backend-specific validation error.
     type Error: core::error::Error + Send + Sync + 'static;
@@ -503,6 +554,38 @@ pub trait BlockValidator<B: BlockInput> {
     /// `false`.
     fn requires_parent_header(&self) -> bool {
         false
+    }
+
+    /// Validates one block from a witness already verified by the pipeline processor.
+    ///
+    /// The shared pipeline processor always verifies the SALT witness proof before calling this
+    /// method (and before extracting code hashes or fetching bytecodes). Backends whose engine
+    /// can consume the verification token directly should override this method to avoid
+    /// re-running proof verification. The default converts back to the raw witness and delegates
+    /// to [`Self::validate_block`]; single-pass backends that verify the witness inside their own
+    /// execution path (e.g. Kona) rely on this default and duplicate the processor's verification
+    /// until upstream exposes a post-verify hook.
+    fn validate_block_with_verified_witness(
+        &self,
+        input: VerifiedValidationInput<'_, B>,
+    ) -> Result<ValidationStats, Self::Error> {
+        let VerifiedValidationInput {
+            block,
+            parent_header,
+            verified_witness,
+            mpt_witness,
+            contracts,
+        } = input;
+        let raw_input = ValidationInput::new(
+            block,
+            verified_witness.into_salt_witness(),
+            mpt_witness,
+            contracts,
+        );
+        match parent_header {
+            Some(parent_header) => self.validate_block(raw_input.with_parent_header(parent_header)),
+            None => self.validate_block(raw_input),
+        }
     }
 }
 
@@ -535,6 +618,19 @@ impl<B: BlockInput> BlockValidator<B> for MegaEvmValidator {
             &self.chain_spec,
             input.block,
             input.salt_witness,
+            input.mpt_witness,
+            input.contracts,
+        )
+    }
+
+    fn validate_block_with_verified_witness(
+        &self,
+        input: VerifiedValidationInput<'_, B>,
+    ) -> Result<ValidationStats, ValidationError> {
+        validate_block_with_verified_witness(
+            &self.chain_spec,
+            input.block,
+            input.verified_witness,
             input.mpt_witness,
             input.contracts,
         )
@@ -573,6 +669,14 @@ impl<B: BlockInput> BlockValidator<B> for MegaEvmValidator {
 /// 5. Applies post-execution changes
 /// 6. Merges state transitions into bundle state
 /// 7. Returns bundle accounts and execution output (receipts root, logs bloom, gas used)
+///
+/// # Security
+///
+/// Low-level replay helper that trusts `db` and `env_oracle` without verifying witness proofs or
+/// header post-roots. Callers consuming untrusted witnesses MUST verify them first via
+/// [`VerifiedWitness::verify`] (or use [`validate_block`],
+/// [`validate_block_with_verified_witness`], or [`validate_block_deriving_updates`]) — otherwise
+/// pass a witness from a trusted source.
 pub fn replay_block<B, DB, ENV, E>(
     chain_spec: &ChainSpec,
     block: &B,
@@ -793,8 +897,89 @@ fn timed<T, E>(f: impl FnOnce() -> Result<T, E>) -> Result<(T, f64), E> {
     Ok((result, elapsed))
 }
 
-/// Output of [`verify_and_replay`], the stages shared by [`validate_block`] and
-/// [`validate_block_deriving_updates`].
+/// A SALT [`Witness`] that has passed cryptographic proof verification ([`Witness::verify_with`]
+/// with [`is_valid_plain_kv`]) and EVM metadata capacity floor checks.
+///
+/// The inner [`Witness`] is private so callers that inspect the witness before full block replay
+/// (e.g. extracting code hashes to fetch bytecodes asynchronously) call [`Self::verify`] once and
+/// pass the token into [`validate_block_with_verified_witness`] (or
+/// [`BlockValidator::validate_block_with_verified_witness`]) without re-running IPA verification.
+/// Backends that need raw witness bytes (e.g. Kona) receive them through the default
+/// [`BlockValidator::validate_block_with_verified_witness`] forwarding, which re-verifies
+/// internally.
+#[derive(Debug, Clone)]
+pub struct VerifiedWitness {
+    witness: Witness,
+    state_root: B256,
+    verification_time: f64,
+}
+
+impl VerifiedWitness {
+    /// Verifies `salt_witness` cryptographically and structurally before any consumer reads its
+    /// metadata, code hashes, or EVM state entries.
+    pub fn verify(salt_witness: SaltWitness) -> Result<Self, ValidationError> {
+        let ((witness, state_root), verification_time) = timed(|| {
+            let witness = Witness::from(salt_witness);
+            witness
+                .verify_with(is_valid_plain_kv)
+                .map_err(ValidationError::WitnessVerificationFailed)?;
+            validate_metadata_capacities(&witness.salt_witness)
+                .map_err(ValidationError::WitnessVerificationFailed)?;
+            let state_root = B256::from(
+                witness.state_root().map_err(ValidationError::WitnessVerificationFailed)?,
+            );
+            Ok::<_, ValidationError>((witness, state_root))
+        })?;
+
+        Ok(Self { witness, state_root, verification_time })
+    }
+
+    /// Returns the root commitment this witness proved against.
+    ///
+    /// Proof verification establishes that the witnessed entries are consistent with this root,
+    /// not that the root belongs to the canonical chain; callers MUST bind it to the canonical
+    /// parent block (e.g., via a continuity check or [`ParentAnchor`]).
+    pub const fn state_root(&self) -> B256 {
+        self.state_root
+    }
+
+    /// Returns distinct, sorted contract code hashes referenced by verified account entries.
+    pub fn code_hashes(&self) -> Vec<B256> {
+        collect_code_hashes(&self.witness.salt_witness.kvs)
+    }
+
+    /// Consumes the token and returns the raw witness (used by the default
+    /// [`BlockValidator::validate_block_with_verified_witness`] fallback).
+    fn into_salt_witness(self) -> SaltWitness {
+        self.witness.salt_witness
+    }
+}
+
+/// Validates the EVM-layer metadata invariant that `salt` is agnostic to: every metadata bucket
+/// capacity must be at least `MIN_BUCKET_SIZE` (required by `mega-evm`).
+fn validate_metadata_capacities(salt_witness: &SaltWitness) -> Result<(), salt::ProofError> {
+    for (&key, opt_val) in salt_witness.kvs.range(METADATA_KEYS_RANGE) {
+        let Some(val) = opt_val else {
+            return Err(salt::ProofError::StateReadError {
+                reason: format!("missing metadata value at {key:?}"),
+            });
+        };
+        let meta = BucketMeta::try_from(val)
+            .map_err(|e| salt::ProofError::StateReadError { reason: e.to_string() })?;
+        if meta.capacity < MIN_BUCKET_SIZE as u64 {
+            return Err(salt::ProofError::StateReadError {
+                reason: format!(
+                    "bucket capacity {} below MIN_BUCKET_SIZE at {key:?}",
+                    meta.capacity
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Output of [`replay_verified`], the replay stage shared by
+/// [`validate_block_with_verified_witness`] and [`validate_block_deriving_updates`].
 struct VerifiedReplay {
     /// The proof-verified witness the block was replayed over.
     witness: Witness,
@@ -807,27 +992,21 @@ struct VerifiedReplay {
     stats: ValidationStats,
 }
 
-/// Verifies the witness IPA proof and replays the block's transactions over it — the front
-/// half shared by [`validate_block`] and [`validate_block_deriving_updates`]. Callers gate on
+/// Constructs the external environment and replays the block's transactions over an already
+/// [`VerifiedWitness`], enforcing strict verify-before-consume ordering. Callers gate on
 /// [`BlockInput::is_complete`] first.
-fn verify_and_replay<B: BlockInput>(
+fn replay_verified<B: BlockInput>(
     chain_spec: &ChainSpec,
     block: &B,
-    salt_witness: SaltWitness,
+    verified: VerifiedWitness,
     contracts: &HashMap<B256, Bytecode>,
 ) -> Result<VerifiedReplay, ValidationError> {
     let header = block.consensus_header();
+    let VerifiedWitness { witness, verification_time: witness_verification_time, .. } = verified;
 
-    // Create external environment oracle from salt witness
-    let ext_env = WitnessExternalEnv::new(&salt_witness, header.number)
+    // Construct external environment oracle strictly after witness verification.
+    let ext_env = WitnessExternalEnv::new(&witness.salt_witness, header.number)
         .map_err(ValidationError::EnvOracleConstructionFailed)?;
-
-    // Verify witness proof against its internal state root
-    let (witness, witness_verification_time) = timed(|| {
-        let witness = Witness::from(salt_witness);
-        witness.verify().map_err(ValidationError::WitnessVerificationFailed)?;
-        Ok::<_, ValidationError>(witness)
-    })?;
 
     // Replay block transactions
     let ((accounts, output), block_replay_time) = timed(|| {
@@ -879,11 +1058,28 @@ pub fn validate_block<B: BlockInput>(
     if !block.is_complete() {
         return Err(ValidationError::BlockIncomplete);
     }
+
+    let verified = VerifiedWitness::verify(salt_witness)?;
+    validate_block_with_verified_witness(chain_spec, block, verified, mpt_witness, contracts)
+}
+
+/// Validates a block using an already-[`VerifiedWitness`], avoiding a second IPA verification
+/// after callers verify the witness to extract contract code hashes.
+pub fn validate_block_with_verified_witness<B: BlockInput>(
+    chain_spec: &ChainSpec,
+    block: &B,
+    verified: VerifiedWitness,
+    mpt_witness: MptWitness,
+    contracts: &HashMap<B256, Bytecode>,
+) -> Result<ValidationStats, ValidationError> {
+    if !block.is_complete() {
+        return Err(ValidationError::BlockIncomplete);
+    }
     let header = block.consensus_header();
 
-    // Verify the witness proof and replay the block's transactions over it
+    // Replay the block's transactions over the verified witness
     let VerifiedReplay { witness, accounts, output, mut stats } =
-        verify_and_replay(chain_spec, block, salt_witness, contracts)?;
+        replay_verified(chain_spec, block, verified, contracts)?;
 
     // Extract and hash storage updates (only changed values)
     let withdrawal_storage = withdrawal_storage(&accounts);
@@ -971,8 +1167,9 @@ pub fn validate_block_deriving_updates<B: BlockInput>(
     }
 
     // Verify the witness proof and replay the block's transactions over it
+    let verified = VerifiedWitness::verify(salt_witness)?;
     let VerifiedReplay { witness, accounts, output, mut stats } =
-        verify_and_replay(chain_spec, block, salt_witness, contracts)?;
+        replay_verified(chain_spec, block, verified, contracts)?;
 
     // Check the header's claims (withdrawals root, receipts root, logs bloom, gas used)
     // before the more expensive state-update derivation.
@@ -987,8 +1184,10 @@ pub fn validate_block_deriving_updates<B: BlockInput>(
 
 #[cfg(test)]
 mod tests {
-    use salt::METADATA_KEYS_RANGE;
-    use stateless_test_utils::{fixtures::TestFixtures, logging::init_test_logging};
+    use salt::{METADATA_KEYS_RANGE, ProofError};
+    use stateless_test_utils::fixtures::TestFixtures;
+    #[cfg(not(feature = "test-bucket-resize"))]
+    use stateless_test_utils::logging::init_test_logging;
 
     use super::*;
 
@@ -1127,6 +1326,7 @@ mod tests {
 
     /// Asserts that replay-derived `updates` reproduce the block header's state root when fed
     /// through the SALT trie update (read directly off the borrowed witness).
+    #[cfg(not(feature = "test-bucket-resize"))]
     fn assert_updates_reproduce_state_root(
         salt_witness: &SaltWitness,
         updates: &StateUpdates,
@@ -1189,6 +1389,7 @@ mod tests {
     /// consensus surface against real headers — the post-state root, plus the withdrawals
     /// root, receipts root, logs bloom and `gas_used` that `verify_replay_outputs` checks —
     /// so a replayed value that stops matching what a mainnet header claims fails here.
+    #[cfg(not(feature = "test-bucket-resize"))]
     #[test]
     fn validate_block_mainnet_fixtures() {
         let _logging = init_test_logging("stateless_core");
@@ -1207,6 +1408,7 @@ mod tests {
     /// returned updates must reproduce the header's state root when fed through the SALT trie
     /// update, locking its equivalence with the `validate_block` path the helpers were
     /// extracted from.
+    #[cfg(not(feature = "test-bucket-resize"))]
     #[test]
     fn validate_block_deriving_updates_mainnet_fixtures() {
         let _logging = init_test_logging("stateless_core");
@@ -1349,6 +1551,7 @@ mod tests {
     /// The executor seam end-to-end: `MegaEvmValidator` validates a mainnet fixture through
     /// the `BlockValidator` trait, and `parent_header` is genuinely optional context for it —
     /// attaching one must not change the outcome.
+    #[cfg(not(feature = "test-bucket-resize"))]
     #[test]
     fn mega_evm_validator_through_the_trait() {
         let _logging = init_test_logging("stateless_core");
@@ -1429,5 +1632,108 @@ mod tests {
         .with_parent_header(parent);
         let err = backend.validate_block(input).unwrap_err();
         assert_eq!(err.0, number);
+    }
+
+    /// `VerifiedWitness::verify` accepts a well-formed fixture witness, exposes the same
+    /// commitment root as `SaltWitness::state_root`, and extracts the same code hashes as the
+    /// hardened helper; `validate_block_with_verified_witness` then validates the block over it.
+    #[cfg(not(feature = "test-bucket-resize"))]
+    #[test]
+    fn verified_witness_reuses_verification_for_fixture_block() {
+        let _logging = init_test_logging("stateless_core");
+        let fx = TestFixtures::mainnet_shared();
+        let (number, hash) = *fx.paired_blocks().first().expect("paired mainnet fixtures");
+        let block = &fx.blocks[&hash];
+        let salt_witness = fx.salt_witnesses[&hash].clone();
+
+        let expected_root = B256::from(salt_witness.state_root().unwrap());
+        let expected_hashes = collect_code_hashes(&salt_witness.kvs);
+        let verified = VerifiedWitness::verify(salt_witness).expect("fixture witness verifies");
+        assert_eq!(verified.state_root(), expected_root);
+        assert_eq!(verified.code_hashes(), expected_hashes);
+
+        validate_block_with_verified_witness(
+            &chain_spec(),
+            block,
+            verified,
+            fx.mpt_witness(&hash),
+            &fx.contracts,
+        )
+        .unwrap_or_else(|e| {
+            panic!("verified-witness validation failed for {number} ({hash}): {e:?}")
+        });
+    }
+
+    /// `MegaEvmValidator` consumes the `VerifiedWitness` token through the trait seam without
+    /// re-verifying the proof.
+    #[cfg(not(feature = "test-bucket-resize"))]
+    #[test]
+    fn mega_evm_validator_accepts_verified_witness_via_trait() {
+        let _logging = init_test_logging("stateless_core");
+        let fx = TestFixtures::mainnet_shared();
+        let validator = MegaEvmValidator::new(chain_spec());
+        let (number, hash) = *fx.paired_blocks().first().expect("paired mainnet fixtures");
+        let block = &fx.blocks[&hash];
+        let verified = VerifiedWitness::verify(fx.salt_witnesses[&hash].clone()).unwrap();
+        let input =
+            VerifiedValidationInput::new(block, verified, fx.mpt_witness(&hash), &fx.contracts);
+        BlockValidator::validate_block_with_verified_witness(&validator, input)
+            .unwrap_or_else(|e| panic!("trait verification failed for {number} ({hash}): {e:?}"));
+    }
+
+    /// Verify-before-consume ordering: a witness with missing metadata must fail with
+    /// `WitnessVerificationFailed`, never `EnvOracleConstructionFailed`, proving
+    /// `WitnessExternalEnv` is built strictly after verification.
+    #[test]
+    fn verify_before_consume_rejects_unverified_witness_before_env_oracle() {
+        let fx = TestFixtures::mainnet_shared();
+        let (_, hash) = *fx.paired_blocks().first().expect("paired mainnet fixtures");
+        let block = &fx.blocks[&hash];
+        let meta_key =
+            *fx.salt_witnesses[&hash].kvs.keys().find(|k| k.is_in_meta_bucket()).unwrap();
+
+        let mut missing_meta = tampered_witness(fx, hash);
+        missing_meta.kvs.insert(meta_key, None);
+        assert!(matches!(
+            run_block(fx, block, missing_meta.clone(), hash),
+            Err(ValidationError::WitnessVerificationFailed(_))
+        ));
+        assert!(matches!(
+            run_updates(fx, block, missing_meta, hash, ValidationOptions::unanchored()),
+            Err(ValidationError::WitnessVerificationFailed(_))
+        ));
+    }
+
+    /// `validate_metadata_capacities` fails closed on missing metadata, capacities below
+    /// `MIN_BUCKET_SIZE`, and malformed metadata values instead of skipping the bucket.
+    #[test]
+    fn validate_metadata_capacities_rejects_invalid_entries() {
+        let fx = TestFixtures::mainnet_shared();
+        let (_, hash) = *fx.paired_blocks().first().expect("paired mainnet fixtures");
+        let base = &fx.salt_witnesses[&hash];
+        let meta_key = *base.kvs.keys().find(|k| k.is_in_meta_bucket()).unwrap();
+
+        let mut witness = base.clone();
+        witness.kvs.insert(meta_key, None);
+        assert!(matches!(
+            validate_metadata_capacities(&witness),
+            Err(ProofError::StateReadError { reason }) if reason.contains("missing metadata value")
+        ));
+
+        let mut witness = base.clone();
+        witness.kvs.insert(meta_key, Some(BucketMeta { nonce: 0, capacity: 1, used: None }.into()));
+        assert!(matches!(
+            validate_metadata_capacities(&witness),
+            Err(ProofError::StateReadError { reason }) if reason.contains("below MIN_BUCKET_SIZE")
+        ));
+
+        let mut witness = base.clone();
+        witness
+            .kvs
+            .insert(meta_key, Some(SaltValue::new(&BucketMeta::default().to_bytes(), &[0x01])));
+        assert!(matches!(
+            validate_metadata_capacities(&witness),
+            Err(ProofError::StateReadError { .. })
+        ));
     }
 }

@@ -15,7 +15,11 @@
 //! Design notes:
 //! - **Single execution.** Kona's builder verifies the SALT witness proof against the parent state
 //!   root, replays the transactions, and recomputes the SALT state root and the withdrawals-root
-//!   MPT internally; nothing is re-executed or re-derived locally.
+//!   MPT internally; nothing is re-executed or re-derived locally. Because the shared pipeline
+//!   processor also verifies the witness before extracting code hashes or fetching bytecodes,
+//!   Kona's proof is verified twice; this redundancy is accepted until Kona exposes a
+//!   post-verification hook, and `KonaValidator` receives its inputs through the trait's default
+//!   `validate_block_with_verified_witness` forwarding (which converts back to the raw witness).
 //! - **Version-decoupled SALT.** Only bincode-encoded bytes cross into kona's `salt` crate, so the
 //!   workspace `salt` version does not need to unify with mega-kona's.
 //! - **Alloy 1.x boundary.** mega-kona builds its L2 execution types on the alloy 1.x line while
