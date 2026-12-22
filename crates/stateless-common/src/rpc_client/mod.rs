@@ -35,7 +35,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -1124,9 +1124,11 @@ impl RpcClient {
 
     /// Gets the transaction by hash and returns its containing block hash. Retries forever.
     ///
-    /// Returns `Ok(None)` when the tx is not found, `Err` when the tx is pending (no
-    /// block hash yet — a semantic error the caller must handle). Transient RPC failures
-    /// are retried inside `call()`.
+    /// Returns `Ok(None)` when every configured data provider confirms the tx is not found, or
+    /// `Err` when every provider has settled with no mined copy and at least one reported the tx
+    /// as pending (missing `block_hash` or `transaction_index`). See
+    /// [`Self::get_transaction_by_hash_with_deadline`] for the multi-provider probe and
+    /// transient-error invariant.
     pub async fn get_transaction_by_hash(
         &self,
         tx_hash: B256,
@@ -1140,29 +1142,65 @@ impl RpcClient {
 
     /// Deadline-aware counterpart of [`Self::get_transaction_by_hash`].
     ///
-    /// On deadline: returns `Err(RpcDeadlineExceeded)`. On a pending tx (no block hash):
-    /// returns `Ok(Err(..))`. On tx-not-found: returns `Ok(Ok(None))`.
+    /// # Multi-provider `null`/pending and transient-error invariant
+    ///
+    /// Starting from [`Self::next_data_rr_start`], probes each configured data provider at most
+    /// once for a `null` or unmined (pending) answer with **zero backoff sleep** so a lagging
+    /// replica cannot cause a false not-found or pending result on a freshly mined transaction:
+    /// - As soon as any provider returns a mined transaction (both `block_hash` and
+    ///   `transaction_index` present), returns `Ok(Ok(Some((tx, block_hash))))` immediately.
+    /// - A provider answering `null` (`Ok(None)`) or an unmined/pending transaction
+    ///   (`block_hash.is_none() || transaction_index.is_none()`) is marked settled and skipped in
+    ///   any later retry rounds; the loop advances immediately (zero backoff sleep) to the
+    ///   remaining unsettled providers.
+    /// - Transport, RPC, and per-attempt timeout failures leave that provider unsettled and are
+    ///   retried across rounds with round-level backoff up to `deadline`.
+    /// - Once **every** configured data provider has settled with no mined copy (exact `N` calls
+    ///   with zero backoff when all `N` answer `null`/pending): returns `Ok(Err(..))` if any
+    ///   provider reported the transaction as pending, else `Ok(Ok(None))`.
+    /// - If `deadline` expires while any provider remains unsettled (still failing transiently),
+    ///   returns `Err(RpcDeadlineExceeded)` rather than misclassifying a transient error as an
+    ///   authoritative not-found or pending result.
     pub async fn get_transaction_by_hash_with_deadline(
         &self,
         tx_hash: B256,
         deadline: Option<Instant>,
     ) -> std::result::Result<Result<Option<(Transaction, B256)>>, RpcDeadlineExceeded> {
-        let tx = self
-            .call_with_deadline(RpcMethod::EthGetTransactionByHash, deadline, move |provider| {
-                Box::pin(async move {
-                    provider.get_transaction_by_hash(tx_hash).await.map_err(|e| {
-                        trace!(%tx_hash, error = %e, "get_transaction_by_hash failed");
-                        eyre::Error::from(e)
+        let saw_pending = AtomicBool::new(false);
+        let mined = self
+            .call_data_probe(
+                RpcMethod::EthGetTransactionByHash,
+                deadline,
+                false,
+                move |provider| {
+                    Box::pin(async move {
+                        provider.get_transaction_by_hash(tx_hash).await.map_err(|e| {
+                            trace!(%tx_hash, error = %e, "get_transaction_by_hash failed");
+                            eyre::Error::from(e)
+                        })
                     })
-                })
-            })
+                },
+                |opt| {
+                    let res = match opt {
+                        Some(tx) => match (tx.block_hash, tx.transaction_index) {
+                            (Some(h), Some(_)) => Some((tx, h)),
+                            _ => {
+                                saw_pending.store(true, Ordering::Relaxed);
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    std::future::ready(Ok(res))
+                },
+            )
             .await?;
 
-        Ok(match tx {
-            Some(tx) => match tx.block_hash {
-                Some(h) => Ok(Some((tx, h))),
-                None => Err(eyre!("Transaction {} is pending and has no block hash", tx_hash)),
-            },
+        Ok(match mined {
+            Some(pair) => Ok(Some(pair)),
+            None if saw_pending.load(Ordering::Relaxed) => {
+                Err(eyre!("Transaction {} is pending and has no block hash", tx_hash))
+            }
             None => Ok(None),
         })
     }
@@ -1302,7 +1340,8 @@ where
 }
 
 /// Core multi-provider retry primitive backing both [`round_robin_with_backoff`] (every `Ok`
-/// returns `Some`) and nullable lookups such as [`RpcClient::find_header_with_deadline`].
+/// returns `Some`) and nullable/probe lookups such as [`RpcClient::find_header_with_deadline`]
+/// and [`RpcClient::get_transaction_by_hash_with_deadline`].
 ///
 /// Each round attempts every still-unsettled provider once in round-robin starting at `rr_start`:
 /// - `Ok(Some(v))` ends the call immediately with `Ok(Some(v))`.
@@ -1570,7 +1609,7 @@ where
                         provider = %provider_label,
                         round,
                         remaining = unresolved,
-                        "RPC provider returned null, probing remaining providers",
+                        "RPC provider returned null/unmined, probing remaining providers",
                     );
                     continue;
                 }
