@@ -119,6 +119,7 @@ cargo run --release --features kona --bin kona-validator -- \
 ```
 
 The kona backend needs each block's parent header, so its fetcher issues one extra `eth_getHeaderByHash` per block; the mega-evm backend does not.
+The shared processor verifies the SALT witness before extracting code hashes or fetching bytecodes; kona's `execute_payload` verifies it again internally, so the kona backend validates the proof twice until mega-kona exposes a post-verification hook.
 mega-kona still builds its L2 types on the alloy 1.x line while this workspace uses alloy 2.x (mega-evm v1.7.4 / revm 40), so `bin/stateless-validator/src/kona_replay.rs` converts the parent header and payload attributes at that boundary.
 Headers carrying the alloy 2.x-only Amsterdam fields (`block_access_list_hash` / `slot_number`) are rejected with a typed error rather than truncated; representing them needs a kona release on alloy 2.x.
 

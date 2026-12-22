@@ -165,7 +165,14 @@ impl StateReader for LightWitness {
 
     fn value(&self, key: SaltKey) -> Result<Option<SaltValue>, Self::Error> {
         match self.kvs.get(&key) {
-            Some(Some(value)) => Ok(Some(value.clone())),
+            Some(Some(value)) => {
+                if value.data_len() > salt::MAX_SALT_VALUE_BYTES {
+                    return Err(LightWitnessError {
+                        message: "Corrupt witness: SaltValue length overrun",
+                    });
+                }
+                Ok(Some(value.clone()))
+            }
             Some(None) => Ok(None),
             None => Err(LightWitnessError { message: "Key not in witness" }),
         }
@@ -179,10 +186,21 @@ impl StateReader for LightWitness {
     }
 
     fn metadata(&self, bucket_id: BucketId) -> Result<BucketMeta, Self::Error> {
+        if !salt::is_valid_data_bucket(bucket_id) {
+            return Err(LightWitnessError { message: "Invalid data bucket ID" });
+        }
         let metadata_key = bucket_metadata_key(bucket_id);
         match self.kvs.get(&metadata_key) {
-            Some(Some(salt_value)) => BucketMeta::try_from(salt_value)
-                .map_err(|_| LightWitnessError { message: "Failed to decode metadata" }),
+            Some(Some(salt_value)) => {
+                let meta = BucketMeta::try_from(salt_value)
+                    .map_err(|_| LightWitnessError { message: "Failed to decode metadata" })?;
+                if meta.capacity < salt::constant::MIN_BUCKET_SIZE as u64 {
+                    return Err(LightWitnessError {
+                        message: "Corrupt witness: invalid bucket capacity",
+                    });
+                }
+                Ok(meta)
+            }
             // A well-formed witness never maps a metadata key to a deletion,
             // but witness bytes are network input (and the light decode
             // validates nothing) — this must be an error, not a panic: a
@@ -250,9 +268,13 @@ impl From<LightWitness> for LightWitnessExecutor {
                 continue;
             }
 
-            if let Some(salt_value) = value {
-                let plain_key = salt_value.key().to_vec();
-                direct_lookup_tbl.insert(plain_key, *salt_key);
+            if let Some(salt_value) = value &&
+                salt_value.data_len() <= salt::MAX_SALT_VALUE_BYTES
+            {
+                let plain_key = salt_value.key();
+                if salt_key.bucket_id() == salt::hasher::bucket_id(plain_key) {
+                    direct_lookup_tbl.insert(plain_key.to_vec(), *salt_key);
+                }
             }
         }
 
@@ -350,6 +372,110 @@ mod tests {
 
         let err = witness.metadata(bucket).expect_err("must not panic");
         assert!(err.message.contains("Corrupt witness"), "got: {err}");
+    }
+
+    #[test]
+    fn metadata_rejects_invalid_bucket_id_capacity_and_trailing_bytes() {
+        let witness = LightWitness::default();
+        assert_eq!(witness.metadata(0).unwrap_err().message, "Invalid data bucket ID");
+        assert_eq!(
+            witness.metadata(salt::constant::NUM_BUCKETS as BucketId).unwrap_err().message,
+            "Invalid data bucket ID"
+        );
+
+        let bucket: BucketId = 65536;
+        let meta_key = bucket_metadata_key(bucket);
+
+        let low_cap = LightWitness {
+            kvs: BTreeMap::from([(
+                meta_key,
+                Some(BucketMeta { nonce: 0, capacity: 1, used: None }.into()),
+            )]),
+            levels: FxHashMap::default(),
+        };
+        assert_eq!(
+            low_cap.metadata(bucket).unwrap_err().message,
+            "Corrupt witness: invalid bucket capacity"
+        );
+
+        let trailing = LightWitness {
+            kvs: BTreeMap::from([(
+                meta_key,
+                Some(SaltValue::new(&BucketMeta::default().to_bytes(), &[0x01])),
+            )]),
+            levels: FxHashMap::default(),
+        };
+        assert_eq!(trailing.metadata(bucket).unwrap_err().message, "Failed to decode metadata");
+    }
+
+    /// `LightWitnessExecutor::from` must not panic on an in-memory overrunning `SaltValue`
+    /// (`data_len() > MAX_SALT_VALUE_BYTES`) and must skip entries whose `plain_key` hashes to
+    /// a different bucket.
+    #[test]
+    fn executor_from_skips_overrunning_and_wrong_bucket_entries() {
+        let good_key = [0x11u8; 20];
+        let good_bucket = salt::hasher::bucket_id(&good_key);
+        let good_salt_key = SaltKey::from((good_bucket, 0u64));
+
+        let wrong_key = [0x22u8; 20];
+        let wrong_bucket = salt::hasher::bucket_id(&wrong_key);
+        let other_bucket = if wrong_bucket == salt::constant::NUM_META_BUCKETS as u32 {
+            wrong_bucket + 1
+        } else {
+            salt::constant::NUM_META_BUCKETS as u32
+        };
+
+        let mut overrun = SaltValue::new(&[0x33u8; 20], &[0x44u8; 40]);
+        overrun.data[0] = salt::MAX_SALT_VALUE_BYTES as u8;
+        assert!(overrun.data_len() > salt::MAX_SALT_VALUE_BYTES);
+
+        let witness = LightWitness {
+            kvs: BTreeMap::from([
+                (good_salt_key, Some(SaltValue::new(&good_key, &[0x55u8; 40]))),
+                (
+                    // Use a separate slot even when the resized bucket space puts the good key
+                    // in `other_bucket`.
+                    SaltKey::from((other_bucket, 2u64)),
+                    Some(SaltValue::new(&wrong_key, &[0x66u8; 40])),
+                ),
+                (SaltKey::from((good_bucket, 1u64)), Some(overrun)),
+            ]),
+            levels: FxHashMap::default(),
+        };
+
+        let executor = LightWitnessExecutor::from(witness);
+        assert_eq!(executor.plain_value_fast(&good_key).unwrap(), good_salt_key);
+        assert!(executor.plain_value_fast(&wrong_key).is_err());
+        assert_eq!(executor.plain_keys().count(), 1);
+    }
+
+    /// `LightWitness::value` (and `LightWitnessExecutor::value`) must reject an in-memory
+    /// overrunning `SaltValue` (`data_len() > MAX_SALT_VALUE_BYTES`) with an error instead of
+    /// returning a value whose `.key()` would panic on out-of-bounds slicing.
+    #[test]
+    fn value_rejects_overrunning_salt_value() {
+        let bucket: BucketId = salt::constant::NUM_META_BUCKETS as BucketId;
+        let salt_key = SaltKey::from((bucket, 0u64));
+
+        let mut overrun = SaltValue::new(&[0x33u8; 20], &[0x44u8; 40]);
+        overrun.data[0] = salt::MAX_SALT_VALUE_BYTES as u8;
+        assert!(overrun.data_len() > salt::MAX_SALT_VALUE_BYTES);
+
+        let witness = LightWitness {
+            kvs: BTreeMap::from([(salt_key, Some(overrun))]),
+            levels: FxHashMap::default(),
+        };
+
+        let read_key = |reader: &dyn StateReader<Error = LightWitnessError>| {
+            reader.value(salt_key).map(|opt| opt.map(|sv| sv.key().to_vec()))
+        };
+
+        let err = read_key(&witness).expect_err("overrunning SaltValue must be rejected");
+        assert_eq!(err.message, "Corrupt witness: SaltValue length overrun");
+
+        let executor = LightWitnessExecutor::from(witness);
+        let err = read_key(&executor).expect_err("executor must reject overrunning SaltValue");
+        assert_eq!(err.message, "Corrupt witness: SaltValue length overrun");
     }
 
     /// Round-trip a populated `LightWitness` through bincode to confirm the
