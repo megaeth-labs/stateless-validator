@@ -80,10 +80,10 @@ mod tests {
         // it here so the allowlist cannot rot into shadowing the check.
         const NOT_YET_SCHEDULED: &[MegaHardfork] = &[];
 
-        let genesis_bytes = TestFixtures::mainnet_shared()
-            .load_genesis_bytes()
-            .expect("read mainnet genesis bytes");
-        let config = ChainConfig::from_genesis_json(&genesis_bytes).expect("parse mainnet genesis");
+        let config = TestFixtures::mainnet_shared()
+            .load_chain_config()
+            .expect("load mainnet genesis config");
+        let canonical = ChainConfig::mainnet();
 
         for &fork in MegaHardfork::VARIANTS {
             let activation = config.mega_fork_activation(fork);
@@ -94,6 +94,21 @@ mod tests {
                 "mainnet genesis hardfork mismatch for {fork} (activation: {activation:?}); \
                  add its genesis field or update NOT_YET_SCHEDULED"
             );
+            assert_eq!(
+                activation,
+                canonical.mega_fork_activation(fork),
+                "mainnet genesis timestamp for {fork} drifted from ChainConfig::mainnet()"
+            );
         }
+        assert_eq!(
+            config.sequencer_registry_config(),
+            canonical.sequencer_registry_config(),
+            "mainnet genesis Rex5 registry params drifted from ChainConfig::mainnet()"
+        );
+        assert_eq!(
+            config.sequencer_registry_rex6_config(),
+            canonical.sequencer_registry_rex6_config(),
+            "mainnet genesis Rex6 registry params drifted from ChainConfig::mainnet()"
+        );
     }
 }

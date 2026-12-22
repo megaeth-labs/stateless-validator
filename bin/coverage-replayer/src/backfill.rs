@@ -799,7 +799,7 @@ impl<'a> JudgeState<'a> {
             self.store.commit_block(resp.block, &record, &[], None)?;
             eyre::bail!(
                 "SANITY FAILURE at block {} ({divergence}) — execution diverged from the header; \
-                 bitmap NOT ingested. ABORTING: this is chain-spec drift or an execution bug, and \
+                 bitmap NOT ingested. ABORTING: this is chain-config drift or an execution bug, and \
                  continuing would leave a silent coverage gap. Spool kept at {} until a \
                  re-run refetches and retries this block.",
                 resp.block,

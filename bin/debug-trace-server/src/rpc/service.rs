@@ -1541,7 +1541,8 @@ mod tests {
 
         let mut data = fixture_block_data();
         data.witness = crate::server_db::test_support::empty_light_witness().into();
-        let (ctx, hash, bc) = cached_ctx(fixture_chain_spec(), data, TraceLimits::default(), None);
+        let (ctx, hash, bc) =
+            cached_ctx(fixture_chain_config(), data, TraceLimits::default(), None);
         ctx.trace_block_by_hash(hash, None).await.unwrap_err();
         assert_eq!(bc.stats().entry_count, 0, "a data error must evict the poisoned entry");
     }
@@ -1641,7 +1642,7 @@ mod tests {
         assert!(result.is_err(), "Duplicate alias registration should fail");
     }
 
-    fn fixture_chain_spec() -> ChainConfig {
+    fn fixture_chain_config() -> ChainConfig {
         stateless_test_utils::fixtures::TestFixtures::synthetic_shared()
             .load_chain_config()
             .expect("fixture genesis")
@@ -1773,7 +1774,7 @@ mod tests {
         };
         let tx1 = data.block.transactions.as_transactions().unwrap()[1].inner.tx_hash();
         let expected = trace_transaction(
-            &fixture_chain_spec(),
+            &fixture_chain_config(),
             &data.block,
             1,
             tx1,
@@ -1785,7 +1786,7 @@ mod tests {
         .unwrap();
         let tx_cache = ResponseCache::new(ResponseCacheConfig::new(1_000_000, 100));
         let (mut tx_ctx, tx1, _s1) = mock_tx_context(
-            fixture_chain_spec(),
+            fixture_chain_config(),
             data,
             1,
             0,
@@ -1929,7 +1930,7 @@ mod tests {
             let bc = Arc::new(BlockDataCache::new(64 * 1024 * 1024));
             let ctx = RpcContext::new(
                 provider_for(&b_url, &w_url, Some(Arc::clone(&bc)), contracts, 5),
-                Arc::new(fixture_chain_spec()),
+                Arc::new(fixture_chain_config()),
                 None,
                 None,
                 TracePool::new(2, TraceLimits::default()).unwrap(),

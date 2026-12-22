@@ -37,7 +37,6 @@ kanal = { workspace = true, optional = true }
 num_cpus = { workspace = true, optional = true }
 rustc-hash = { workspace = true, default-features = false }
 serde.workspace = true
-serde_json.workspace = true
 thiserror = { workspace = true, default-features = false }
 tokio = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
@@ -67,14 +66,12 @@ std = [
     "alloy-trie/std",
     "mega-evm/default",
     "mega-executor/std",
-    "mega-hardforks/std",
     "op-alloy-consensus/std",
     "op-alloy-rpc-types/std",
     "revm/default",
     "rustc-hash/std",
     "salt/default",
     "serde/std",
-    "serde_json/std",
     "thiserror/std",
     "tracing/std",
 ]

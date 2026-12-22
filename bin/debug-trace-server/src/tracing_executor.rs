@@ -114,23 +114,23 @@ impl TracerKind {
 }
 
 // Fast Tracing Environment Setup (for LightWitness)
-/// Pre-built per-block witness inputs for fast tracing operations.
+/// Pre-built per-block execution inputs for fast tracing operations.
 struct TracingEnv<'a> {
+    chain_config: &'a ChainConfig,
+    block: &'a Block<OpTransaction>,
     transactions: &'a [OpTransaction],
     /// SALT bucket capacities extracted once from the witness and moved into `mega-executor`
     /// without cloning.
     ext_envs: mega_evm::ExternalEnvs<WitnessExtEnvs>,
-    /// Witness DB built from the consensus header of the block this env was built from —
-    /// the single projection point, so it can never be paired with a different block's header.
-    db: WitnessDatabase<'a, LightWitnessExecutor>,
 }
 
 impl<'a> TracingEnv<'a> {
     fn new(
+        chain_config: &'a ChainConfig,
         block: &'a Block<OpTransaction>,
         witness: &'a LightWitnessExecutor,
         contracts: &'a HashMap<B256, Bytecode>,
-    ) -> Result<Self, ValidationError> {
+    ) -> Result<(Self, WitnessDatabase<'a, LightWitnessExecutor>), ValidationError> {
         let BlockTransactions::Full(transactions) = &block.transactions else {
             return Err(ValidationError::BlockIncomplete);
         };
@@ -139,9 +139,25 @@ impl<'a> TracingEnv<'a> {
             .map_err(ValidationError::EnvOracleConstructionFailed)?
             .into_external_envs();
 
+        // Witness DB built from the consensus header of the block this env was built from —
+        // the single projection point, so it can never be paired with a different block's header.
         let db = WitnessDatabase { header: &block.header.inner, witness, contracts };
 
-        Ok(Self { transactions, ext_envs, db })
+        Ok((Self { chain_config, block, transactions, ext_envs }, db))
+    }
+
+    fn start_executor<'s, DB, I>(
+        self,
+        state: &'s mut State<DB>,
+        guard: GuardInspector<I>,
+    ) -> Result<TracedExecutor<'s, 'a, DB, WitnessExtEnvs, GuardInspector<I>>, ValidationError>
+    where
+        DB: alloy_evm::Database + 's,
+        I: guard::TraceRecorder
+            + Inspector<mega_evm::MegaContext<&'s mut State<DB>, WitnessExtEnvs>>
+            + 's,
+    {
+        guard.start_executor(self.chain_config, &self.block.header.inner, state, self.ext_envs)
     }
 }
 
@@ -380,12 +396,8 @@ macro_rules! extract_trace_frame {
 
 /// Traces all transactions in a block using a guarded `TracingInspector`-based tracer, streaming
 /// each [`TraceResult`] to `on_result`.
-#[allow(clippy::too_many_arguments)]
 fn trace_block_with_tracing_inspector(
-    chain_config: &ChainConfig,
-    block: &Block<OpTransaction>,
-    transactions: &[OpTransaction],
-    ext_envs: mega_evm::ExternalEnvs<WitnessExtEnvs>,
+    env: TracingEnv<'_>,
     state: &mut State<
         revm::database::WrapDatabaseRef<&CacheDB<&WitnessDatabase<'_, LightWitnessExecutor>>>,
     >,
@@ -393,9 +405,10 @@ fn trace_block_with_tracing_inspector(
     ctx: TraceExecutionContext,
     on_result: &mut impl FnMut(TraceResult) -> Result<(), TraceError>,
 ) -> Result<(), TraceError> {
+    let (block, transactions) = (env.block, env.transactions);
     let guard =
         GuardInspector::new(tracer.create_inspector(), ctx, tracer.struct_log_options(), true);
-    let mut executor = guard.start_executor(chain_config, &block.header.inner, state, ext_envs)?;
+    let mut executor = env.start_executor(state, guard)?;
 
     for (index, tx) in transactions.iter().enumerate() {
         let tx_hash = tx.inner.tx_hash();
@@ -411,23 +424,18 @@ fn trace_block_with_tracing_inspector(
             tx_info_at(block, tx, index)
         )?;
 
-        on_result(TraceResult::Success { result: trace_result, tx_hash: Some(tx_hash) })?;
-
         let _ = executor.inspector_mut().replace_inner(tracer.create_inspector());
         executor
             .commit_transaction_outcome(outcome)
             .map_err(|e| TraceError::from(tx_replay_failure(index, tx_hash, e)))?;
+        on_result(TraceResult::Success { result: trace_result, tx_hash: Some(tx_hash) })?;
     }
     Ok(())
 }
 
 /// Traces a single transaction using a guarded `TracingInspector`-based tracer.
-#[allow(clippy::too_many_arguments)]
 fn trace_tx_with_tracing_inspector(
-    chain_config: &ChainConfig,
-    block: &Block<OpTransaction>,
-    transactions: &[OpTransaction],
-    ext_envs: mega_evm::ExternalEnvs<WitnessExtEnvs>,
+    env: TracingEnv<'_>,
     state: &mut State<
         revm::database::WrapDatabaseRef<&CacheDB<&WitnessDatabase<'_, LightWitnessExecutor>>>,
     >,
@@ -435,9 +443,10 @@ fn trace_tx_with_tracing_inspector(
     tracer: &TracerKind,
     ctx: TraceExecutionContext,
 ) -> Result<GethTrace, TraceError> {
+    let (block, transactions) = (env.block, env.transactions);
     let guard =
         GuardInspector::new(tracer.create_inspector(), ctx, tracer.struct_log_options(), false);
-    let mut executor = guard.start_executor(chain_config, &block.header.inner, state, ext_envs)?;
+    let mut executor = env.start_executor(state, guard)?;
     replay_preceding_txs(&mut executor, transactions, tx_index)?;
 
     let target_tx = &transactions[tx_index];
@@ -474,7 +483,8 @@ where
     F: FnMut(TraceResult) -> Result<(), TraceError>,
 {
     ctx.check_runtime()?;
-    let TracingEnv { transactions, ext_envs, db } = TracingEnv::new(block, witness, contracts)?;
+    let (env, db) = TracingEnv::new(chain_config, block, witness, contracts)?;
+    let transactions = env.transactions;
 
     trace!(tx_count = transactions.len(), "Starting block trace");
 
@@ -500,10 +510,7 @@ where
                 GethDebugBuiltInTracerType::PreStateTracer |
                 GethDebugBuiltInTracerType::FlatCallTracer |
                 GethDebugBuiltInTracerType::Erc7562Tracer => trace_block_with_tracing_inspector(
-                    chain_config,
-                    block,
-                    transactions,
-                    ext_envs,
+                    env,
                     &mut state,
                     &builtin_tracer_kind(*builtin, tracer_config)?,
                     ctx,
@@ -512,12 +519,7 @@ where
 
                 GethDebugBuiltInTracerType::FourByteTracer => {
                     let guard = GuardInspector::new(FourByteInspector::default(), ctx, None, true);
-                    let mut executor = guard.start_executor(
-                        chain_config,
-                        &block.header.inner,
-                        &mut state,
-                        ext_envs,
-                    )?;
+                    let mut executor = env.start_executor(&mut state, guard)?;
 
                     for (index, tx) in transactions.iter().enumerate() {
                         let tx_hash = tx.inner.tx_hash();
@@ -543,12 +545,7 @@ where
                     let inspector = mux_inspector(tracer_config)?;
                     let template = inspector.clone();
                     let guard = GuardInspector::new(inspector, ctx, None, true);
-                    let mut executor = guard.start_executor(
-                        chain_config,
-                        &block.header.inner,
-                        &mut state,
-                        ext_envs,
-                    )?;
+                    let mut executor = env.start_executor(&mut state, guard)?;
 
                     for (index, tx) in transactions.iter().enumerate() {
                         let tx_hash = tx.inner.tx_hash();
@@ -586,10 +583,7 @@ where
         }
     } else {
         trace_block_with_tracing_inspector(
-            chain_config,
-            block,
-            transactions,
-            ext_envs,
+            env,
             &mut state,
             &TracerKind::Default(opts),
             ctx,
@@ -637,7 +631,8 @@ pub fn trace_transaction(
     ctx: TraceExecutionContext,
 ) -> Result<GethTrace, TraceError> {
     ctx.check_runtime()?;
-    let TracingEnv { transactions, ext_envs, db } = TracingEnv::new(block, witness, contracts)?;
+    let (env, db) = TracingEnv::new(chain_config, block, witness, contracts)?;
+    let transactions = env.transactions;
     verify_target_tx(transactions, tx_index, expected_tx_hash)?;
 
     let target_tx = &transactions[tx_index];
@@ -662,10 +657,7 @@ pub fn trace_transaction(
                 GethDebugBuiltInTracerType::PreStateTracer |
                 GethDebugBuiltInTracerType::FlatCallTracer |
                 GethDebugBuiltInTracerType::Erc7562Tracer => trace_tx_with_tracing_inspector(
-                    chain_config,
-                    block,
-                    transactions,
-                    ext_envs,
+                    env,
                     &mut state,
                     tx_index,
                     &builtin_tracer_kind(*builtin, tracer_config)?,
@@ -674,12 +666,7 @@ pub fn trace_transaction(
 
                 GethDebugBuiltInTracerType::FourByteTracer => {
                     let guard = GuardInspector::new(FourByteInspector::default(), ctx, None, false);
-                    let mut executor = guard.start_executor(
-                        chain_config,
-                        &block.header.inner,
-                        &mut state,
-                        ext_envs,
-                    )?;
+                    let mut executor = env.start_executor(&mut state, guard)?;
                     replay_preceding_txs(&mut executor, transactions, tx_index)?;
 
                     let _ = run_guarded_tx!(executor, recovered_target, tx_index, tx_hash);
@@ -692,12 +679,7 @@ pub fn trace_transaction(
                 GethDebugBuiltInTracerType::MuxTracer => {
                     let guard =
                         GuardInspector::new(mux_inspector(tracer_config)?, ctx, None, false);
-                    let mut executor = guard.start_executor(
-                        chain_config,
-                        &block.header.inner,
-                        &mut state,
-                        ext_envs,
-                    )?;
+                    let mut executor = env.start_executor(&mut state, guard)?;
                     replay_preceding_txs(&mut executor, transactions, tx_index)?;
 
                     let outcome = run_guarded_tx!(executor, recovered_target, tx_index, tx_hash);
@@ -722,16 +704,7 @@ pub fn trace_transaction(
         };
     }
 
-    trace_tx_with_tracing_inspector(
-        chain_config,
-        block,
-        transactions,
-        ext_envs,
-        &mut state,
-        tx_index,
-        &TracerKind::Default(opts),
-        ctx,
-    )
+    trace_tx_with_tracing_inspector(env, &mut state, tx_index, &TracerKind::Default(opts), ctx)
 }
 
 // Public API - Parity-style Tracing
@@ -750,7 +723,8 @@ where
     F: FnMut(LocalizedTransactionTrace) -> Result<(), TraceError>,
 {
     ctx.check_runtime()?;
-    let TracingEnv { transactions, ext_envs, db } = TracingEnv::new(block, witness, contracts)?;
+    let (env, db) = TracingEnv::new(chain_config, block, witness, contracts)?;
+    let transactions = env.transactions;
 
     let cache_db = CacheDB::new(&db);
     let mut state = State::builder().with_database_ref(&cache_db).build();
@@ -761,23 +735,22 @@ where
         None,
         true,
     );
-    let mut executor =
-        guard.start_executor(chain_config, &block.header.inner, &mut state, ext_envs)?;
+    let mut executor = env.start_executor(&mut state, guard)?;
 
     for (index, tx) in transactions.iter().enumerate() {
         let tx_hash = tx.inner.tx_hash();
         let info = tx_info_at(block, tx, index);
 
         let outcome = run_guarded_tx!(executor, &tx.inner.inner, index, tx_hash);
+        executor
+            .commit_transaction_outcome(outcome)
+            .map_err(|e| TraceError::from(tx_replay_failure(index, tx_hash, e)))?;
         executor.inspector().build_with(|inspector, ctx| {
             build_parity_traces_with_sink(inspector.traces().nodes(), info, ctx, &mut on_trace)
         })?;
         let _ = executor
             .inspector_mut()
             .replace_inner(TracingInspector::new(TracingInspectorConfig::default_parity()));
-        executor
-            .commit_transaction_outcome(outcome)
-            .map_err(|e| TraceError::from(tx_replay_failure(index, tx_hash, e)))?;
     }
 
     Ok(())
@@ -812,7 +785,8 @@ pub fn parity_trace_transaction(
     ctx: TraceExecutionContext,
 ) -> Result<Vec<LocalizedTransactionTrace>, TraceError> {
     ctx.check_runtime()?;
-    let TracingEnv { transactions, ext_envs, db } = TracingEnv::new(block, witness, contracts)?;
+    let (env, db) = TracingEnv::new(chain_config, block, witness, contracts)?;
+    let transactions = env.transactions;
     verify_target_tx(transactions, tx_index, expected_tx_hash)?;
 
     let cache_db = CacheDB::new(&db);
@@ -824,8 +798,7 @@ pub fn parity_trace_transaction(
         None,
         false,
     );
-    let mut executor =
-        guard.start_executor(chain_config, &block.header.inner, &mut state, ext_envs)?;
+    let mut executor = env.start_executor(&mut state, guard)?;
     replay_preceding_txs(&mut executor, transactions, tx_index)?;
 
     let target_tx = &transactions[tx_index];

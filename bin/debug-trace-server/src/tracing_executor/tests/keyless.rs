@@ -264,17 +264,15 @@ fn retried_deployment_shows_no_constructor_of_the_first() {
 fn recording_the_sandbox_only_adds_its_frames() {
     let Fixture { chain_config, data, tx_index } = &Fixture::load();
     let run = |tracer: &TracerKind, hooked: bool| {
-        let TracingEnv { transactions, ext_envs, db } =
-            TracingEnv::new(&data.block, &data.witness, &data.contracts)
-                .expect("tracing environment");
+        let (env, db) = TracingEnv::new(chain_config, &data.block, &data.witness, &data.contracts)
+            .expect("tracing environment");
+        let transactions = env.transactions;
         let cache_db = CacheDB::new(&db);
         let target = &transactions[*tx_index];
         let mut state = State::builder().with_database_ref(&cache_db).build();
         let budget = tracer.struct_log_options();
         let guard = GuardInspector::new(tracer.create_inspector(), default_ctx(), budget, false);
-        let mut executor = guard
-            .start_executor(chain_config, &data.block.header.inner, &mut state, ext_envs)
-            .expect("executor");
+        let mut executor = env.start_executor(&mut state, guard).expect("executor");
         replay_preceding_txs(&mut executor, transactions, *tx_index)
             .expect("preceding transactions");
         if !hooked {

@@ -171,16 +171,10 @@ impl TestFixtures {
         (self.salt_witnesses[&hash].clone(), self.mpt_witness(&hash))
     }
 
-    /// Reads the raw `genesis.json` bytes for this fixture set.
-    pub fn load_genesis_bytes(&self) -> Result<Vec<u8>> {
-        let path = self.data_dir.join("genesis.json");
-        std::fs::read(&path).with_context(|| format!("read {}", path.display()))
-    }
-
     /// Parses this fixture set's `genesis.json` into a validated [`ChainConfig`].
     pub fn load_chain_config(&self) -> Result<ChainConfig> {
         let path = self.data_dir.join("genesis.json");
-        let bytes = self.load_genesis_bytes()?;
+        let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         ChainConfig::from_genesis_json(&bytes)
             .with_context(|| format!("parse genesis {}", path.display()))
     }

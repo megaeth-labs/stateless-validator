@@ -216,6 +216,31 @@ mod tests {
         assert_eq!(loaded, genesis_bytes);
     }
 
+    /// Legacy data directories persisted `serde_json::to_vec(&alloy_genesis::Genesis)` in
+    /// `GENESIS_CONFIG`, which emits `alloy_genesis::ChainConfig` defaults (`daoForkSupport`,
+    /// `terminalTotalDifficultyPassed`) and drops `gasUsed`. Verify legacy DB bytes reload through
+    /// [`crate::app::load_or_create_chain_config`] identically to the raw genesis JSON file.
+    #[test]
+    fn test_legacy_alloy_genesis_db_bytes_parse_identically_to_raw() {
+        let (_dir, store) = temp_store();
+        let raw_path = stateless_test_utils::fixtures::TestFixtures::mainnet_shared()
+            .data_dir
+            .join("genesis.json");
+        let raw_bytes = std::fs::read(&raw_path).unwrap();
+        let expected = stateless_core::ChainConfig::from_genesis_json(&raw_bytes).unwrap();
+
+        let mut legacy: serde_json::Value = serde_json::from_slice(&raw_bytes).unwrap();
+        legacy.as_object_mut().unwrap().remove("gasUsed");
+        let cfg = legacy["config"].as_object_mut().unwrap();
+        cfg.insert("daoForkSupport".into(), serde_json::json!(false));
+        cfg.insert("terminalTotalDifficultyPassed".into(), serde_json::json!(false));
+        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+
+        store.store_genesis(&legacy_bytes).unwrap();
+        let loaded = crate::app::load_or_create_chain_config(&store, None).unwrap();
+        assert_eq!(loaded, expected);
+    }
+
     #[test]
     fn test_reset_to_anchor() {
         let (_dir, store) = temp_store();

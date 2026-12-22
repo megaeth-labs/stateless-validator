@@ -38,8 +38,10 @@ pub fn load_or_create_chain_config(
     match genesis_file {
         Some(path) => {
             info!(path, "Loading genesis from file");
-            let bytes = std::fs::read(path)?;
-            let config = ChainConfig::from_genesis_json(&bytes)?;
+            let bytes = std::fs::read(path)
+                .map_err(|e| eyre::eyre!("Failed to read genesis file {path}: {e}"))?;
+            let config = ChainConfig::from_genesis_json(&bytes)
+                .map_err(|e| eyre::eyre!("Failed to parse genesis file {path}: {e}"))?;
             validator_db.store_genesis(&bytes)?;
             Ok(config)
         }
@@ -48,7 +50,8 @@ pub fn load_or_create_chain_config(
             let bytes = validator_db.load_genesis()?.ok_or_else(|| {
                 eyre::eyre!("No genesis config found. Please provide --genesis-file on first run.")
             })?;
-            Ok(ChainConfig::from_genesis_json(&bytes)?)
+            ChainConfig::from_genesis_json(&bytes)
+                .map_err(|e| eyre::eyre!("Failed to parse stored genesis config: {e}"))
         }
     }
 }
@@ -366,7 +369,7 @@ impl CommandLineArgs {
 /// Entry point for the validator binary.
 ///
 /// Parses CLI args, initializes tracing and metrics, constructs the RPC client and
-/// validator DB, loads or initializes the chain spec, applies the anchor flags to the stored
+/// validator DB, loads or initializes the chain config, applies the anchor flags to the stored
 /// validated chain ([`anchor::apply_startup_request`]), then hands off to
 /// [`runner::run_with_signals`].
 pub async fn run() -> Result<()> {

@@ -4,7 +4,7 @@
 //!
 //! It does not verify the witness or state roots (the production validator does); it only
 //! compares `gas_used` / `receipts_root` / `logs_bloom` with the header, which catches
-//! chain-spec drift before it can poison the coverage store.
+//! chain-config drift before it can poison the coverage store.
 
 use std::{
     fs::File,
