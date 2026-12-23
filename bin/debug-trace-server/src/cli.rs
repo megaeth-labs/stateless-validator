@@ -78,7 +78,8 @@ pub(crate) struct Args {
     )]
     pub(crate) metrics_port: u16,
 
-    /// Path to genesis JSON file (defaults to MegaETH mainnet when omitted).
+    /// Path to genesis JSON file (defaults to compiled-in MegaETH mainnet when omitted;
+    /// verified against upstream `eth_chainId` at startup).
     #[clap(long, env = "DEBUG_TRACE_SERVER_GENESIS_FILE")]
     pub(crate) genesis_file: Option<String>,
 

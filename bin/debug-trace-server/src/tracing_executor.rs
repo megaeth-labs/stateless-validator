@@ -47,7 +47,7 @@ use eyre::Result;
 use op_alloy_network::TransactionResponse;
 use op_alloy_rpc_types::Transaction as OpTransaction;
 use revm::{
-    Inspector,
+    DatabaseCommit, Inspector,
     database::{CacheDB, State},
     state::Bytecode,
 };
@@ -425,9 +425,11 @@ fn trace_block_with_tracing_inspector(
         )?;
 
         let _ = executor.inspector_mut().replace_inner(tracer.create_inspector());
-        executor
-            .commit_transaction_outcome(outcome)
-            .map_err(|e| TraceError::from(tx_replay_failure(index, tx_hash, e)))?;
+        // Commit state directly rather than via `commit_transaction_outcome`: block tracing
+        // replays already-sealed canonical blocks without reading receipts or enforcing
+        // cumulative block limits, so skipping receipt construction avoids per-tx log Bloom
+        // hashing and retaining discarded logs (~12.5-15.6 MiB on log-heavy blocks) per worker.
+        executor.evm_mut().db_mut().commit(outcome.inner.result_and_state.state);
         on_result(TraceResult::Success { result: trace_result, tx_hash: Some(tx_hash) })?;
     }
     Ok(())
@@ -531,9 +533,9 @@ where
                         })?;
                         let _ =
                             executor.inspector_mut().replace_inner(FourByteInspector::default());
-                        executor
-                            .commit_transaction_outcome(outcome)
-                            .map_err(|e| TraceError::from(tx_replay_failure(index, tx_hash, e)))?;
+                        // State-only commit: avoids building/retaining discarded receipts and
+                        // computing per-tx log Blooms (see `trace_block_with_tracing_inspector`).
+                        executor.evm_mut().db_mut().commit(outcome.inner.result_and_state.state);
                         on_result(TraceResult::Success {
                             result: frame.into(),
                             tx_hash: Some(tx_hash),
@@ -565,9 +567,9 @@ where
                             })
                         }?;
                         let _ = executor.inspector_mut().replace_inner(template.clone());
-                        executor
-                            .commit_transaction_outcome(outcome)
-                            .map_err(|e| TraceError::from(tx_replay_failure(index, tx_hash, e)))?;
+                        // State-only commit: avoids building/retaining discarded receipts and
+                        // computing per-tx log Blooms (see `trace_block_with_tracing_inspector`).
+                        executor.evm_mut().db_mut().commit(outcome.inner.result_and_state.state);
 
                         on_result(TraceResult::Success {
                             result: frame.into(),
@@ -742,9 +744,9 @@ where
         let info = tx_info_at(block, tx, index);
 
         let outcome = run_guarded_tx!(executor, &tx.inner.inner, index, tx_hash);
-        executor
-            .commit_transaction_outcome(outcome)
-            .map_err(|e| TraceError::from(tx_replay_failure(index, tx_hash, e)))?;
+        // State-only commit: avoids building/retaining discarded receipts and computing per-tx
+        // log Blooms (see `trace_block_with_tracing_inspector`).
+        executor.evm_mut().db_mut().commit(outcome.inner.result_and_state.state);
         executor.inspector().build_with(|inspector, ctx| {
             build_parity_traces_with_sink(inspector.traces().nodes(), info, ctx, &mut on_trace)
         })?;

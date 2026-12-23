@@ -1539,3 +1539,18 @@ fn verify_block_integrity_rejects_a_forged_transaction_hash() {
         assert!(err.to_string().contains("Transaction hash mismatch"), "tx {index}: {err:?}");
     }
 }
+
+#[tokio::test]
+async fn test_get_chain_id_with_deadline() {
+    let (_handle, url) = serve((), |m| {
+        m.register_method("eth_chainId", |_, _, _| Ok::<_, ErrorObjectOwned>("0x18c7")).unwrap();
+    })
+    .await;
+
+    let client = client_at(&url);
+    let chain_id = client
+        .get_chain_id_with_deadline(Some(Instant::now() + Duration::from_secs(5)))
+        .await
+        .expect("eth_chainId should succeed");
+    assert_eq!(chain_id, 6343);
+}

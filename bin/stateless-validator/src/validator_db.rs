@@ -218,27 +218,113 @@ mod tests {
 
     /// Legacy data directories persisted `serde_json::to_vec(&alloy_genesis::Genesis)` in
     /// `GENESIS_CONFIG`, which emits `alloy_genesis::ChainConfig` defaults (`daoForkSupport`,
-    /// `terminalTotalDifficultyPassed`) and drops `gasUsed`. Verify legacy DB bytes reload through
-    /// [`crate::app::load_or_create_chain_config`] identically to the raw genesis JSON file.
+    /// `terminalTotalDifficultyPassed`), flattens `extra_fields` in sorted order, writes all
+    /// `Genesis` header fields (`nonce`, `timestamp`, `extraData`, `gasLimit`, `difficulty`,
+    /// `mixHash`, `coinbase`, `alloc: {}`, optional header fields), and drops `gasUsed`. Verify a
+    /// realistic `alloy_genesis::Genesis`-serialized snapshot reloads through
+    /// [`crate::app::load_or_create_chain_config`] identically to the raw mainnet genesis file,
+    /// and that every in-repo genesis fixture parses cleanly through
+    /// `ChainConfig::from_genesis_json`.
     #[test]
     fn test_legacy_alloy_genesis_db_bytes_parse_identically_to_raw() {
+        /// Exact `serde_json::to_vec(&alloy_genesis::Genesis)` representation of
+        /// `test_data/mainnet/genesis.json` produced by `alloy-genesis 2.0.5` on `04904663`.
+        const LEGACY_ALLOY_GENESIS_MAINNET_SNAPSHOT: &[u8] = br#"{
+            "config": {
+                "chainId": 4326,
+                "homesteadBlock": 0,
+                "daoForkSupport": false,
+                "eip150Block": 0,
+                "eip155Block": 0,
+                "eip158Block": 0,
+                "byzantiumBlock": 0,
+                "constantinopleBlock": 0,
+                "petersburgBlock": 0,
+                "istanbulBlock": 0,
+                "muirGlacierBlock": 0,
+                "berlinBlock": 0,
+                "londonBlock": 0,
+                "arrowGlacierBlock": 0,
+                "grayGlacierBlock": 0,
+                "mergeNetsplitBlock": 0,
+                "shanghaiTime": 0,
+                "cancunTime": 0,
+                "pragueTime": 0,
+                "terminalTotalDifficulty": 0,
+                "terminalTotalDifficultyPassed": false,
+                "bedrockBlock": 0,
+                "blockTime": 1,
+                "canyonTime": 0,
+                "ecotoneTime": 0,
+                "fjordTime": 0,
+                "graniteTime": 0,
+                "holoceneTime": 0,
+                "isthmusTime": 0,
+                "miniRex1Time": 1764845637,
+                "miniRex2Time": 1764849932,
+                "miniRexTime": 0,
+                "optimism": {
+                    "eip1559Denominator": 1000,
+                    "eip1559DenominatorCanyon": 250,
+                    "eip1559Elasticity": 1
+                },
+                "regolithTime": 0,
+                "rex1Time": 1766282400,
+                "rex2Time": 1770246000,
+                "rex3Time": 1771639200,
+                "rex4Time": 1776659200,
+                "rex5InitialAdmin": "0x92e0E0B15e3e99b32c9ED9AD284F939553C7b7d6",
+                "rex5InitialSequencer": "0x7A49197dd1EBb8D38C67e4EB7626AF6adE432445",
+                "rex5Time": 1780632000,
+                "rex6MinRotationDelay": 21600,
+                "rex6Time": 1787626800,
+                "rexTime": 1764851940,
+                "depositContractAddress": "0x0000000000000000000000000000000000000000"
+            },
+            "nonce": "0x0",
+            "timestamp": "0x691225d3",
+            "extraData": "0x00000000fa00000006",
+            "gasLimit": "0x77359400",
+            "difficulty": "0x0",
+            "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "coinbase": "0x4200000000000000000000000000000000000011",
+            "alloc": {},
+            "baseFeePerGas": "0x2625a0",
+            "excessBlobGas": "0x0",
+            "blobGasUsed": "0x0",
+            "number": "0x0",
+            "parentHash": "0x0000000000000000000000000000000000000000000000000000000000000000"
+        }"#;
+
         let (_dir, store) = temp_store();
-        let raw_path = stateless_test_utils::fixtures::TestFixtures::mainnet_shared()
+        let raw_mainnet_path = stateless_test_utils::fixtures::TestFixtures::mainnet_shared()
             .data_dir
             .join("genesis.json");
-        let raw_bytes = std::fs::read(&raw_path).unwrap();
-        let expected = stateless_core::ChainConfig::from_genesis_json(&raw_bytes).unwrap();
+        let raw_mainnet_bytes = std::fs::read(&raw_mainnet_path).unwrap();
+        let expected_mainnet =
+            stateless_core::ChainConfig::from_genesis_json(&raw_mainnet_bytes).unwrap();
 
-        let mut legacy: serde_json::Value = serde_json::from_slice(&raw_bytes).unwrap();
-        legacy.as_object_mut().unwrap().remove("gasUsed");
-        let cfg = legacy["config"].as_object_mut().unwrap();
-        cfg.insert("daoForkSupport".into(), serde_json::json!(false));
-        cfg.insert("terminalTotalDifficultyPassed".into(), serde_json::json!(false));
-        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
-
-        store.store_genesis(&legacy_bytes).unwrap();
+        store.store_genesis(LEGACY_ALLOY_GENESIS_MAINNET_SNAPSHOT).unwrap();
         let loaded = crate::app::load_or_create_chain_config(&store, None).unwrap();
-        assert_eq!(loaded, expected);
+        assert_eq!(loaded, expected_mainnet);
+
+        // Verify the synthetic in-repo genesis fixture also parses cleanly and round-trips.
+        let raw_synthetic_path = stateless_test_utils::fixtures::TestFixtures::synthetic_shared()
+            .data_dir
+            .join("genesis.json");
+        let raw_synthetic_bytes = std::fs::read(&raw_synthetic_path).unwrap();
+        let expected_synthetic =
+            stateless_core::ChainConfig::from_genesis_json(&raw_synthetic_bytes).unwrap();
+        let loaded_synthetic = crate::app::load_or_create_chain_config(
+            &store,
+            Some(raw_synthetic_path.to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(loaded_synthetic, expected_synthetic);
+        assert_eq!(
+            crate::app::load_or_create_chain_config(&store, None).unwrap(),
+            expected_synthetic
+        );
     }
 
     #[test]

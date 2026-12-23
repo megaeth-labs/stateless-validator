@@ -210,6 +210,16 @@ async fn main() -> Result<()> {
     let rpc_client =
         Arc::new(RpcClient::new_with_config(&data_apis, &witness_apis, rpc_config, None)?);
 
+    // Load the chain config and fail fast on `eth_chainId` mismatch before touching local DB
+    // state or serving traffic — prevents an omitted/wrong `--genesis-file` from silently
+    // replaying blocks under the wrong chain ID / fork schedule and poisoning caches.
+    let chain_config = load_and_verify_chain_config(
+        args.genesis_file.as_deref(),
+        &rpc_client,
+        per_attempt_timeout,
+    )
+    .await?;
+
     // The same predicate `fetch_witness` evaluates per request: a declared generator plus at
     // least one fallback in the combined chain. Also handed to the chain-sync fetcher as its
     // frontier-routing switch.
@@ -304,8 +314,6 @@ async fn main() -> Result<()> {
         )
         .with_r2_witness(r2_witness_source),
     );
-
-    let chain_config = load_chain_config(&args)?;
 
     let response_cache = if args.response_cache_disabled {
         warn!(
@@ -604,16 +612,48 @@ async fn init_validator_db(
     Ok(Some(db))
 }
 
-/// Loads the chain configuration from a genesis file or defaults to MegaETH mainnet.
+/// Loads the chain configuration from `--genesis-file` (or compiled-in MegaETH mainnet when
+/// omitted) and verifies its `chain_id` against `eth_chainId` on `--rpc-endpoint`.
 #[instrument(skip_all, name = "load_chain_config")]
-fn load_chain_config(args: &Args) -> Result<Arc<ChainConfig>> {
-    if let Some(genesis_path) = &args.genesis_file {
-        debug!(genesis_file = %genesis_path, "Loading genesis from file");
-        Ok(Arc::new(load_chain_config_from_file(genesis_path)?))
+async fn load_and_verify_chain_config(
+    genesis_file: Option<&str>,
+    rpc_client: &RpcClient,
+    timeout: std::time::Duration,
+) -> Result<Arc<ChainConfig>> {
+    let chain_config = if let Some(genesis_path) = genesis_file {
+        info!(genesis_file = %genesis_path, "Loading genesis from file");
+        load_chain_config_from_file(genesis_path)?
     } else {
-        debug!("Using default mainnet chain config");
-        Ok(Arc::new(ChainConfig::mainnet()))
+        let config = ChainConfig::mainnet();
+        warn!(
+            chain_id = config.chain_id,
+            "--genesis-file omitted; falling back to compiled-in MegaETH mainnet chain config \
+             (future hardforks will not be picked up without --genesis-file)"
+        );
+        config
+    };
+
+    let deadline = std::time::Instant::now() + timeout;
+    let remote_chain_id = rpc_client
+        .get_chain_id_with_deadline(Some(deadline))
+        .await
+        .map_err(|e| eyre::eyre!("Failed to query eth_chainId from --rpc-endpoint: {e}"))?;
+
+    if remote_chain_id != chain_config.chain_id {
+        let source = match genesis_file {
+            Some(path) => format!("--genesis-file {path}"),
+            None => "compiled-in mainnet fallback".into(),
+        };
+        return Err(eyre::eyre!(
+            "Chain ID mismatch: --rpc-endpoint returned chain_id={remote_chain_id}, but \
+             configured chain config ({source}) has chain_id={}; pass the matching \
+             --genesis-file for the target network",
+            chain_config.chain_id
+        ));
     }
+
+    info!(chain_id = chain_config.chain_id, "Verified remote eth_chainId matches chain config");
+    Ok(Arc::new(chain_config))
 }
 
 /// Background task that periodically prunes old block bodies to prevent unbounded database
@@ -836,5 +876,79 @@ mod tests {
         for n in [250u64, 500] {
             assert!(ChainStore::get_block_hash(&db, n).unwrap().is_some(), "window row {n}");
         }
+    }
+
+    /// Startup must fail fast when the upstream `--rpc-endpoint` reports a chain ID that
+    /// disagrees with the configured chain config — whether `--genesis-file` was omitted
+    /// (compiled-in mainnet `4326` fallback) or pointed at a different network's genesis.
+    #[tokio::test]
+    async fn load_and_verify_chain_config_fails_on_chain_id_mismatch() {
+        let (_handle, url) = stateless_test_utils::mock_rpc::serve((), |m| {
+            m.register_method("eth_chainId", |_, _, _| {
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>("0x18c7")
+            })
+            .unwrap();
+        })
+        .await;
+        let rpc_client = RpcClient::new(&[&url], &[&url]).unwrap();
+
+        // Omitting `--genesis-file` defaults to mainnet (4326) and must fail against 6343.
+        let err =
+            load_and_verify_chain_config(None, &rpc_client, std::time::Duration::from_secs(5))
+                .await
+                .expect_err("mainnet fallback (4326) must fail when RPC reports 6343");
+        let msg = err.to_string();
+        assert!(msg.contains("6343") && msg.contains("4326"), "unexpected error message: {msg}");
+
+        // Explicit synthetic genesis (6342) must also fail against 6343.
+        let synthetic_genesis = stateless_test_utils::fixtures::TestFixtures::synthetic_shared()
+            .data_dir
+            .join("genesis.json");
+        let err = load_and_verify_chain_config(
+            Some(synthetic_genesis.to_str().unwrap()),
+            &rpc_client,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect_err("synthetic genesis (6342) must fail when RPC reports 6343");
+        let msg = err.to_string();
+        assert!(msg.contains("6343") && msg.contains("6342"), "unexpected error message: {msg}");
+    }
+
+    #[tokio::test]
+    async fn load_and_verify_chain_config_succeeds_when_chain_id_matches() {
+        let (_mainnet_handle, mainnet_url) = stateless_test_utils::mock_rpc::serve((), |m| {
+            m.register_method("eth_chainId", |_, _, _| {
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>("0x10e6")
+            })
+            .unwrap();
+        })
+        .await;
+        let mainnet_client = RpcClient::new(&[&mainnet_url], &[&mainnet_url]).unwrap();
+        let cfg =
+            load_and_verify_chain_config(None, &mainnet_client, std::time::Duration::from_secs(5))
+                .await
+                .expect("mainnet fallback (4326) should succeed when RPC reports 4326");
+        assert_eq!(cfg.chain_id, 4326);
+
+        let (_synth_handle, synth_url) = stateless_test_utils::mock_rpc::serve((), |m| {
+            m.register_method("eth_chainId", |_, _, _| {
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>("0x18c6")
+            })
+            .unwrap();
+        })
+        .await;
+        let synth_client = RpcClient::new(&[&synth_url], &[&synth_url]).unwrap();
+        let synthetic_genesis = stateless_test_utils::fixtures::TestFixtures::synthetic_shared()
+            .data_dir
+            .join("genesis.json");
+        let cfg = load_and_verify_chain_config(
+            Some(synthetic_genesis.to_str().unwrap()),
+            &synth_client,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("synthetic genesis (6342) should succeed when RPC reports 6342");
+        assert_eq!(cfg.chain_id, 6342);
     }
 }

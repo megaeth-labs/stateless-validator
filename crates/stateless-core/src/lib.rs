@@ -52,11 +52,12 @@ pub mod withdrawals;
 /// Reads a Geth-style genesis JSON file and parses it into a validated [`ChainConfig`].
 #[cfg(feature = "std")]
 pub fn load_chain_config_from_file(path: impl AsRef<std::path::Path>) -> eyre::Result<ChainConfig> {
+    use eyre::WrapErr as _;
+
     let path = path.as_ref();
-    let bytes =
-        std::fs::read(path).map_err(|e| eyre::eyre!("read genesis {}: {e}", path.display()))?;
+    let bytes = std::fs::read(path).wrap_err_with(|| format!("read genesis {}", path.display()))?;
     ChainConfig::from_genesis_json(&bytes)
-        .map_err(|e| eyre::eyre!("parse genesis {}: {e}", path.display()))
+        .wrap_err_with(|| format!("parse genesis {}", path.display()))
 }
 
 #[cfg(test)]
@@ -109,6 +110,42 @@ mod tests {
             config.sequencer_registry_rex6_config(),
             canonical.sequencer_registry_rex6_config(),
             "mainnet genesis Rex6 registry params drifted from ChainConfig::mainnet()"
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn load_chain_config_from_file_preserves_error_sources() {
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after unix epoch")
+            .as_nanos();
+        let bad_path = std::env::temp_dir()
+            .join(format!("stateless-core-bad-genesis-{}-{unique}.json", std::process::id()));
+        let _cleanup = RemoveOnDrop(bad_path.clone());
+        std::fs::write(&bad_path, b"{not valid json").expect("write malformed genesis fixture");
+
+        let parse_err =
+            load_chain_config_from_file(&bad_path).expect_err("malformed JSON must fail");
+        assert!(
+            matches!(parse_err.downcast_ref::<GenesisError>(), Some(GenesisError::Json(_))),
+            "expected GenesisError::Json in error chain, got: {parse_err:?}"
+        );
+
+        let missing_path = std::env::temp_dir()
+            .join(format!("stateless-core-missing-genesis-{}-{unique}.json", std::process::id()));
+        let io_err =
+            load_chain_config_from_file(&missing_path).expect_err("missing genesis file must fail");
+        assert!(
+            io_err.downcast_ref::<std::io::Error>().is_some(),
+            "expected std::io::Error in error chain, got: {io_err:?}"
         );
     }
 }

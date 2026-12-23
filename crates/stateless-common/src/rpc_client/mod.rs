@@ -647,6 +647,27 @@ impl RpcClient {
         .await
     }
 
+    /// Gets the chain ID (`eth_chainId`) from the blockchain. Retries forever.
+    pub async fn get_chain_id(&self) -> u64 {
+        self.get_chain_id_with_deadline(None).await.expect("None deadline cannot time out")
+    }
+
+    /// Deadline-aware counterpart of [`Self::get_chain_id`].
+    pub async fn get_chain_id_with_deadline(
+        &self,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<u64, RpcDeadlineExceeded> {
+        self.call_with_deadline(RpcMethod::EthChainId, deadline, |provider| {
+            Box::pin(async move {
+                provider.get_chain_id().await.context("Failed to get chain ID").map_err(|e| {
+                    trace!(error = %e, "eth_chainId failed");
+                    e
+                })
+            })
+        })
+        .await
+    }
+
     /// Gets the current latest block number from the blockchain. Retries forever.
     pub async fn get_latest_block_number(&self) -> u64 {
         self.get_latest_block_number_with_deadline(None)
