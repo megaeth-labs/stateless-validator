@@ -880,6 +880,16 @@ impl DataProvider {
     }
 
     /// Resolves a transaction hash to its mined block coordinates under `deadline`.
+    ///
+    /// # Non-canonical / reorg lag tradeoff
+    ///
+    /// Performs non-canonical by-hash transaction probing via
+    /// [`RpcClient::get_transaction_by_hash_with_deadline`] without a follow-up canonicality
+    /// check on `block_hash` (matching Geth/Reth's by-hash transaction tracing). During a brief
+    /// reorg lag window where synced providers answer `null`/pending while a lagging replica still
+    /// serves an orphaned mined copy, the probe favors the mined copy; this is an accepted
+    /// tradeoff that prioritizes fresh-tip replication-lag availability over a symmetric
+    /// round-robin data pool where canonical leadership cannot be distinguished per endpoint.
     #[instrument(skip(self), name = "resolve_tx_location", fields(tx_hash = %tx_hash))]
     pub async fn resolve_tx_location(
         &self,
@@ -909,20 +919,6 @@ impl DataProvider {
         );
 
         Ok(TxLocation { block_hash, block_number: tx.block_number, tx_index })
-    }
-
-    /// Gets block data and verified transaction index for `tx_hash`. A single deadline covers
-    /// the transaction lookup and the subsequent block-data fetch.
-    #[instrument(skip(self), name = "get_block_data_for_tx", fields(tx_hash = %tx_hash))]
-    pub async fn get_block_data_for_tx(
-        &self,
-        tx_hash: B256,
-        deadline: Instant,
-    ) -> DataProviderResult<(Arc<BlockData>, usize)> {
-        let loc = self.resolve_tx_location(tx_hash, deadline).await?;
-        let data = self.get_block_data(loc.block_hash, loc.block_number, deadline).await?;
-        let tx_index = verify_tx_index(&data.block, tx_hash, loc.tx_index)?;
-        Ok((data, tx_index))
     }
 
     /// Resolves a block tag to a concrete block number — and, for the upstream tags, the

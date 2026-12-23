@@ -1099,6 +1099,66 @@ fn trace_transaction_returns_null_on_not_found_and_errors_on_timeout() {
     assert_eq!(errors(METHOD_TRACE_TRANSACTION, ErrorReason::DeadlineWitness), 1);
 }
 
+/// `trace_transaction` resolves tx coordinates *before* acquiring an execution permit (matching
+/// `debug_traceTransaction`), so missing/pending lookups never hold or wait on execution permits,
+/// while mined lookups still enforce admission capacity and surface `-32013` instead of `null`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trace_parity_transaction_skips_execution_permit_for_missing_and_pending_txs() {
+    let fixture = fixture_block_data();
+    let mined_tx = fixture.block.transactions.as_transactions().unwrap()[0].clone();
+    let mined_hash = mined_tx.inner.tx_hash();
+    let pending_hash = B256::repeat_byte(0x02);
+    let missing_hash = B256::repeat_byte(0x01);
+    let mut pending_tx = mined_tx.clone();
+    pending_tx.block_hash = None;
+    pending_tx.transaction_index = None;
+
+    let (srv, url) = serve((mined_tx, pending_tx), |m| {
+        m.register_method("eth_getTransactionByHash", move |params, (mined, pending), _| {
+            let (h,): (B256,) = params.parse().unwrap();
+            let resp = if h == mined_hash {
+                serde_json::to_value(mined).unwrap()
+            } else if h == pending_hash {
+                serde_json::to_value(pending).unwrap()
+            } else {
+                serde_json::Value::Null
+            };
+            Ok::<_, jsonrpsee::types::ErrorObjectOwned>(resp)
+        })
+        .unwrap();
+    })
+    .await;
+
+    let limiter = AdmissionLimiter::new(1, 8, 1);
+    let mut ctx = fixture_ctx(&url, &url, None, Duration::from_millis(200));
+    ctx.admission = Some(Arc::clone(&limiter));
+
+    // Exhaust the sole execution permit before issuing requests.
+    let far = crate::rpc::middleware::test_support::far();
+    let held = limiter
+        .acquire_execution(METHOD_TRACE_TRANSACTION, TraceWeight::Normal, far)
+        .await
+        .unwrap();
+
+    // Missing and pending lookups return `null` immediately without acquiring a permit.
+    for h in [missing_hash, pending_hash] {
+        let start = Instant::now();
+        let res = ctx.trace_parity_transaction(h).await.unwrap();
+        assert_eq!(res.as_str(), "null");
+        assert!(start.elapsed() < Duration::from_millis(100), "must not wait on permit queue");
+    }
+
+    // A mined transaction still requires an execution permit and surfaces `-32013` on overload.
+    let err = ctx
+        .trace_parity_transaction(mined_hash)
+        .await
+        .expect_err("mined tx must not degrade refused execution capacity to null");
+    assert_eq!(err.code(), crate::rpc::admission::QUEUE_FULL_CODE);
+
+    drop(held);
+    srv.stop().unwrap();
+}
+
 /// `trace_block({"blockHash": "0x...", "requireCanonical": true})` for a non-existent hash
 /// fast-fails in milliseconds with `-32001` and `reason="not_found"` (zero retry spin, never
 /// `reason="deadline_block"`).

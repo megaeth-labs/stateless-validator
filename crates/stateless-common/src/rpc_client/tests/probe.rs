@@ -200,102 +200,131 @@ async fn find_header_all_null_probes_each_provider_once_without_backoff() {
     h2.stop().unwrap();
 }
 
-/// Mixed `null` + transient error invariants:
-/// 1. `[lagging_null, transient_err -> synced_header]` (and the reversed starting order
-///    `[transient_err -> synced_header, lagging_null]`) retries the failing provider and recovers
-///    `Ok(Some(header))`, probing the `null` provider at most once.
-/// 2. `[lagging_null, transient_err -> null]` concludes `Ok(None)` only after the failing provider
-///    recovers and also answers `null` (probing the already-`null` provider only once).
-/// 3. `[lagging_null, persistent_err]` returns `Err(RpcDeadlineExceeded)` when `deadline` fires
-///    instead of misclassifying the transient error as an authoritative `Ok(None)`.
+/// HA-preserving mixed `null` + error invariants for `find_header` / `find_header_with_deadline`:
+/// 1. `[healthy_null, persistent_err]` (and reversed `[persistent_err, healthy_null]`) with
+///    `deadline = None` (`find_header`) terminates immediately with `None` instead of hanging
+///    forever on a down/rate-limited backup.
+/// 2. `[healthy_null, persistent_err]` (and reversed) with a 13s deadline settles cleanly in round
+///    0 with `Ok(None)` without burning the deadline or sleeping in backoff.
+/// 3. `[healthy_null, persistent_err, synced_header]` rotates past the failing backup in round 0
+///    and still returns `Ok(Some(header))`.
+/// 4. `[persistent_err, persistent_err]` (`unresolved == n`) still retries across rounds until
+///    `deadline` expires with `Err(RpcDeadlineExceeded)`.
+/// 5. `[transient_err -> synced_header, persistent_err]` (both failing in round 0) retries in round
+///    1 and recovers `Ok(Some(header))`.
 #[tokio::test]
-async fn find_header_retries_transient_error_despite_other_provider_null() {
+async fn find_header_settles_with_healthy_null_and_retries_only_when_all_fail() {
     let known = consistent_header(99);
+    let slow_backoff = || RpcClientConfig {
+        rpc_retry: BackoffPolicy::new(Duration::from_secs(10), Duration::from_secs(10)),
+        ..RpcClientConfig::trace_server()
+    };
     let fast_retry = || RpcClientConfig {
         rpc_retry: BackoffPolicy::new(Duration::from_millis(5), Duration::from_millis(10)),
         ..RpcClientConfig::trace_server()
     };
 
-    // 1a. Starts at lagging_null (slot 0), then transient_err -> synced_header (slot 1).
-    let (h_lag, url_lag, lag_hits) = start_header_by_hash_rpc(None, 0).await;
-    let (h_flaky, url_flaky, flaky_hits) = start_header_by_hash_rpc(Some(known.clone()), 1).await;
-    let client = RpcClient::new_with_config(
-        &[url_lag.as_str(), url_flaky.as_str()],
-        &[url_flaky.as_str()],
-        fast_retry(),
-        None,
-    )
-    .unwrap();
-    let header = client
-        .find_header_with_deadline(
-            known.hash.into(),
-            true,
-            Some(Instant::now() + Duration::from_secs(5)),
+    // 1. `[healthy_null, persistent_err]` and `[persistent_err, healthy_null]` with `deadline =
+    //    None` terminate cleanly with `None` instead of hanging forever.
+    for null_first in [true, false] {
+        let (h_null, url_null, null_hits) = start_header_by_hash_rpc(None, 0).await;
+        let (h_err, url_err, err_hits) = start_header_by_hash_rpc(None, usize::MAX).await;
+        let urls = if null_first {
+            [url_null.as_str(), url_err.as_str()]
+        } else {
+            [url_err.as_str(), url_null.as_str()]
+        };
+        let client =
+            RpcClient::new_with_config(&urls, &[url_null.as_str()], slow_backoff(), None).unwrap();
+        let start = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.find_header(B256::repeat_byte(0xcc).into(), true),
         )
         .await
-        .expect("must recover after transient error")
-        .expect("must return synced header, not false None");
-    assert_eq!(header.hash, known.hash);
-    assert_eq!(lag_hits.load(Ordering::Relaxed), 1, "null provider probed at most once");
-    assert_eq!(flaky_hits.load(Ordering::Relaxed), 2, "failing provider retried until recovery");
-    h_lag.stop().unwrap();
-    h_flaky.stop().unwrap();
+        .expect("healthy null must settle instead of hanging forever on a failing backup");
+        assert!(res.is_none());
+        assert!(start.elapsed() < Duration::from_secs(1), "must settle without backoff sleep");
+        assert_eq!(
+            (null_hits.load(Ordering::Relaxed), err_hits.load(Ordering::Relaxed)),
+            (1, 1),
+            "null_first={null_first}: each provider must be probed once",
+        );
+        h_null.stop().unwrap();
+        h_err.stop().unwrap();
+    }
 
-    // 1b. Starts at transient_err -> synced_header (slot 0), then lagging_null (slot 1).
-    let (h_flaky, url_flaky, flaky_hits) = start_header_by_hash_rpc(Some(known.clone()), 1).await;
-    let (h_lag, url_lag, lag_hits) = start_header_by_hash_rpc(None, 0).await;
-    let client = RpcClient::new_with_config(
-        &[url_flaky.as_str(), url_lag.as_str()],
-        &[url_flaky.as_str()],
-        fast_retry(),
-        None,
-    )
-    .unwrap();
-    let header = client
-        .find_header_with_deadline(
-            known.hash.into(),
-            true,
-            Some(Instant::now() + Duration::from_secs(5)),
-        )
-        .await
-        .expect("must recover after transient error")
-        .expect("must return synced header, not false None");
-    assert_eq!(header.hash, known.hash);
-    assert_eq!(flaky_hits.load(Ordering::Relaxed), 2);
-    assert_eq!(lag_hits.load(Ordering::Relaxed), 1);
-    h_flaky.stop().unwrap();
-    h_lag.stop().unwrap();
+    // 2. `[healthy_null, persistent_err]` and `[persistent_err, healthy_null]` with a 13s deadline
+    //    settle cleanly in round 0 without burning the deadline or sleeping.
+    for null_first in [true, false] {
+        let (h_null, url_null, null_hits) = start_header_by_hash_rpc(None, 0).await;
+        let (h_err, url_err, err_hits) = start_header_by_hash_rpc(None, usize::MAX).await;
+        let urls = if null_first {
+            [url_null.as_str(), url_err.as_str()]
+        } else {
+            [url_err.as_str(), url_null.as_str()]
+        };
+        let (client, metrics) = metered_client(&urls, &[url_null.as_str()], slow_backoff());
+        let start = Instant::now();
+        let res = client
+            .find_header_with_deadline(
+                B256::repeat_byte(0xcd).into(),
+                true,
+                Some(start + Duration::from_secs(13)),
+            )
+            .await
+            .expect("healthy null must settle instead of burning the 13s deadline");
+        assert!(res.is_none());
+        assert!(start.elapsed() < Duration::from_secs(1), "must not burn deadline or sleep");
+        assert_eq!((null_hits.load(Ordering::Relaxed), err_hits.load(Ordering::Relaxed)), (1, 1));
+        assert!(metrics.deadlines.lock().unwrap().is_empty());
+        assert_eq!(
+            metrics.retries.lock().unwrap().len(),
+            usize::from(!null_first),
+            "retry counted only when failing slot rotated to another provider in round 0",
+        );
+        h_null.stop().unwrap();
+        h_err.stop().unwrap();
+    }
 
-    // 2. `[lagging_null, transient_err -> null]` settles to `Ok(None)` once both answer `null`.
-    let (h_lag, url_lag, lag_hits) = start_header_by_hash_rpc(None, 0).await;
-    let (h_flaky_null, url_flaky_null, flaky_null_hits) = start_header_by_hash_rpc(None, 1).await;
-    let client = RpcClient::new_with_config(
-        &[url_lag.as_str(), url_flaky_null.as_str()],
-        &[url_lag.as_str()],
-        fast_retry(),
-        None,
-    )
-    .unwrap();
-    let res = client
-        .find_header_with_deadline(
-            B256::repeat_byte(0xcc).into(),
-            true,
-            Some(Instant::now() + Duration::from_secs(5)),
-        )
-        .await
-        .expect("must settle once failing provider recovers with null");
-    assert!(res.is_none());
-    assert_eq!(lag_hits.load(Ordering::Relaxed), 1, "already-null provider is skipped on retry");
-    assert_eq!(flaky_null_hits.load(Ordering::Relaxed), 2);
-    h_lag.stop().unwrap();
-    h_flaky_null.stop().unwrap();
-
-    // 3. `[lagging_null, persistent_err]` must time out with RpcDeadlineExceeded, never Ok(None).
-    let (h_lag, url_lag, lag_hits) = start_header_by_hash_rpc(None, 0).await;
+    // 3. `[healthy_null, persistent_err, synced_header]` rotates past the failing backup in round 0
+    //    and returns `Ok(Some(header))`.
+    let (h_null, url_null, null_hits) = start_header_by_hash_rpc(None, 0).await;
     let (h_err, url_err, err_hits) = start_header_by_hash_rpc(None, usize::MAX).await;
+    let (h_sync, url_sync, sync_hits) = start_header_by_hash_rpc(Some(known.clone()), 0).await;
     let client = RpcClient::new_with_config(
-        &[url_lag.as_str(), url_err.as_str()],
-        &[url_lag.as_str()],
+        &[url_null.as_str(), url_err.as_str(), url_sync.as_str()],
+        &[url_sync.as_str()],
+        slow_backoff(),
+        None,
+    )
+    .unwrap();
+    let start = Instant::now();
+    let header = client
+        .find_header_with_deadline(known.hash.into(), true, Some(start + Duration::from_secs(5)))
+        .await
+        .expect("must not time out")
+        .expect("synced provider after failing backup must still be reached");
+    assert_eq!(header.hash, known.hash);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        (
+            null_hits.load(Ordering::Relaxed),
+            err_hits.load(Ordering::Relaxed),
+            sync_hits.load(Ordering::Relaxed),
+        ),
+        (1, 1, 1),
+    );
+    h_null.stop().unwrap();
+    h_err.stop().unwrap();
+    h_sync.stop().unwrap();
+
+    // 4. `[persistent_err, persistent_err]` (`unresolved == n`) still retries to deadline.
+    let (h_e0, url_e0, e0_hits) = start_header_by_hash_rpc(None, usize::MAX).await;
+    let (h_e1, url_e1, e1_hits) = start_header_by_hash_rpc(None, usize::MAX).await;
+    let client = RpcClient::new_with_config(
+        &[url_e0.as_str(), url_e1.as_str()],
+        &[url_e0.as_str()],
         fast_retry(),
         None,
     )
@@ -307,11 +336,35 @@ async fn find_header_retries_transient_error_despite_other_provider_null() {
             Some(Instant::now() + Duration::from_millis(250)),
         )
         .await
-        .expect_err("persistent error on one provider must not conclude Ok(None)");
+        .expect_err("all-erroring pool must retry to deadline");
     assert_eq!(err.method, RpcMethod::EthGetHeader);
-    assert_eq!(lag_hits.load(Ordering::Relaxed), 1, "null provider must not be spammed on retries");
-    assert!(err_hits.load(Ordering::Relaxed) >= 2, "erroring provider must retry until deadline");
-    h_lag.stop().unwrap();
+    assert!(e0_hits.load(Ordering::Relaxed) >= 2 && e1_hits.load(Ordering::Relaxed) >= 2);
+    h_e0.stop().unwrap();
+    h_e1.stop().unwrap();
+
+    // 5. `[transient_err -> synced_header, persistent_err]` (all fail in round 0) retries in round
+    //    1 and recovers the header.
+    let (h_flaky, url_flaky, flaky_hits) = start_header_by_hash_rpc(Some(known.clone()), 1).await;
+    let (h_err, url_err, err_hits) = start_header_by_hash_rpc(None, usize::MAX).await;
+    let client = RpcClient::new_with_config(
+        &[url_flaky.as_str(), url_err.as_str()],
+        &[url_flaky.as_str()],
+        fast_retry(),
+        None,
+    )
+    .unwrap();
+    let header = client
+        .find_header_with_deadline(
+            known.hash.into(),
+            true,
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .await
+        .expect("must recover on round 1")
+        .expect("recovered provider must supply header");
+    assert_eq!(header.hash, known.hash);
+    assert_eq!((flaky_hits.load(Ordering::Relaxed), err_hits.load(Ordering::Relaxed)), (2, 1));
+    h_flaky.stop().unwrap();
     h_err.stop().unwrap();
 }
 
@@ -600,58 +653,144 @@ async fn get_tx_all_null_or_pending_settles_without_backoff() {
     hp1.stop().unwrap();
 }
 
-/// Mixed `null`/pending + transient/persistent error invariants:
-/// 1. `[lagging_null, transient_err -> mined]` and `[lagging_pending, transient_err -> mined]`
-///    (plus reversed start order) retry the failing provider and recover the mined transaction
-///    while probing the settled provider at most once.
-/// 2. `[lagging_pending, transient_err -> null]` settles to `Ok(Err(pending))` once the failing
-///    provider recovers with `null`, preserving `saw_pending` across rounds.
-/// 3. `[lagging_null, persistent_err]` and `[lagging_pending, persistent_err]` both return
-///    `Err(RpcDeadlineExceeded)` when `deadline` fires rather than misclassifying the error.
+/// HA-preserving mixed `null`/pending + error invariants for `get_transaction_by_hash` /
+/// `get_transaction_by_hash_with_deadline`:
+/// 1. `[healthy_null, persistent_err]` and `[healthy_pending, persistent_err]` (plus reversed
+///    order) settle immediately in round 0 with both `deadline = None` and a 13s deadline without
+///    burning the deadline or hanging forever, preserving `saw_pending`.
+/// 2. `[healthy_null, persistent_err, synced_mined]` rotates past the failing backup in round 0 and
+///    returns the mined transaction.
+/// 3. `[persistent_err, persistent_err]` (`unresolved == n`) still retries across rounds until
+///    `deadline` expires with `Err(RpcDeadlineExceeded)`.
+/// 4. `[transient_err -> mined, persistent_err]` (all fail in round 0) retries in round 1 and
+///    recovers the mined transaction.
 #[tokio::test]
-async fn get_tx_retries_transient_error_despite_other_provider_null_or_pending() {
+async fn get_tx_settles_with_healthy_null_or_pending_and_retries_only_when_all_fail() {
     let (mined, pending, tx_hash, block_hash) = fixture_mined_and_pending_tx();
+    let slow_backoff = || RpcClientConfig {
+        rpc_retry: BackoffPolicy::new(Duration::from_secs(10), Duration::from_secs(10)),
+        ..RpcClientConfig::trace_server()
+    };
     let fast_retry = || RpcClientConfig {
         rpc_retry: BackoffPolicy::new(Duration::from_millis(5), Duration::from_millis(10)),
         ..RpcClientConfig::trace_server()
     };
 
-    // 1a & 1b. `[settled (null or pending), transient_err -> mined]` recovers mined tx.
-    for settled_resp in [None, Some(pending.clone())] {
-        let (h_set, url_set, set_hits) = start_tx_by_hash_rpc(settled_resp, 0).await;
-        let (h_flaky, url_flaky, flaky_hits) = start_tx_by_hash_rpc(Some(mined.clone()), 1).await;
-        let client = RpcClient::new_with_config(
-            &[url_set.as_str(), url_flaky.as_str()],
-            &[url_flaky.as_str()],
-            fast_retry(),
-            None,
-        )
-        .unwrap();
-        let (_, got_block) = client
-            .get_transaction_by_hash_with_deadline(
-                tx_hash,
-                Some(Instant::now() + Duration::from_secs(5)),
+    // 1. `[healthy (null or pending), persistent_err]` and reversed order settle immediately under
+    //    both `deadline = None` and a 13s deadline.
+    for (settled_resp, expect_pending) in [(None, false), (Some(pending.clone()), true)] {
+        for healthy_first in [true, false] {
+            let (h_set, url_set, set_hits) = start_tx_by_hash_rpc(settled_resp.clone(), 0).await;
+            let (h_err, url_err, err_hits) = start_tx_by_hash_rpc(None, usize::MAX).await;
+            let urls = if healthy_first {
+                [url_set.as_str(), url_err.as_str()]
+            } else {
+                [url_err.as_str(), url_set.as_str()]
+            };
+            let (client, metrics) = metered_client(&urls, &[url_set.as_str()], slow_backoff());
+
+            // 1a. Unbounded (`deadline = None`) terminates cleanly instead of hanging forever.
+            let start = Instant::now();
+            let unbounded = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.get_transaction_by_hash(tx_hash),
             )
             .await
-            .expect("must recover after transient error")
-            .expect("must recover mined tx, not pending")
-            .expect("must recover mined tx, not None");
-        assert_eq!(got_block, block_hash);
-        assert_eq!(set_hits.load(Ordering::Relaxed), 1, "settled provider probed at most once");
-        assert_eq!(
-            flaky_hits.load(Ordering::Relaxed),
-            2,
-            "failing provider retried until recovery"
-        );
-        h_set.stop().unwrap();
-        h_flaky.stop().unwrap();
+            .expect("healthy null/pending must settle instead of hanging forever");
+            if expect_pending {
+                assert!(unbounded.unwrap_err().to_string().contains("is pending"));
+            } else {
+                assert!(unbounded.unwrap().is_none());
+            }
+            assert!(start.elapsed() < Duration::from_secs(1));
+
+            // 1b. Bounded 13s deadline settles immediately without burning the deadline.
+            let start = Instant::now();
+            let bounded = client
+                .get_transaction_by_hash_with_deadline(
+                    tx_hash,
+                    Some(start + Duration::from_secs(13)),
+                )
+                .await
+                .expect("healthy null/pending must settle instead of burning 13s deadline");
+            if expect_pending {
+                assert!(bounded.unwrap_err().to_string().contains("is pending"));
+            } else {
+                assert!(bounded.unwrap().is_none());
+            }
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert_eq!(
+                (set_hits.load(Ordering::Relaxed), err_hits.load(Ordering::Relaxed)),
+                (2, 2)
+            );
+            assert!(metrics.deadlines.lock().unwrap().is_empty());
+
+            h_set.stop().unwrap();
+            h_err.stop().unwrap();
+        }
     }
 
-    // 1c. Reversed order: `[transient_err -> mined, lagging_pending]`.
-    let (h_flaky, url_flaky, flaky_hits) = start_tx_by_hash_rpc(Some(mined), 1).await;
-    let (h_pend, url_pend, pend_hits) = start_tx_by_hash_rpc(Some(pending.clone()), 0).await;
+    // 2. `[healthy_null, persistent_err, synced_mined]` rotates past the failing backup in round 0
+    //    and returns the mined transaction.
+    let (h_null, url_null, null_hits) = start_tx_by_hash_rpc(None, 0).await;
+    let (h_err, url_err, err_hits) = start_tx_by_hash_rpc(None, usize::MAX).await;
+    let (h_sync, url_sync, sync_hits) = start_tx_by_hash_rpc(Some(mined.clone()), 0).await;
     let client = RpcClient::new_with_config(
-        &[url_flaky.as_str(), url_pend.as_str()],
+        &[url_null.as_str(), url_err.as_str(), url_sync.as_str()],
+        &[url_sync.as_str()],
+        slow_backoff(),
+        None,
+    )
+    .unwrap();
+    let start = Instant::now();
+    let (_, got_block) = client
+        .get_transaction_by_hash_with_deadline(tx_hash, Some(start + Duration::from_secs(5)))
+        .await
+        .expect("must not time out")
+        .expect("must not report pending")
+        .expect("synced provider after failing backup must supply mined tx");
+    assert_eq!(got_block, block_hash);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        (
+            null_hits.load(Ordering::Relaxed),
+            err_hits.load(Ordering::Relaxed),
+            sync_hits.load(Ordering::Relaxed),
+        ),
+        (1, 1, 1),
+    );
+    h_null.stop().unwrap();
+    h_err.stop().unwrap();
+    h_sync.stop().unwrap();
+
+    // 3. `[persistent_err, persistent_err]` (`unresolved == n`) still retries to deadline.
+    let (h_e0, url_e0, e0_hits) = start_tx_by_hash_rpc(None, usize::MAX).await;
+    let (h_e1, url_e1, e1_hits) = start_tx_by_hash_rpc(None, usize::MAX).await;
+    let client = RpcClient::new_with_config(
+        &[url_e0.as_str(), url_e1.as_str()],
+        &[url_e0.as_str()],
+        fast_retry(),
+        None,
+    )
+    .unwrap();
+    let err = client
+        .get_transaction_by_hash_with_deadline(
+            tx_hash,
+            Some(Instant::now() + Duration::from_millis(250)),
+        )
+        .await
+        .expect_err("all-erroring pool must retry to deadline");
+    assert_eq!(err.method, RpcMethod::EthGetTransactionByHash);
+    assert!(e0_hits.load(Ordering::Relaxed) >= 2 && e1_hits.load(Ordering::Relaxed) >= 2);
+    h_e0.stop().unwrap();
+    h_e1.stop().unwrap();
+
+    // 4. `[transient_err -> mined, persistent_err]` (all fail in round 0) retries in round 1 and
+    //    recovers the mined transaction.
+    let (h_flaky, url_flaky, flaky_hits) = start_tx_by_hash_rpc(Some(mined), 1).await;
+    let (h_err, url_err, err_hits) = start_tx_by_hash_rpc(None, usize::MAX).await;
+    let client = RpcClient::new_with_config(
+        &[url_flaky.as_str(), url_err.as_str()],
         &[url_flaky.as_str()],
         fast_retry(),
         None,
@@ -663,62 +802,132 @@ async fn get_tx_retries_transient_error_despite_other_provider_null_or_pending()
             Some(Instant::now() + Duration::from_secs(5)),
         )
         .await
-        .expect("must recover after transient error")
+        .expect("must recover on round 1")
         .expect("must recover mined tx, not pending")
         .expect("must recover mined tx, not None");
     assert_eq!(got_block, block_hash);
-    assert_eq!(flaky_hits.load(Ordering::Relaxed), 2);
-    assert_eq!(pend_hits.load(Ordering::Relaxed), 1);
+    assert_eq!((flaky_hits.load(Ordering::Relaxed), err_hits.load(Ordering::Relaxed)), (2, 1));
     h_flaky.stop().unwrap();
-    h_pend.stop().unwrap();
+    h_err.stop().unwrap();
+}
 
-    // 2. `[lagging_pending, transient_err -> null]` settles to `Ok(Err(pending))` across rounds.
-    let (h_pend, url_pend, pend_hits) = start_tx_by_hash_rpc(Some(pending.clone()), 0).await;
-    let (h_flaky_null, url_flaky_null, flaky_null_hits) = start_tx_by_hash_rpc(None, 1).await;
-    let client = RpcClient::new_with_config(
-        &[url_pend.as_str(), url_flaky_null.as_str()],
-        &[url_pend.as_str()],
-        fast_retry(),
-        None,
-    )
-    .unwrap();
-    let err = client
-        .get_transaction_by_hash_with_deadline(
-            tx_hash,
-            Some(Instant::now() + Duration::from_secs(5)),
+/// Binds a TCP listener that accepts connections without ever replying (simulates a
+/// TCP-stalled upstream endpoint). Keep the returned listener alive for the test duration.
+fn start_stalled_tcp_endpoint() -> (std::net::TcpListener, String) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    (listener, url)
+}
+
+/// `call_data_probe` runs under `AttemptCap::ReserveHalf` so a TCP-stalled provider cannot
+/// consume the entire caller deadline when `per_attempt_timeout > deadline` (e.g. default 20s vs
+/// 13s `block_fetch_timeout`):
+/// 1. `[lagging_null, stalled_no_reply, synced]` rotates past the stalled slot and succeeds from
+///    `synced` for both `find_header_with_deadline` and `get_transaction_by_hash_with_deadline`.
+/// 2. `[healthy_null, stalled_no_reply, healthy_null]` rotates past the stalled slot and settles
+///    cleanly to `Ok(None)` without blowing the deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_probe_reserve_half_rotates_past_stalled_provider() {
+    let known = consistent_header(123);
+    let (mined, _, tx_hash, block_hash) = fixture_mined_and_pending_tx();
+    let (_stalled_listener, url_stalled) = start_stalled_tcp_endpoint();
+
+    // `per_attempt_timeout (400ms) > deadline (260ms)`, matching the 20s vs 13s ratio:
+    // under `AttemptCap::Fixed` the stalled slot would swallow all 260ms and blow the deadline;
+    // under `AttemptCap::ReserveHalf` it gets ~130ms (`remaining / 2 >= 25ms`), leaving ~130ms
+    // for the synced slot.
+    let cfg = || RpcClientConfig {
+        per_attempt_timeout: Duration::from_millis(400),
+        rpc_retry: BackoffPolicy::new(Duration::from_secs(10), Duration::from_secs(10)),
+        ..RpcClientConfig::trace_server()
+    };
+    let budget = Duration::from_millis(260);
+
+    // 1a. `find_header_with_deadline` on `[lagging_null, stalled_no_reply, synced]`.
+    let (h_lag, url_lag, lag_hits) = start_header_by_hash_rpc(None, 0).await;
+    let (h_sync, url_sync, sync_hits) = start_header_by_hash_rpc(Some(known.clone()), 0).await;
+    let (client, metrics) = metered_client(
+        &[url_lag.as_str(), url_stalled.as_str(), url_sync.as_str()],
+        &[url_sync.as_str()],
+        cfg(),
+    );
+    let header = client
+        .find_header_with_deadline(known.hash.into(), true, Some(Instant::now() + budget))
+        .await
+        .expect("ReserveHalf must rotate past stalled slot before deadline")
+        .expect("synced provider at slot 2 must supply header");
+    assert_eq!(header.hash, known.hash);
+    assert_eq!((lag_hits.load(Ordering::Relaxed), sync_hits.load(Ordering::Relaxed)), (1, 1));
+    assert!(metrics.deadlines.lock().unwrap().is_empty());
+    {
+        let outcomes: Vec<_> =
+            metrics.attempts.lock().unwrap().iter().map(|(_, _, o)| *o).collect();
+        assert_eq!(
+            outcomes,
+            vec![
+                RpcAttemptOutcome::Success,
+                RpcAttemptOutcome::Timeout,
+                RpcAttemptOutcome::Success,
+            ],
+            "expected lagging_null(Success) -> stalled(Timeout) -> synced(Success)",
+        );
+    }
+    h_lag.stop().unwrap();
+    h_sync.stop().unwrap();
+
+    // 1b. `get_transaction_by_hash_with_deadline` on `[lagging_null, stalled_no_reply, synced]`.
+    let (h_lag, url_lag, lag_hits) = start_tx_by_hash_rpc(None, 0).await;
+    let (h_sync, url_sync, sync_hits) = start_tx_by_hash_rpc(Some(mined), 0).await;
+    let (client, metrics) = metered_client(
+        &[url_lag.as_str(), url_stalled.as_str(), url_sync.as_str()],
+        &[url_sync.as_str()],
+        cfg(),
+    );
+    let (_, got_block) = client
+        .get_transaction_by_hash_with_deadline(tx_hash, Some(Instant::now() + budget))
+        .await
+        .expect("ReserveHalf must rotate past stalled slot before deadline")
+        .expect("must not report pending")
+        .expect("synced provider at slot 2 must supply mined tx");
+    assert_eq!(got_block, block_hash);
+    assert_eq!((lag_hits.load(Ordering::Relaxed), sync_hits.load(Ordering::Relaxed)), (1, 1));
+    assert!(metrics.deadlines.lock().unwrap().is_empty());
+    {
+        let outcomes: Vec<_> =
+            metrics.attempts.lock().unwrap().iter().map(|(_, _, o)| *o).collect();
+        assert_eq!(
+            outcomes,
+            vec![
+                RpcAttemptOutcome::Success,
+                RpcAttemptOutcome::Timeout,
+                RpcAttemptOutcome::Success,
+            ],
+            "expected lagging_null(Success) -> stalled(Timeout) -> synced(Success)",
+        );
+    }
+    h_lag.stop().unwrap();
+    h_sync.stop().unwrap();
+
+    // 2. `[healthy_null, stalled_no_reply, healthy_null]` rotates past the stalled slot and settles
+    //    cleanly to `Ok(None)` without burning the full deadline.
+    let (h_n0, url_n0, n0_hits) = start_header_by_hash_rpc(None, 0).await;
+    let (h_n2, url_n2, n2_hits) = start_header_by_hash_rpc(None, 0).await;
+    let (client, metrics) = metered_client(
+        &[url_n0.as_str(), url_stalled.as_str(), url_n2.as_str()],
+        &[url_n0.as_str()],
+        cfg(),
+    );
+    let res = client
+        .find_header_with_deadline(
+            B256::repeat_byte(0xef).into(),
+            true,
+            Some(Instant::now() + budget),
         )
         .await
-        .expect("must settle once failing provider recovers with null")
-        .expect_err("must preserve saw_pending across retry rounds");
-    assert!(err.to_string().contains("is pending"), "unexpected error: {err}");
-    assert_eq!(pend_hits.load(Ordering::Relaxed), 1, "settled pending provider skipped on retry");
-    assert_eq!(flaky_null_hits.load(Ordering::Relaxed), 2);
-    h_pend.stop().unwrap();
-    h_flaky_null.stop().unwrap();
-
-    // 3. `[lagging_null, persistent_err]` and `[lagging_pending, persistent_err]` both exhaust
-    //    `deadline` with `Err(RpcDeadlineExceeded)` rather than settling prematurely.
-    for settled_resp in [None, Some(pending)] {
-        let (h_set, url_set, set_hits) = start_tx_by_hash_rpc(settled_resp, 0).await;
-        let (h_err, url_err, err_hits) = start_tx_by_hash_rpc(None, usize::MAX).await;
-        let client = RpcClient::new_with_config(
-            &[url_set.as_str(), url_err.as_str()],
-            &[url_set.as_str()],
-            fast_retry(),
-            None,
-        )
-        .unwrap();
-        let err = client
-            .get_transaction_by_hash_with_deadline(
-                tx_hash,
-                Some(Instant::now() + Duration::from_millis(250)),
-            )
-            .await
-            .expect_err("persistent error on one provider must not conclude null or pending");
-        assert_eq!(err.method, RpcMethod::EthGetTransactionByHash);
-        assert_eq!(set_hits.load(Ordering::Relaxed), 1, "settled provider must not be spammed");
-        assert!(err_hits.load(Ordering::Relaxed) >= 2, "erroring provider must retry to deadline");
-        h_set.stop().unwrap();
-        h_err.stop().unwrap();
-    }
+        .expect("ReserveHalf + healthy-null settlement must not blow the deadline");
+    assert!(res.is_none());
+    assert_eq!((n0_hits.load(Ordering::Relaxed), n2_hits.load(Ordering::Relaxed)), (1, 1));
+    assert!(metrics.deadlines.lock().unwrap().is_empty());
+    h_n0.stop().unwrap();
+    h_n2.stop().unwrap();
 }

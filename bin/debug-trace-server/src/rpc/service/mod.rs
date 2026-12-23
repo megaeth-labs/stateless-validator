@@ -1094,50 +1094,74 @@ impl TraceRpcServer for RpcContext {
         // response here would count against a zero arrival side.
         metrics::record_request_shape(METHOD_TRACE_TRANSACTION, "default");
 
-        // Refused capacity is surfaced as a real error, never degraded to the `null` below:
-        // a client that reads `null` learns "no such transaction" and does not back off.
-        // One deadline for the wait and the fetch; see `lookup_block`.
+        // One deadline covers tx resolution, permit wait, and block/witness fetch; see
+        // `lookup_block`. Resolve tx coordinates *before* taking an execution permit (matching
+        // `debug_traceTransaction`) so absent/pending lookups return `null` without occupying
+        // execution permits.
         let deadline = self.data_provider.fetch_deadline();
+        let loc = match self.data_provider.resolve_tx_location(tx_hash, deadline).await {
+            Ok(loc) => loc,
+            Err(
+                e @ (DataProviderError::TransactionNotFound(_) |
+                DataProviderError::TransactionPending(_)),
+            ) => {
+                // Return null instead of error only when the transaction is genuinely absent or
+                // still pending (matching Parity/Reth `trace_transaction` semantics). A null
+                // result is still a served request — count it as one, and keep the degraded cause
+                // visible on its own counter.
+                metrics::record_null_result(METHOD_TRACE_TRANSACTION, error_reason(&e));
+                metrics::record_rpc_request(
+                    METHOD_TRACE_TRANSACTION,
+                    start.elapsed().as_secs_f64(),
+                );
+                return Ok(RawJson::null());
+            }
+            Err(e @ DataProviderError::Timeout { .. }) => {
+                // Missing/pending txs already returned `null` above, so a lookup timeout here is
+                // strictly transient — surface EIP-1474 -32002 (`Resource unavailable`) so callers
+                // retry instead of treating -32001 as permanently missing, while keeping
+                // `deadline_block` metric attribution intact.
+                return Err(resource_unavailable_failure(METHOD_TRACE_TRANSACTION, &e));
+            }
+            Err(
+                e @ (DataProviderError::BlockNotFound(_) |
+                DataProviderError::NonCanonicalBlock { .. } |
+                DataProviderError::Internal(_)),
+            ) => {
+                return Err(data_provider_failure(METHOD_TRACE_TRANSACTION, &e));
+            }
+        };
+
+        // Refused capacity is surfaced as a real error, never degraded to `null`: a client that
+        // reads `null` learns "no such transaction" and does not back off.
         let permit =
             self.acquire_execution(METHOD_TRACE_TRANSACTION, TraceWeight::Normal, deadline).await?;
 
-        // Return null instead of error only when the transaction is genuinely absent or still
-        // pending (matching Parity/Reth `trace_transaction` semantics); propagate fetch timeouts
-        // and internal errors so callers retry instead of misinterpreting transient failures as
-        // missing transactions. Branches on the typed variant so any future `DataProviderError`
-        // addition must be classified explicitly at compile time.
-        let (data, tx_index) =
-            match self.data_provider.get_block_data_for_tx(tx_hash, deadline).await {
-                Ok(result) => result,
-                Err(
-                    e @ (DataProviderError::TransactionNotFound(_) |
-                    DataProviderError::TransactionPending(_)),
-                ) => {
-                    // A null result is still a served request — count it as one, and keep
-                    // the degraded cause visible on its own counter.
-                    metrics::record_null_result(METHOD_TRACE_TRANSACTION, error_reason(&e));
-                    metrics::record_rpc_request(
-                        METHOD_TRACE_TRANSACTION,
-                        start.elapsed().as_secs_f64(),
-                    );
-                    return Ok(RawJson::null());
-                }
-                Err(e @ DataProviderError::Timeout { .. }) => {
-                    // Missing/pending txs already returned `null` above, so a fetch/witness
-                    // timeout here is strictly transient — surface EIP-1474 -32002
-                    // (`Resource unavailable`) so callers retry instead of treating -32001 as
-                    // permanently missing, while keeping `deadline_block`/`deadline_witness`
-                    // metric attribution intact.
-                    return Err(resource_unavailable_failure(METHOD_TRACE_TRANSACTION, &e));
-                }
-                Err(
-                    e @ (DataProviderError::BlockNotFound(_) |
-                    DataProviderError::NonCanonicalBlock { .. } |
-                    DataProviderError::Internal(_)),
-                ) => {
-                    return Err(data_provider_failure(METHOD_TRACE_TRANSACTION, &e));
-                }
-            };
+        // Propagate fetch/witness timeouts as EIP-1474 -32002 (`Resource unavailable`) so callers
+        // retry instead of treating -32001 as permanently missing, while keeping
+        // `deadline_block`/`deadline_witness` metric attribution intact. Branches on the typed
+        // variant so any future `DataProviderError` addition must be classified at compile time.
+        let data = match self
+            .data_provider
+            .get_block_data(loc.block_hash, loc.block_number, deadline)
+            .await
+        {
+            Ok(data) => data,
+            Err(e @ DataProviderError::Timeout { .. }) => {
+                return Err(resource_unavailable_failure(METHOD_TRACE_TRANSACTION, &e));
+            }
+            Err(
+                e @ (DataProviderError::BlockNotFound(_) |
+                DataProviderError::NonCanonicalBlock { .. } |
+                DataProviderError::TransactionNotFound(_) |
+                DataProviderError::TransactionPending(_) |
+                DataProviderError::Internal(_)),
+            ) => {
+                return Err(data_provider_failure(METHOD_TRACE_TRANSACTION, &e));
+            }
+        };
+        let tx_index = verify_tx_index(&data.block, tx_hash, loc.tx_index)
+            .map_err(|e| data_provider_failure(METHOD_TRACE_TRANSACTION, &e))?;
 
         let block_num = data.block.header.number;
         let json = self
