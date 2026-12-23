@@ -293,9 +293,13 @@ where
 {
     for tx in transactions.iter().take(tx_index) {
         executor.inspector().checkpoint()?;
-        let res = executor.execute_transaction(&tx.inner.inner);
+        let res = executor.run_transaction(&tx.inner.inner);
         executor.inspector().checkpoint()?;
-        res.map_err(ValidationError::BlockReplayFailed)?;
+        let outcome = res.map_err(ValidationError::BlockReplayFailed)?;
+        // State-only commit: matches the four streaming block-trace loops by skipping discarded
+        // receipt/Bloom construction and cumulative `block_limiter` updates for already-sealed
+        // canonical blocks.
+        executor.evm_mut().db_mut().commit(outcome.inner.result_and_state.state);
     }
     executor.inspector_mut().activate();
     Ok(())
@@ -1554,5 +1558,38 @@ pub(crate) mod tests {
             .unwrap_err(),
             TraceAbort::Cancelled
         );
+    }
+
+    /// `replay_preceding_txs` must use state-only commits just like the four block-trace loops:
+    /// preceding transactions advance EVM state without building discarded receipts or advancing
+    /// cumulative `block_limiter` counters.
+    #[test]
+    fn replay_preceding_txs_skips_receipts_and_cumulative_block_limits() {
+        let (chain_config, data) = replicated_synthetic(wide_calls_bytecode(2), 3);
+        let (env, db) =
+            TracingEnv::new(&chain_config, &data.block, &data.witness, &data.contracts).unwrap();
+        let transactions = env.transactions;
+        assert!(transactions.len() >= 2, "fixture must have multiple transactions");
+
+        let cache_db = CacheDB::new(&db);
+        let mut state = State::builder().with_database_ref(&cache_db).build();
+        let guard = GuardInspector::new(
+            TracingInspector::new(TracingInspectorConfig::default_geth()),
+            default_ctx(),
+            None,
+            false,
+        );
+        let mut executor = env.start_executor(&mut state, guard).unwrap();
+
+        let prefix_len = transactions.len() - 1;
+        replay_preceding_txs(&mut executor, transactions, prefix_len).unwrap();
+
+        assert_eq!(
+            executor.block_limiter().block_gas_used,
+            0,
+            "state-only prefix replay must not accumulate block_limiter usage"
+        );
+        let (_, receipts) = executor.finish_partial();
+        assert!(receipts.is_empty(), "state-only prefix replay must not build discarded receipts");
     }
 }

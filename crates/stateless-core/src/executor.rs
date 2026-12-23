@@ -941,7 +941,7 @@ mod tests {
         .expect("pre-fork executor prologue over an empty state must succeed");
         assert_eq!(
             pre_exec.block_limiter().limits,
-            mega_executor::BlockLimits::from_spec(pre_env.spec_id(), pre_fork.gas_limit),
+            mega_executor::BlockLimits::no_limits().with_block_gas_limit(pre_fork.gas_limit),
         );
         drop(pre_exec);
 
@@ -967,8 +967,26 @@ mod tests {
             revm::inspector::NoOpInspector,
         )
         .expect("post-fork executor prologue over an empty state must succeed");
+        let post_limits = post_exec.block_limiter().limits;
+        assert_ne!(
+            post_limits,
+            mega_executor::BlockLimits::no_limits().with_block_gas_limit(post_fork.gas_limit),
+        );
+        assert_eq!(post_limits.block_gas_limit, post_fork.gas_limit);
         assert_eq!(
-            post_exec.block_limiter().limits,
+            post_limits.block_txs_data_limit,
+            mega_evm::constants::mini_rex::BLOCK_DATA_LIMIT
+        );
+        assert_eq!(
+            post_limits.block_kv_update_limit,
+            mega_evm::constants::mini_rex::BLOCK_KV_UPDATE_LIMIT
+        );
+        assert_eq!(
+            post_limits.block_state_growth_limit,
+            mega_evm::constants::rex::BLOCK_STATE_GROWTH_LIMIT
+        );
+        assert_eq!(
+            post_limits,
             mega_executor::BlockLimits::from_spec(post_env.spec_id(), post_fork.gas_limit),
         );
     }

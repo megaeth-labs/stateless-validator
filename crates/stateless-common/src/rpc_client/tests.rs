@@ -1554,3 +1554,37 @@ async fn test_get_chain_id_with_deadline() {
         .expect("eth_chainId should succeed");
     assert_eq!(chain_id, 6343);
 }
+
+#[tokio::test]
+async fn test_get_chain_id_with_deadline_rotates_past_stalled_primary() {
+    // Primary accepts TCP and never replies; backup answers immediately. Even when the
+    // caller's deadline is tighter than `per_attempt_timeout`, `ReserveHalf` must reserve
+    // budget for the backup instead of letting the stalled primary consume 100% of it.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stalled_url = format!("http://{}/", listener.local_addr().unwrap());
+    let _listener = listener;
+
+    let (_handle, healthy_url) = serve((), |m| {
+        m.register_method("eth_chainId", |_, _, _| Ok::<_, ErrorObjectOwned>("0x10e6")).unwrap();
+    })
+    .await;
+
+    let config = RpcClientConfig {
+        per_attempt_timeout: Duration::from_secs(5),
+        rpc_retry: BackoffPolicy::new(Duration::from_millis(5), Duration::from_millis(10)),
+        ..Default::default()
+    };
+    let client = RpcClient::new_with_config(
+        &[stalled_url.as_str(), healthy_url.as_str()],
+        &[healthy_url.as_str()],
+        config,
+        None,
+    )
+    .unwrap();
+
+    let chain_id = client
+        .get_chain_id_with_deadline(Some(Instant::now() + Duration::from_millis(400)))
+        .await
+        .expect("eth_chainId must rotate past stalled primary to healthy backup");
+    assert_eq!(chain_id, 4326);
+}

@@ -66,15 +66,18 @@ pub fn load_or_create_chain_config(
 /// Normalizes raw genesis JSON to `{"config": <object>}` so persisted `GENESIS_CONFIG` rows omit
 /// unused top-level fields (e.g. `alloc`) and remain parseable by both
 /// [`ChainConfig::from_genesis_json`] and legacy `alloy_genesis::Genesis` on rollback.
+///
+/// Deserializing through a typed wrapper lets `serde_json` skip large unused top-level blobs
+/// (such as multi-GiB `alloc` maps) via `IgnoredAny` without allocating them in memory, while
+/// still requiring `config` to be present, unique, and a JSON object.
 fn normalize_genesis_json(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut doc: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes)?;
-    let config = doc
-        .remove("config")
-        .filter(serde_json::Value::is_object)
-        .ok_or_else(|| eyre::eyre!("genesis JSON is missing top-level `config` object"))?;
-    let mut normalized = serde_json::Map::with_capacity(1);
-    normalized.insert("config".into(), config);
-    Ok(serde_json::to_vec(&normalized)?)
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct NormalizedGenesis {
+        config: serde_json::Map<String, serde_json::Value>,
+    }
+
+    let doc: NormalizedGenesis = serde_json::from_slice(bytes)?;
+    Ok(serde_json::to_vec(&doc)?)
 }
 
 /// Command line arguments for the stateless validator.
@@ -781,5 +784,25 @@ mod tests {
         // Reloading from DB parses identically through `ChainConfig::from_genesis_json`.
         assert_eq!(ChainConfig::from_genesis_json(&stored_bytes).unwrap(), expected);
         assert_eq!(load_or_create_chain_config(&store, None).unwrap(), expected);
+    }
+
+    #[test]
+    fn normalize_genesis_json_rejects_missing_non_object_or_duplicate_config() {
+        for invalid in [
+            r#"{}"#,
+            r#"{"alloc": {}}"#,
+            r#"{"config": null}"#,
+            r#"{"config": []}"#,
+            r#"{"config": 42}"#,
+            r#"{"config": "bad"}"#,
+            r#"{"config": {}, "config": {}}"#,
+            r#"[]"#,
+            r#"{"config": {}, "alloc": [invalid}"#,
+        ] {
+            assert!(
+                normalize_genesis_json(invalid.as_bytes()).is_err(),
+                "expected normalize_genesis_json to reject: {invalid}",
+            );
+        }
     }
 }

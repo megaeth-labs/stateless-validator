@@ -5419,6 +5419,7 @@ dependencies = [
  "redb",
  "revm",
  "salt",
+ "serde",
  "serde_json",
  "stateless-common",
  "stateless-core",
