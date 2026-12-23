@@ -89,10 +89,13 @@ pub struct RpcClientConfig {
     /// Hard cap on a single provider attempt. Applied even when no overall deadline is set,
     /// so a provider that accepts TCP but never replies cannot wedge the retry loop —
     /// timing out the attempt rotates `round_robin_with_backoff` to the next provider.
-    /// With `deadline = Some(d)`, data calls run under `AttemptCap::ReserveHalf` (halving the
-    /// remaining budget while untried providers remain in the round, capped at
-    /// `per_attempt_timeout`, and giving the round's last or sole provider
-    /// `min(per_attempt_timeout, remaining)`).
+    /// With `deadline = Some(d)`, nullable/unmined data probes (`find_header_with_deadline`,
+    /// `get_transaction_by_hash_with_deadline`) run under `AttemptCap::ReserveHalf` (halving the
+    /// remaining budget while untried providers remain or after a healthy provider already settled
+    /// `Ok(None)`, capped at `per_attempt_timeout`), while non-probe data fetches (`get_block`,
+    /// `get_header`, `get_code`, `get_latest_block_number`) retain `AttemptCap::Fixed` so honest
+    /// slow transfers (such as large full-block fetches taking more than half the remaining
+    /// budget) are not prematurely cut and duplicated across providers.
     pub per_attempt_timeout: Duration,
     /// Witness-specific override of [`Self::per_attempt_timeout`], applied only when the
     /// logical call carries a deadline. `None` inherits `per_attempt_timeout`.
@@ -495,21 +498,21 @@ impl RpcClient {
             .await
     }
 
-    /// Data-path funnel into [`round_robin_probe`] — every data method's provider rotation,
-    /// concurrency, and attempt-cap policy is assembled here and nowhere else. The witness path
-    /// has its own funnel in [`Self::witness_round_robin`].
+    /// Nullable/unmined data-probe funnel into [`round_robin_probe`], used by
+    /// [`Self::find_header_with_deadline`] and [`Self::get_transaction_by_hash_with_deadline`].
     ///
     /// Runs under [`AttemptCap::ReserveHalf`] with `ceiling = per_attempt_timeout`: when
     /// `deadline = Some(_)` and `per_attempt_timeout` exceeds the caller's deadline (e.g. default
     /// 20s vs `debug-trace-server`'s 13s `block_fetch_timeout`), a TCP-stalled provider cannot
-    /// swallow the entire budget while untried providers remain in the round. When
-    /// `deadline = None`, or on the last/sole provider in a round, `ReserveHalf` hands the full
-    /// remaining budget (under `per_attempt_timeout`) to that attempt.
+    /// swallow the entire budget while untried providers remain or hold the client for the full
+    /// deadline on a speculative last-slot probe after a healthy provider already answered
+    /// `null`/unmined. Non-probe data fetches (`get_block`, `get_header`, `get_code`,
+    /// `get_latest_block_number`) use [`Self::call_with_finish`] under [`AttemptCap::Fixed`]
+    /// instead so honest slow transfers are not prematurely cut at `remaining / 2`.
     async fn call_data_probe<W: Send + 'static, T: Send + 'static, FFin>(
         &self,
         method: RpcMethod,
         deadline: Option<Instant>,
-        best_effort: bool,
         f: impl Fn(RootProvider<Optimism>) -> BoxFuture<Result<W>>,
         finish: impl Fn(W) -> FFin,
     ) -> std::result::Result<Option<T>, RpcDeadlineExceeded>
@@ -526,18 +529,20 @@ impl RpcClient {
             method,
             self.config.metrics.as_ref(),
             deadline,
-            best_effort,
-            |provider, _provider_label| f(provider.clone()),
+            false,
+            |provider, _provider_label| f(provider),
             |v, _provider_label| finish(v),
         )
         .await
     }
 
-    /// [`Self::call_with_deadline_at`] with the retry loop's *finalize* step exposed: `f` runs
-    /// under the per-attempt window, `finish` after it, bounded by the deadline alone. Post-
-    /// transport CPU work belongs in `finish` so it neither burns the rotation reserve nor
-    /// reads as a provider stall, while a failure there still counts as that provider's error
-    /// and rotates.
+    /// Non-probe data-path funnel into [`round_robin_with_backoff`] with the retry loop's
+    /// *finalize* step exposed: `f` runs under [`AttemptCap::Fixed`] (`per_attempt_timeout`,
+    /// clamped to `deadline`), `finish` after it, bounded by the deadline alone. Post-transport
+    /// CPU work belongs in `finish` so it never reads as a provider stall, while a failure there
+    /// still counts as that provider's error and rotates. Keeping `AttemptCap::Fixed` here ensures
+    /// honest slow transfers (such as large full-block fetches exceeding `remaining / 2` on an
+    /// `N >= 2` pool) finish on the first endpoint instead of being prematurely cut and duplicated.
     async fn call_with_finish<W: Send + 'static, T: Send + 'static>(
         &self,
         method: RpcMethod,
@@ -546,12 +551,21 @@ impl RpcClient {
         f: impl Fn(RootProvider<Optimism>) -> BoxFuture<Result<W>>,
         finish: impl Fn(W) -> BoxFuture<Result<T>>,
     ) -> std::result::Result<T, RpcDeadlineExceeded> {
-        self.call_data_probe(method, deadline, best_effort, f, |v| {
-            let fut = finish(v);
-            async move { fut.await.map(Some) }
-        })
+        round_robin_with_backoff(
+            &self.data_providers,
+            &self.data_provider_labels,
+            &self.data_concurrency,
+            &self.config.rpc_retry,
+            AttemptCap::Fixed(self.config.per_attempt_timeout),
+            self.next_data_rr_start(),
+            method,
+            self.config.metrics.as_ref(),
+            deadline,
+            best_effort,
+            |provider, _provider_label| f(provider),
+            |v, _provider_label| finish(v),
+        )
         .await
-        .map(|opt| opt.expect("call_with_finish always wraps values in Some"))
     }
 
     /// Gets contract bytecode for a code hash. Retries forever.
@@ -781,7 +795,6 @@ impl RpcClient {
         self.call_data_probe(
             RpcMethod::EthGetHeader,
             deadline,
-            false,
             move |provider| {
                 Box::pin(async move {
                     do_find_header(&provider, block_id, verify_hash).await.map_err(|e| {
@@ -1172,7 +1185,6 @@ impl RpcClient {
             .call_data_probe(
                 RpcMethod::EthGetTransactionByHash,
                 deadline,
-                false,
                 move |provider| {
                     Box::pin(async move {
                         provider.get_transaction_by_hash(tx_hash).await.map_err(|e| {

@@ -612,28 +612,33 @@ impl DataProvider {
         block_num: u64,
         deadline: Instant,
     ) -> DataProviderResult<B256> {
-        self.resolve_canonical_hash_inner(block_num, deadline, true).await
+        let hash = self
+            .resolve_canonical_hash_inner(block_num, deadline, CanonicalHashLookup::ByNumber)
+            .await?;
+        Ok(hash.expect("ByNumber lookup uses get_header_with_deadline and never returns None"))
     }
 
     /// Shared implementation of [`Self::resolve_canonical_hash`] and
     /// [`Self::verify_canonical_hash`].
     ///
-    /// When `trust_shallow_db` is `true` (by-number lookups), the local `CANONICAL_CHAIN`
-    /// window is consulted at any height. When `false` (EIP-1898 `requireCanonical: true`
-    /// verification), local DB rows are trusted only when strictly deeper than
-    /// [`CANONICAL_MEMO_MIN_DEPTH`] below `db_tip` itself — never anchored on `tip_hint`,
-    /// because an upstream tip advancing past a stalled sync window does not make stale local
-    /// DB rows final. Near-tip heights skip `ServerDB` and verify against the depth-final
-    /// `canonical_hash_memo` or upstream `eth_getHeaderByNumber`, avoiding local/upstream
-    /// split-brain during reorg windows.
+    /// - [`CanonicalHashLookup::ByNumber`]: consults the local `CANONICAL_CHAIN` window at any
+    ///   height and retries upstream `null` responses up to `deadline` via
+    ///   `get_header_with_deadline`.
+    /// - [`CanonicalHashLookup::VerifyExplicitHash`] (EIP-1898 `requireCanonical: true`): trusts
+    ///   local DB rows only strictly deeper than [`CANONICAL_MEMO_MIN_DEPTH`] below `db_tip` itself
+    ///   — never anchored on `tip_hint`, because an upstream tip advancing past a stalled sync
+    ///   window does not make stale local DB rows final — and probes upstream via
+    ///   `find_header_with_deadline` so an above-head orphan hash fast-fails as `Ok(None)`
+    ///   (`NonCanonicalBlock`) instead of spinning to `deadline` (`Timeout`), while still probing
+    ///   every configured data provider on `null` for fresh-tip replication lag.
     async fn resolve_canonical_hash_inner(
         &self,
         block_num: u64,
         deadline: Instant,
-        trust_shallow_db: bool,
-    ) -> DataProviderResult<B256> {
+        mode: CanonicalHashLookup,
+    ) -> DataProviderResult<Option<B256>> {
         if let Some(db) = &self.db &&
-            (trust_shallow_db ||
+            (matches!(mode, CanonicalHashLookup::ByNumber) ||
                 db_tip_height(Some(db.as_ref())).is_some_and(|tip| {
                     block_num < tip.saturating_sub(CANONICAL_MEMO_MIN_DEPTH)
                 }))
@@ -641,7 +646,7 @@ impl DataProvider {
             match db.get_block_hash(block_num) {
                 Ok(Some(hash)) => {
                     record_canonical_hash_resolution("db", "ok");
-                    return Ok(hash);
+                    return Ok(Some(hash));
                 }
                 Ok(None) => record_canonical_hash_resolution("db", "miss"),
                 Err(e) => {
@@ -656,26 +661,44 @@ impl DataProvider {
         }
         if let Some(hash) = self.canonical_hash_memo.get(&block_num) {
             record_canonical_hash_resolution("memo", "ok");
-            return Ok(hash);
+            return Ok(Some(hash));
         }
         record_canonical_hash_resolution("memo", "miss");
 
-        let header = match self
-            .rpc_client
-            .get_header_with_deadline(
-                BlockId::Number(BlockNumberOrTag::Number(block_num)),
-                true,
-                Some(deadline),
-            )
-            .await
-        {
-            Ok(header) => {
-                record_canonical_hash_resolution("upstream", "ok");
-                header
+        let block_id = BlockId::Number(BlockNumberOrTag::Number(block_num));
+        let header = match mode {
+            CanonicalHashLookup::ByNumber => {
+                match self.rpc_client.get_header_with_deadline(block_id, true, Some(deadline)).await
+                {
+                    Ok(header) => {
+                        record_canonical_hash_resolution("upstream", "ok");
+                        header
+                    }
+                    Err(e) => {
+                        record_canonical_hash_resolution("upstream", "error");
+                        return Err(e.into());
+                    }
+                }
             }
-            Err(e) => {
-                record_canonical_hash_resolution("upstream", "error");
-                return Err(e.into());
+            CanonicalHashLookup::VerifyExplicitHash => {
+                match self
+                    .rpc_client
+                    .find_header_with_deadline(block_id, true, Some(deadline))
+                    .await
+                {
+                    Ok(Some(header)) => {
+                        record_canonical_hash_resolution("upstream", "ok");
+                        header
+                    }
+                    Ok(None) => {
+                        record_canonical_hash_resolution("upstream", "miss");
+                        return Ok(None);
+                    }
+                    Err(e) => {
+                        record_canonical_hash_resolution("upstream", "error");
+                        return Err(e.into());
+                    }
+                }
             }
         };
 
@@ -700,7 +723,7 @@ impl DataProvider {
         if gate(self.tip_hint.load(Ordering::Relaxed)) {
             self.canonical_hash_memo.insert(block_num, header.hash);
         }
-        Ok(header.hash)
+        Ok(Some(header.hash))
     }
 
     /// Resolves `block_hash` to its block number via RAM `BlockDataCache`, the bounded
@@ -780,8 +803,14 @@ impl DataProvider {
         deadline: Instant,
     ) -> DataProviderResult<u64> {
         let block_num = self.resolve_block_number_by_hash(block_hash, deadline).await?;
-        let canonical = self.resolve_canonical_hash_inner(block_num, deadline, false).await?;
-        if canonical != block_hash {
+        let canonical = self
+            .resolve_canonical_hash_inner(
+                block_num,
+                deadline,
+                CanonicalHashLookup::VerifyExplicitHash,
+            )
+            .await?;
+        if canonical != Some(block_hash) {
             return Err(DataProviderError::NonCanonicalBlock {
                 block_hash,
                 block_number: block_num,
@@ -1189,6 +1218,17 @@ fn shared_to_result<T>(r: std::result::Result<T, Arc<DataProviderError>>) -> Dat
         }
         DataProviderError::Internal(e) => DataProviderError::Internal(Arc::clone(e)),
     })
+}
+
+/// Lookup flavor for [`DataProvider::resolve_canonical_hash_inner`].
+#[derive(Clone, Copy)]
+enum CanonicalHashLookup {
+    /// By-number request: trusts shallow local DB rows and retries upstream `null` to deadline.
+    ByNumber,
+    /// Explicit-hash canonicality check (`requireCanonical: true`): trusts only deep-finalized
+    /// DB rows and probes upstream with `find_header_with_deadline` so above-head orphans
+    /// fast-fail as `NonCanonicalBlock`.
+    VerifyExplicitHash,
 }
 
 /// Free function version of the fetch pipeline so it can be `.shared()` without borrowing `self`.

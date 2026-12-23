@@ -120,14 +120,17 @@ pub(super) enum AttemptCap {
     /// a stalled provider, and near the deadline an attempt may use everything left.
     Fixed(Duration),
     /// Deadline-bound attempts get `min(ceiling, remaining / 2)`, recomputed when the
-    /// attempt starts — after any permit wait — but only while the round still has an
-    /// untried provider to rotate to: the reserve exists to buy exactly that rotation.
-    /// The round's last hop, and every hop of a single-provider chain, takes the
-    /// remainder whole under the ceiling instead — there is nothing left to reserve for,
-    /// and condemning a slow-but-honest transfer would buy nothing. The halving also
-    /// yields once half the remainder drops below [`MIN_RESERVE_HALF_ATTEMPT`] (a window
-    /// that small buys no useful follow-up hop). Without a deadline the ceiling alone
-    /// applies.
+    /// attempt starts — after any permit wait — while the round either still has an untried
+    /// provider to rotate to (`remaining_in_round > 0`) or already has a healthy `Ok(None)`
+    /// settlement (`unresolved < n`). The first clause buys rotation budget for untried
+    /// providers; the second bounds a speculative last-slot probe so a TCP-stalled backup
+    /// cannot hold the client, semaphore permit, and admission slot for the full remaining
+    /// deadline once a healthy provider already answered `null`/unmined. When neither holds
+    /// (the last hop of an all-failing or non-probe round, and every hop of a single-provider
+    /// chain), the attempt takes the remainder whole under the ceiling so a slow-but-honest
+    /// transfer is never prematurely cut. The halving also yields once half the remainder
+    /// drops below [`MIN_RESERVE_HALF_ATTEMPT`] (a window that small buys no useful follow-up
+    /// hop). Without a deadline the ceiling alone applies.
     ReserveHalf { ceiling: Duration },
 }
 
@@ -139,8 +142,8 @@ const MIN_RESERVE_HALF_ATTEMPT: Duration = Duration::from_millis(25);
 /// Runs a round-robin RPC call with round-level exponential backoff and an optional deadline.
 ///
 /// Non-nullable wrapper around [`round_robin_probe`] for callers where every `Ok` ends the call
-/// (used by `RpcClient::witness_round_robin` and unit tests; data methods funnel through
-/// `RpcClient::call_data_probe`).
+/// (used by `RpcClient::witness_round_robin`, `RpcClient::call_with_finish`, and unit tests;
+/// nullable/unmined probes funnel through `RpcClient::call_data_probe`).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn round_robin_with_backoff<N, W, T>(
     providers: &[RootProvider<N>],
@@ -194,9 +197,10 @@ where
 ///   returns `Ok(None)` without sleeping.
 /// - Transient errors and per-attempt timeouts rotate immediately to the remaining providers in the
 ///   round. If the round finishes with at least one healthy provider having settled `Ok(None)`
-///   (`unresolved < n`), the call settles cleanly to `Ok(None)` rather than retrying failing
-///   backups across unbounded or full-deadline rounds (which would turn N-endpoint HA into an
-///   N-of-N SPOF).
+///   (`unresolved < n`), the call settles cleanly to `Ok(None)` — even if the final slot's attempt
+///   was clamped by `deadline` (`DeadlineClamped` with `remaining_in_round == 0 && unresolved < n`)
+///   — rather than failing with [`RpcDeadlineExceeded`] or retrying failing backups across
+///   unbounded or full-deadline rounds (which would turn N-endpoint HA into an N-of-N SPOF).
 /// - Only when **every** provider fails in a round (`unresolved == n`, zero healthy providers
 ///   answered `Ok(None)`) does the loop sleep for round-level exponential backoff (capped at
 ///   `policy.max`, with jitter up to 50%) and start another round up to `deadline`.
@@ -354,22 +358,18 @@ where
                 (Some(d), AttemptCap::ReserveHalf { ceiling }) => {
                     let remaining = d.saturating_duration_since(Instant::now());
                     let half = remaining / 2;
-                    // Halve only while this round still has an untried provider — the
-                    // reserve exists to buy exactly that rotation, and only while the
-                    // reserved window stays useful (>= MIN_RESERVE_HALF_ATTEMPT). The
-                    // round's last hop — and every hop of a single-provider chain — takes
-                    // the remainder whole instead: there is no rotation left to reserve
-                    // for, and condemning a slow-but-honest transfer would buy nothing.
-                    // The ceiling still bounds every window, which is what cuts the
-                    // incident-shaped stall on a full stage and keeps a retry round
-                    // reachable there.
-                    let has_untried_provider = remaining_in_round > 0;
-                    if has_untried_provider && half >= MIN_RESERVE_HALF_ATTEMPT {
-                        half
-                    } else {
-                        remaining
-                    }
-                    .min(*ceiling)
+                    // Halve while this round still has an untried provider — reserving budget
+                    // for rotation — or while a healthy provider has already settled `Ok(None)`
+                    // (`unresolved < n`), so a TCP-stalled last-slot backup on a speculative
+                    // fresh-tip probe cannot hold the client, semaphore permit, and admission
+                    // slot for the entire remaining deadline. The halving yields once half the
+                    // remainder drops below `MIN_RESERVE_HALF_ATTEMPT`. When neither holds (the
+                    // last hop of an all-failing or non-probe round, and every hop of a
+                    // single-provider chain), take the remainder whole under the ceiling so a
+                    // slow-but-honest transfer is never prematurely cut.
+                    let should_halve = remaining_in_round > 0 || unresolved < n;
+                    if should_halve && half >= MIN_RESERVE_HALF_ATTEMPT { half } else { remaining }
+                        .min(*ceiling)
                 }
             };
             // Classify the attempt into a value or a (typed error, reason) pair, so the failure
@@ -475,7 +475,16 @@ where
                 m.on_rpc_attempt(method, provider_label, outcome, attempt_elapsed.as_secs_f64());
             }
 
-            if outcome == RpcAttemptOutcome::DeadlineClamped {
+            // Abort on `DeadlineClamped` whenever untried providers still remain in this round
+            // (`remaining_in_round > 0` — settling `Ok(None)` without contacting them could hide
+            // a synced replica) or zero healthy providers settled `Ok(None)` (`unresolved == n`).
+            // Once every provider in the round has been contacted (`remaining_in_round == 0`) and
+            // at least one healthy provider already settled `Ok(None)` (`unresolved < n`), fall
+            // through to the end-of-round `Ok(None)` settlement instead of reporting a deadline
+            // failure.
+            if outcome == RpcAttemptOutcome::DeadlineClamped &&
+                (remaining_in_round > 0 || unresolved == n)
+            {
                 return Err(record_deadline(
                     GiveUpPhase::AttemptClamped {
                         provider: provider_label,

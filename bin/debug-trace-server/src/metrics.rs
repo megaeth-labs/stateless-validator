@@ -623,7 +623,8 @@ const CANONICAL_HASH_RESOLUTION_TOTAL: &str = "debug_trace_canonical_hash_resolu
 
 /// Records one canonical-hash resolution attempt against `source` (`"db"` | `"memo"` |
 /// `"upstream"`) with `outcome` (`"ok"` | `"miss"` | `"error"`; the in-memory memo cannot
-/// error, and upstream has no miss — a missing block is an error from the retry loop).
+/// error, while `"upstream"` records `"miss"` when `verify_canonical_hash` probes an
+/// above-head height and every healthy provider answers `null`).
 /// `source = "tip_seed"` (`"ok"` | `"error"`) counts the throttled `eth_blockNumber`
 /// fetches that teach the memo's depth gate the tip when no other tip source exists.
 /// `source = "tag"` (`"ok"` | `"error"`) counts `latest`/`pending`/`finalized`/`safe` resolutions,
@@ -1083,6 +1084,7 @@ fn pre_register_all_metrics() {
         ("memo", "ok"),
         ("memo", "miss"),
         ("upstream", "ok"),
+        ("upstream", "miss"),
         ("upstream", "error"),
         ("tip_seed", "ok"),
         ("tip_seed", "error"),
