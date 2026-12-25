@@ -22,20 +22,20 @@ fn builtin(tracer: GethDebugBuiltInTracerType) -> GethDebugTracingOptions {
 
 /// The captured block together with the position of its keyless deployment.
 struct Fixture {
-    chain_spec: ChainSpec,
+    chain_config: ChainConfig,
     data: BlockData,
     tx_index: usize,
 }
 
 impl Fixture {
     fn load() -> Self {
-        let (chain_spec, data, tx_index) = keyless_fixture();
-        Self { chain_spec, data, tx_index }
+        let (chain_config, data, tx_index) = keyless_fixture();
+        Self { chain_config, data, tx_index }
     }
 
     fn of_deployments(copies: u8) -> Self {
-        let (chain_spec, data) = keyless_deployments(copies);
-        Self { chain_spec, data, tx_index: 0 }
+        let (chain_config, data) = keyless_deployments(copies);
+        Self { chain_config, data, tx_index: 0 }
     }
 
     fn tx_hash(&self, index: usize) -> B256 {
@@ -51,7 +51,7 @@ impl Fixture {
         limits: TraceLimits,
     ) -> Result<GethTrace, TraceError> {
         trace_transaction(
-            &self.chain_spec,
+            &self.chain_config,
             &self.data.block,
             index,
             self.tx_hash(index),
@@ -72,7 +72,7 @@ impl Fixture {
 
     fn trace_block(&self, opts: GethDebugTracingOptions) -> Vec<GethTrace> {
         trace_block(
-            &self.chain_spec,
+            &self.chain_config,
             &self.data.block,
             &self.data.witness,
             &self.data.contracts,
@@ -165,10 +165,10 @@ fn struct_logger_renders_the_constructor_steps() {
 
 #[test]
 fn parity_traces_localize_the_constructor() {
-    let Fixture { chain_spec, data, tx_index } = &Fixture::load();
+    let Fixture { chain_config, data, tx_index } = &Fixture::load();
 
     let tx_traces = parity_trace_transaction(
-        chain_spec,
+        chain_config,
         &data.block,
         *tx_index,
         data.block.transactions.as_transactions().unwrap()[*tx_index].inner.tx_hash(),
@@ -177,12 +177,17 @@ fn parity_traces_localize_the_constructor() {
         default_ctx(),
     )
     .expect("transaction traces");
-    let from_block: Vec<_> =
-        parity_trace_block(chain_spec, &data.block, &data.witness, &data.contracts, default_ctx())
-            .expect("block traces")
-            .into_iter()
-            .filter(|trace| trace.transaction_position == Some(*tx_index as u64))
-            .collect();
+    let from_block: Vec<_> = parity_trace_block(
+        chain_config,
+        &data.block,
+        &data.witness,
+        &data.contracts,
+        default_ctx(),
+    )
+    .expect("block traces")
+    .into_iter()
+    .filter(|trace| trace.transaction_position == Some(*tx_index as u64))
+    .collect();
 
     assert_localized_constructor(&tx_traces);
     assert_eq!(tx_traces, from_block);
@@ -257,17 +262,19 @@ fn retried_deployment_shows_no_constructor_of_the_first() {
 /// ends in the same result, state, and resource usage, and every tracer renders the same trace.
 #[test]
 fn recording_the_sandbox_only_adds_its_frames() {
-    let Fixture { chain_spec, data, tx_index } = &Fixture::load();
-    let env = TracingEnv::new(chain_spec, &data.block, &data.witness, &data.contracts)
-        .expect("tracing environment");
-    let cache_db = CacheDB::new(&env.db);
-    let target = &env.transactions[*tx_index];
+    let Fixture { chain_config, data, tx_index } = &Fixture::load();
     let run = |tracer: &TracerKind, hooked: bool| {
+        let (env, db) = TracingEnv::new(chain_config, &data.block, &data.witness, &data.contracts)
+            .expect("tracing environment");
+        let transactions = env.transactions;
+        let cache_db = CacheDB::new(&db);
+        let target = &transactions[*tx_index];
         let mut state = State::builder().with_database_ref(&cache_db).build();
         let budget = tracer.struct_log_options();
         let guard = GuardInspector::new(tracer.create_inspector(), default_ctx(), budget, false);
-        let mut executor = guard.start_executor(&env.exec, &mut state).expect("executor");
-        replay_preceding_txs(&mut executor, &env, *tx_index).expect("preceding transactions");
+        let mut executor = env.start_executor(&mut state, guard).expect("executor");
+        replay_preceding_txs(&mut executor, transactions, *tx_index)
+            .expect("preceding transactions");
         if !hooked {
             executor.clear_keyless_sandbox_hook();
         }
@@ -332,7 +339,7 @@ fn recording_the_sandbox_only_adds_its_frames() {
 #[test]
 fn constructor_exceeding_the_limits_aborts_the_trace() {
     let fixture = Fixture::of_deployments(1);
-    let Fixture { chain_spec, data, .. } = &fixture;
+    let Fixture { chain_config, data, .. } = &fixture;
 
     let one_frame = TraceLimits { max_call_frames: 1, ..Default::default() };
     let two_frames = TraceLimits { max_call_frames: 2, ..Default::default() };
@@ -354,7 +361,7 @@ fn constructor_exceeding_the_limits_aborts_the_trace() {
     ];
     let block = |opts: &GethDebugTracingOptions, limits| {
         let ctx = TraceExecutionContext::new(limits);
-        trace_block(chain_spec, &data.block, &data.witness, &data.contracts, opts.clone(), ctx)
+        trace_block(chain_config, &data.block, &data.witness, &data.contracts, opts.clone(), ctx)
             .map(drop)
     };
     let assert_aborted = |res: Result<(), TraceError>, want: &TraceAbort, label: &str| match res {
@@ -373,7 +380,7 @@ fn constructor_exceeding_the_limits_aborts_the_trace() {
         let ctx = TraceExecutionContext::new(limits);
         let hash = fixture.tx_hash(0);
         parity_trace_transaction(
-            chain_spec,
+            chain_config,
             &data.block,
             0,
             hash,
@@ -385,7 +392,7 @@ fn constructor_exceeding_the_limits_aborts_the_trace() {
     };
     let parity_block = |limits| {
         let ctx = TraceExecutionContext::new(limits);
-        parity_trace_block(chain_spec, &data.block, &data.witness, &data.contracts, ctx).map(drop)
+        parity_trace_block(chain_config, &data.block, &data.witness, &data.contracts, ctx).map(drop)
     };
     assert_aborted(parity_tx(one_frame), &over_frames, "parity transaction");
     assert_aborted(parity_block(one_frame), &over_frames, "parity block");

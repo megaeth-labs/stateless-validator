@@ -8,9 +8,8 @@
 //! block the archive must hold, so a repack cannot drop or swap a block unnoticed.
 //!
 //! `stateless-test-utils` intentionally does NOT depend on `stateless-core` to avoid
-//! circular dev-dependencies. Callers that need `MptWitness` or `ChainSpec` can use the
-//! generic [`TestFixtures::mpt_witness`] decoder and
-//! `ChainSpec::from_genesis(fixtures.load_genesis().unwrap())`.
+//! circular dev-dependencies. Callers that need `MptWitness` or `ChainConfig` can use the
+//! generic [`TestFixtures::mpt_witness`] decoder and [`TestFixtures::load_chain_config`].
 
 use std::{
     collections::BTreeMap,
@@ -20,10 +19,10 @@ use std::{
     sync::LazyLock,
 };
 
-use alloy_genesis::Genesis;
 use alloy_primitives::{B256, BlockHash, BlockNumber, map::HashMap};
 use alloy_rpc_types_eth::Block;
 use eyre::{Context, Result};
+use mega_executor::ChainConfig;
 use op_alloy_rpc_types::Transaction;
 use revm::state::Bytecode;
 use salt::SaltWitness;
@@ -43,7 +42,7 @@ pub struct WitnessFileContent {
 /// `blocks/*.json` (keyed by each header's number and hash),
 /// `stateless/witness/<number>.<hash>.{salt,mpt}` (bincode-legacy). `data_dir` is the unpacked
 /// `test_data/<set>/`, holding the set's `manifest.txt` and the `genesis.json` that tests read by
-/// path (see [`Self::load_genesis`]).
+/// path (see [`Self::load_chain_config`]).
 ///
 /// `mpt_witness_bytes` stores raw bincode-legacy bytes; decode via [`Self::mpt_witness`]
 /// in crates that depend on `stateless-core`.
@@ -172,8 +171,12 @@ impl TestFixtures {
         (self.salt_witnesses[&hash].clone(), self.mpt_witness(&hash))
     }
 
-    pub fn load_genesis(&self) -> Result<Genesis> {
-        load_json(self.data_dir.join("genesis.json"))
+    /// Parses this fixture set's `genesis.json` into a validated [`ChainConfig`].
+    pub fn load_chain_config(&self) -> Result<ChainConfig> {
+        let path = self.data_dir.join("genesis.json");
+        let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        ChainConfig::from_genesis_json(&bytes)
+            .with_context(|| format!("parse genesis {}", path.display()))
     }
 
     pub fn min_block(&self) -> (u64, BlockHash) {

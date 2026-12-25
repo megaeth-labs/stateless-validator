@@ -4,7 +4,7 @@
 //!
 //! It does not verify the witness or state roots (the production validator does); it only
 //! compares `gas_used` / `receipts_root` / `logs_bloom` with the header, which catches
-//! chain-spec drift before it can poison the coverage store.
+//! chain-config drift before it can poison the coverage store.
 
 use std::{
     fs::File,
@@ -21,8 +21,8 @@ use mega_evm::{MegaPrecompiles, MegaSpecId};
 use op_alloy_rpc_types::Transaction as OpTransaction;
 use revm::{context_interface::cfg::GasParams, primitives::hardfork::SpecId, state::Bytecode};
 use stateless_core::{
-    LightWitness, LightWitnessExecutor, ValidationError, WitnessDatabase, WitnessExternalEnv,
-    chain_spec::ChainSpec, executor::BlockExecutionOutput, replay_block,
+    ChainConfig, LightWitness, LightWitnessExecutor, ValidationError, WitnessDatabase,
+    WitnessExternalEnv, executor::BlockExecutionOutput, load_chain_config_from_file, replay_block,
 };
 
 use crate::{
@@ -33,7 +33,7 @@ use crate::{
 
 #[derive(Args, Debug, Clone)]
 pub struct WorkerArgs {
-    /// Genesis JSON path used to reconstruct the ChainSpec.
+    /// Genesis JSON path used to reconstruct the [`ChainConfig`].
     #[clap(long)]
     pub genesis_file: String,
     /// The run's data directory: contract codes in, per-block profiles out.
@@ -44,22 +44,10 @@ pub struct WorkerArgs {
     pub llvm: LlvmArgs,
 }
 
-/// Loads the chain spec a worker replays under. The dispatcher calls it up front too: a worker
-/// that cannot start looks like one that crashed mid-block, and blocks are retried forever, so a
-/// bad `--genesis-file` must fail the run rather than wedge it in a respawn loop.
-pub fn load_chain_spec(genesis_file: &str) -> Result<ChainSpec> {
-    let genesis = serde_json::from_str::<alloy_genesis::Genesis>(
-        &std::fs::read_to_string(genesis_file)
-            .wrap_err_with(|| format!("read genesis {genesis_file}"))?,
-    )
-    .wrap_err_with(|| format!("parse genesis {genesis_file}"))?;
-    Ok(ChainSpec::from_genesis(genesis))
-}
-
 /// Entry point of the worker subprocess. Loops until stdin closes.
 pub fn run(args: WorkerArgs) -> Result<()> {
     let mut protocol = protocol_channel()?;
-    let chain_spec = load_chain_spec(&args.genesis_file)?;
+    let chain_config = load_chain_config_from_file(&args.genesis_file)?;
     let dirs = DataDir::new(&args.data_dir);
     let llvm = args.llvm.resolve()?;
     // llvm-cov reads the coverage map from the binary that wrote the profile: this one.
@@ -74,7 +62,7 @@ pub fn run(args: WorkerArgs) -> Result<()> {
         }
         let req: WorkerRequest = serde_json::from_str(&line)
             .map_err(|e| eyre::eyre!("bad worker request {line:?}: {e}"))?;
-        let resp = process_block(&dirs, &llvm, &exe, &chain_spec, &req)
+        let resp = process_block(&dirs, &llvm, &exe, &chain_config, &req)
             .unwrap_or_else(|e| error_response(req.block, format!("{e:#}")));
         let mut frame = serde_json::to_vec(&resp)?;
         frame.push(b'\n');
@@ -124,20 +112,21 @@ struct Captured {
 /// one replay. The worker's one capture sequence, shared with the warm-up guard so that the
 /// guard tests what a worker does.
 fn replay_captured(
-    chain_spec: &ChainSpec,
+    chain_config: &ChainConfig,
     block: &Block<OpTransaction>,
     light_witness: LightWitness,
     contracts: &HashMap<B256, Bytecode>,
     profraw: &Path,
 ) -> Result<Captured> {
     let header = &block.header.inner;
-    let ext_env = WitnessExternalEnv::from_light_witness(&light_witness, header.number)
-        .map_err(|e| eyre::eyre!("env oracle construction: {e}"))?;
+    let ext_envs = WitnessExternalEnv::from_light_witness(&light_witness)
+        .map_err(|e| eyre::eyre!("env oracle construction: {e}"))?
+        .into_external_envs();
     let executor = LightWitnessExecutor::from(light_witness);
     let db = WitnessDatabase { header, witness: &executor, contracts };
     crate::profile_rt::reset_counters();
     let start = Instant::now();
-    let result = replay_block(chain_spec, block, &db, ext_env);
+    let result = replay_block(chain_config, block, &db, ext_envs);
     let replay_ms = start.elapsed().as_millis() as u64;
     crate::profile_rt::write_profraw(profraw)?;
     // The post-state is dropped only now, outside both the timing and the profile.
@@ -152,7 +141,7 @@ fn process_block(
     dirs: &DataDir,
     llvm: &Llvm,
     exe: &Path,
-    chain_spec: &ChainSpec,
+    chain_config: &ChainConfig,
     req: &WorkerRequest,
 ) -> Result<WorkerResponse> {
     let start = Instant::now();
@@ -163,7 +152,7 @@ fn process_block(
     let contracts = dirs.load_contracts(&code_hashes)?;
     let profraw = dirs.block_profraw(req.block);
     let Captured { output, replay_ms } =
-        replay_captured(chain_spec, &block, light_witness, &contracts, &profraw)?;
+        replay_captured(chain_config, &block, light_witness, &contracts, &profraw)?;
 
     let output = match output {
         Ok(output) => output,
@@ -242,7 +231,7 @@ mod tests {
 
         let _measured = MEASURED.lock().unwrap_or_else(|e| e.into_inner());
         let fixtures = TestFixtures::mainnet_shared();
-        let chain_spec = ChainSpec::from_genesis(fixtures.load_genesis().unwrap());
+        let chain_config = fixtures.load_chain_config().unwrap();
         let llvm = LlvmArgs { source_dirs: Vec::new(), llvm_profdata: None, llvm_cov: None }
             .resolve()
             .unwrap();
@@ -255,7 +244,8 @@ mod tests {
             let light = LightWitness::from(&fixtures.salt_witnesses[hash]);
             let block = &fixtures.blocks[hash];
             let captured =
-                replay_captured(&chain_spec, block, light, &fixtures.contracts, &profraw).unwrap();
+                replay_captured(&chain_config, block, light, &fixtures.contracts, &profraw)
+                    .unwrap();
             captured.output.unwrap();
             let profdata = dir.path().join(format!("{round}.profdata"));
             llvm.extract_covered_items(&exe, &profraw, &profdata).unwrap()

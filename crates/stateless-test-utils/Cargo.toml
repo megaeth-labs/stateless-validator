@@ -11,11 +11,11 @@ exclude.workspace = true
 [dependencies]
 # alloy
 alloy-consensus.workspace = true
-alloy-genesis.workspace = true
 alloy-primitives.workspace = true
 alloy-rpc-types-eth.workspace = true
 
 # mega
+mega-executor = { workspace = true, default-features = false, features = ["genesis", "std"] }
 salt.workspace = true
 
 # op

@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use eyre::Result;
 use stateless_common::{BlockRef, RpcClient};
-use stateless_core::{ChainStore, PipelineConfig, chain_spec::ChainSpec, pipeline::run_pipeline};
+use stateless_core::{ChainConfig, ChainStore, PipelineConfig, pipeline::run_pipeline};
 use stateless_db::ContractCache;
 use tokio::{signal, task};
 use tokio_util::sync::CancellationToken;
@@ -36,7 +36,7 @@ pub async fn run_with_signals(
     r2_witness: Option<Arc<R2WitnessClient>>,
     validator_db: Arc<ValidatorDB>,
     contract_cache: Arc<ContractCache>,
-    chain_spec: Arc<ChainSpec>,
+    chain_config: Arc<ChainConfig>,
     pipeline_config: PipelineConfig,
 ) -> Result<()> {
     let report_validation = client.reports_validation();
@@ -56,7 +56,7 @@ pub async fn run_with_signals(
 
     let fetcher = Arc::new(ValidatorFetcher::new(client.clone(), r2_witness));
     let processor =
-        Arc::new(ValidatorProcessor { chain_spec, contract_cache, rpc_client: client.clone() });
+        Arc::new(ValidatorProcessor { chain_config, contract_cache, rpc_client: client.clone() });
     let hooks = Arc::new(ValidatorHooks);
 
     // Cancelled once the pipeline has stopped (and drained), so the reporter's final flush sees

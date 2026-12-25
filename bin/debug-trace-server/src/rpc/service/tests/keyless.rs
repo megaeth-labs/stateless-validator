@@ -8,9 +8,9 @@ use crate::data_provider::test_support::{keyless_deployments, keyless_fixture};
 
 /// Bytes of the keyless fixture's `callTracer` block trace: in full, and without the frames of
 /// the deployment's constructor.
-fn keyless_trace_sizes(spec: &ChainSpec, data: &BlockData, tx_index: usize) -> (usize, usize) {
+fn keyless_trace_sizes(config: &ChainConfig, data: &BlockData, tx_index: usize) -> (usize, usize) {
     let mut traces = crate::tracing_executor::trace_block(
-        spec,
+        config,
         &data.block,
         &data.witness,
         &data.contracts,

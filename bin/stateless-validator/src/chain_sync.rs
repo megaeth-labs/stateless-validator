@@ -21,7 +21,7 @@ use revm::state::Bytecode;
 use salt::SaltWitness;
 use stateless_common::{CodeFetchError, RpcClient};
 use stateless_core::{
-    chain_spec::ChainSpec,
+    ChainConfig,
     db::BlockMeta,
     executor::{BlockInput, VerifiedWitness, validate_block_with_verified_witness},
     pipeline::{BlockFetcher, BlockProcessor, ErrorAction, PipelineHooks, ProcessedBlock},
@@ -285,7 +285,7 @@ pub struct ValidationFailure {
 
 /// Block processor for the validator: validates blocks using EVM execution.
 pub struct ValidatorProcessor {
-    pub chain_spec: Arc<ChainSpec>,
+    pub chain_config: Arc<ChainConfig>,
     pub contract_cache: Arc<ContractCache>,
     pub rpc_client: Arc<RpcClient>,
 }
@@ -410,10 +410,10 @@ impl ValidatorProcessor {
         }
 
         // Replay and validate against the already-verified witness in a blocking thread
-        let chain_spec = self.chain_spec.clone();
+        let chain_config = self.chain_config.clone();
         let validation_result = task::spawn_blocking(move || {
             validate_block_with_verified_witness(
-                &chain_spec,
+                &chain_config,
                 &block,
                 verified,
                 mpt_witness,
@@ -591,7 +591,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let db = Arc::new(crate::ValidatorDB::new(tmp.path().join("validator.redb")).unwrap());
         let processor = ValidatorProcessor {
-            chain_spec: Arc::new(ChainSpec::from_genesis(fx.load_genesis().unwrap())),
+            chain_config: Arc::new(fx.load_chain_config().unwrap()),
             contract_cache: Arc::new(ContractCache::new(db as Arc<dyn ContractStore>)),
             rpc_client: Arc::new(RpcClient::new(&[url.as_str()], &[url.as_str()]).unwrap()),
         };
@@ -765,7 +765,7 @@ mod tests {
         let db = Arc::new(crate::ValidatorDB::new(tmp.path().join("validator.redb")).unwrap());
         let rpc_client = Arc::new(RpcClient::new(&[url.as_str()], &[url.as_str()]).unwrap());
         let processor = ValidatorProcessor {
-            chain_spec: Arc::new(ChainSpec::from_genesis(fx.load_genesis().unwrap())),
+            chain_config: Arc::new(fx.load_chain_config().unwrap()),
             contract_cache: Arc::new(ContractCache::new(db as Arc<dyn ContractStore>)),
             rpc_client: Arc::clone(&rpc_client),
         };
@@ -872,7 +872,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let db = Arc::new(crate::ValidatorDB::new(tmp.path().join("validator.redb")).unwrap());
         let processor = ValidatorProcessor {
-            chain_spec: Arc::new(ChainSpec::from_genesis(fx.load_genesis().unwrap())),
+            chain_config: Arc::new(fx.load_chain_config().unwrap()),
             contract_cache: Arc::new(ContractCache::new(db as Arc<dyn ContractStore>)),
             rpc_client,
         };
