@@ -49,7 +49,6 @@ use std::{
     sync::Arc,
 };
 
-use alloy_genesis::Genesis;
 use alloy_primitives::BlockHash;
 use alloy_rpc_types_eth::BlockId;
 use clap::Parser;
@@ -57,8 +56,8 @@ use eyre::Result;
 use jsonrpsee::server::{Server, ServerConfig, middleware::rpc::RpcServiceBuilder};
 use stateless_common::{R2WitnessTransport, RpcClient, RpcClientConfig};
 use stateless_core::{
-    BisectResolver, ChainStore, ContractStore, DivergenceLookups, PipelineConfig,
-    chain_spec::ChainSpec, db::BlockMeta, pipeline::run_pipeline,
+    BisectResolver, ChainConfig, ChainStore, ContractStore, DivergenceLookups, PipelineConfig,
+    db::BlockMeta, load_chain_config_from_file, pipeline::run_pipeline,
 };
 use stateless_db::ContractCache;
 use tokio::task;
@@ -211,6 +210,18 @@ async fn main() -> Result<()> {
     let rpc_client =
         Arc::new(RpcClient::new_with_config(&data_apis, &witness_apis, rpc_config, None)?);
 
+    // Load the chain config and fail fast on `eth_chainId` mismatch before touching local DB
+    // state or serving traffic — prevents an omitted/wrong `--genesis-file` from silently
+    // replaying blocks under the wrong chain ID / fork schedule and poisoning caches.
+    let chain_id_timeout = startup_chain_id_timeout(
+        per_attempt_timeout,
+        data_apis.len(),
+        std::time::Duration::from_secs(args.block_fetch_timeout),
+    );
+    let chain_config =
+        load_and_verify_chain_config(args.genesis_file.as_deref(), &rpc_client, chain_id_timeout)
+            .await?;
+
     // The same predicate `fetch_witness` evaluates per request: a declared generator plus at
     // least one fallback in the combined chain. Also handed to the chain-sync fetcher as its
     // frontier-routing switch.
@@ -305,8 +316,6 @@ async fn main() -> Result<()> {
         )
         .with_r2_witness(r2_witness_source),
     );
-
-    let chain_spec = load_chain_spec(&args)?;
 
     let response_cache = if args.response_cache_disabled {
         warn!(
@@ -447,7 +456,7 @@ async fn main() -> Result<()> {
     // Create RPC context and module
     let ctx = RpcContext::new(
         data_provider,
-        chain_spec,
+        chain_config,
         response_cache,
         admission.clone(),
         trace_pool,
@@ -605,18 +614,72 @@ async fn init_validator_db(
     Ok(Some(db))
 }
 
-/// Loads the chain specification from genesis file or uses default.
-#[instrument(skip_all, name = "load_chain_spec")]
-fn load_chain_spec(args: &Args) -> Result<Arc<ChainSpec>> {
-    if let Some(genesis_path) = &args.genesis_file {
-        debug!(genesis_file = %genesis_path, "Loading genesis from file");
-        let genesis_content = std::fs::read_to_string(genesis_path)?;
-        let genesis: Genesis = serde_json::from_str(&genesis_content)?;
-        Ok(Arc::new(ChainSpec::from_genesis(genesis)))
+/// Upper bound on the startup `eth_chainId` verification timeout so an extreme
+/// `--rpc-per-attempt-timeout-ms` or huge `--rpc-endpoint` list cannot turn startup into an
+/// unbounded wait. `get_chain_id_with_deadline` uses `AttemptCap::ReserveHalf`, so even when this
+/// ceiling clamps the budget below `endpoints * per_attempt_timeout`, a stalled primary still
+/// rotates to healthy backups.
+const MAX_STARTUP_CHAIN_ID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Computes the total startup deadline budget for verifying `eth_chainId` against
+/// `--rpc-endpoint`.
+///
+/// Scales `per_attempt_timeout` by the number of configured data endpoints so every endpoint gets
+/// a full attempt window (preventing a TCP-stalled primary from consuming 100% of the deadline),
+/// floors at `min_timeout` (normally `--block-fetch-timeout`) so lowering
+/// `--rpc-per-attempt-timeout-ms` keeps cross-round retry tolerance, and caps at
+/// [`MAX_STARTUP_CHAIN_ID_TIMEOUT`].
+fn startup_chain_id_timeout(
+    per_attempt_timeout: std::time::Duration,
+    endpoint_count: usize,
+    min_timeout: std::time::Duration,
+) -> std::time::Duration {
+    let count = u32::try_from(endpoint_count.max(1)).unwrap_or(u32::MAX);
+    per_attempt_timeout.saturating_mul(count).max(min_timeout).min(MAX_STARTUP_CHAIN_ID_TIMEOUT)
+}
+
+/// Loads the chain configuration from `--genesis-file` (or compiled-in MegaETH mainnet when
+/// omitted) and verifies its `chain_id` against `eth_chainId` on `--rpc-endpoint`.
+#[instrument(skip_all, name = "load_chain_config")]
+async fn load_and_verify_chain_config(
+    genesis_file: Option<&str>,
+    rpc_client: &RpcClient,
+    timeout: std::time::Duration,
+) -> Result<Arc<ChainConfig>> {
+    let chain_config = if let Some(genesis_path) = genesis_file {
+        info!(genesis_file = %genesis_path, "Loading genesis from file");
+        load_chain_config_from_file(genesis_path)?
     } else {
-        debug!("Using default chain spec");
-        Ok(Arc::new(ChainSpec::default()))
+        let config = ChainConfig::mainnet();
+        warn!(
+            chain_id = config.chain_id,
+            "--genesis-file omitted; falling back to compiled-in MegaETH mainnet chain config \
+             (future hardforks will not be picked up without --genesis-file)"
+        );
+        config
+    };
+
+    let deadline = tracing_executor::safe_deadline(std::time::Instant::now(), timeout);
+    let remote_chain_id = rpc_client
+        .get_chain_id_with_deadline(Some(deadline))
+        .await
+        .map_err(|e| eyre::eyre!("Failed to query eth_chainId from --rpc-endpoint: {e}"))?;
+
+    if remote_chain_id != chain_config.chain_id {
+        let source = match genesis_file {
+            Some(path) => format!("--genesis-file {path}"),
+            None => "compiled-in mainnet fallback".into(),
+        };
+        return Err(eyre::eyre!(
+            "Chain ID mismatch: --rpc-endpoint returned chain_id={remote_chain_id}, but \
+             configured chain config ({source}) has chain_id={}; pass the matching \
+             --genesis-file for the target network",
+            chain_config.chain_id
+        ));
     }
+
+    info!(chain_id = chain_config.chain_id, "Verified remote eth_chainId matches chain config");
+    Ok(Arc::new(chain_config))
 }
 
 /// Background task that periodically prunes old block bodies to prevent unbounded database
@@ -839,5 +902,160 @@ mod tests {
         for n in [250u64, 500] {
             assert!(ChainStore::get_block_hash(&db, n).unwrap().is_some(), "window row {n}");
         }
+    }
+
+    /// Startup must fail fast when the upstream `--rpc-endpoint` reports a chain ID that
+    /// disagrees with the configured chain config — whether `--genesis-file` was omitted
+    /// (compiled-in mainnet `4326` fallback) or pointed at a different network's genesis.
+    #[tokio::test]
+    async fn load_and_verify_chain_config_fails_on_chain_id_mismatch() {
+        let (_handle, url) = stateless_test_utils::mock_rpc::serve((), |m| {
+            m.register_method("eth_chainId", |_, _, _| {
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>("0x18c7")
+            })
+            .unwrap();
+        })
+        .await;
+        let rpc_client = RpcClient::new(&[&url], &[&url]).unwrap();
+
+        // Omitting `--genesis-file` defaults to mainnet (4326) and must fail against 6343.
+        let err =
+            load_and_verify_chain_config(None, &rpc_client, std::time::Duration::from_secs(5))
+                .await
+                .expect_err("mainnet fallback (4326) must fail when RPC reports 6343");
+        let msg = err.to_string();
+        assert!(msg.contains("6343") && msg.contains("4326"), "unexpected error message: {msg}");
+
+        // Explicit synthetic genesis (6342) must also fail against 6343.
+        let synthetic_genesis = stateless_test_utils::fixtures::TestFixtures::synthetic_shared()
+            .data_dir
+            .join("genesis.json");
+        let err = load_and_verify_chain_config(
+            Some(synthetic_genesis.to_str().unwrap()),
+            &rpc_client,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect_err("synthetic genesis (6342) must fail when RPC reports 6343");
+        let msg = err.to_string();
+        assert!(msg.contains("6343") && msg.contains("6342"), "unexpected error message: {msg}");
+    }
+
+    #[tokio::test]
+    async fn load_and_verify_chain_config_succeeds_when_chain_id_matches() {
+        let (_mainnet_handle, mainnet_url) = stateless_test_utils::mock_rpc::serve((), |m| {
+            m.register_method("eth_chainId", |_, _, _| {
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>("0x10e6")
+            })
+            .unwrap();
+        })
+        .await;
+        let mainnet_client = RpcClient::new(&[&mainnet_url], &[&mainnet_url]).unwrap();
+        let cfg =
+            load_and_verify_chain_config(None, &mainnet_client, std::time::Duration::from_secs(5))
+                .await
+                .expect("mainnet fallback (4326) should succeed when RPC reports 4326");
+        assert_eq!(cfg.chain_id, 4326);
+
+        let (_synth_handle, synth_url) = stateless_test_utils::mock_rpc::serve((), |m| {
+            m.register_method("eth_chainId", |_, _, _| {
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>("0x18c6")
+            })
+            .unwrap();
+        })
+        .await;
+        let synth_client = RpcClient::new(&[&synth_url], &[&synth_url]).unwrap();
+        let synthetic_genesis = stateless_test_utils::fixtures::TestFixtures::synthetic_shared()
+            .data_dir
+            .join("genesis.json");
+        let cfg = load_and_verify_chain_config(
+            Some(synthetic_genesis.to_str().unwrap()),
+            &synth_client,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("synthetic genesis (6342) should succeed when RPC reports 6342");
+        assert_eq!(cfg.chain_id, 6342);
+    }
+
+    #[test]
+    fn startup_chain_id_timeout_scales_with_endpoints_and_bounds() {
+        use std::time::Duration;
+
+        let default_min = Duration::from_secs(13);
+        // Single endpoint uses its full attempt window (above min_timeout).
+        assert_eq!(
+            startup_chain_id_timeout(Duration::from_secs(20), 1, default_min),
+            Duration::from_secs(20),
+        );
+        // Multi-endpoint HA scales to give every endpoint a full attempt window.
+        assert_eq!(
+            startup_chain_id_timeout(Duration::from_secs(20), 3, default_min),
+            Duration::from_secs(60),
+        );
+        // Lowered per-attempt timeout still retains min_timeout for cross-round retries.
+        assert_eq!(
+            startup_chain_id_timeout(Duration::from_millis(500), 2, default_min),
+            default_min,
+        );
+        // Zero count is clamped to 1; huge counts/durations saturate and cap cleanly.
+        assert_eq!(
+            startup_chain_id_timeout(Duration::from_secs(20), 0, Duration::ZERO),
+            Duration::from_secs(20),
+        );
+        assert_eq!(
+            startup_chain_id_timeout(Duration::from_secs(20), 100, default_min),
+            MAX_STARTUP_CHAIN_ID_TIMEOUT,
+        );
+        assert_eq!(
+            startup_chain_id_timeout(Duration::MAX, usize::MAX, default_min),
+            MAX_STARTUP_CHAIN_ID_TIMEOUT,
+        );
+    }
+
+    /// With `[stalled_primary, healthy_backup]`, startup `eth_chainId` verification must fail
+    /// over past the TCP-stalled primary to the healthy backup rather than exhausting its
+    /// deadline on endpoint 0.
+    #[tokio::test]
+    async fn load_and_verify_chain_config_fails_over_from_stalled_primary_to_backup() {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        // Primary accepts TCP connections but never replies (simulating an HTTP stall).
+        let stalled_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stalled_url = format!("http://{}/", stalled_listener.local_addr().unwrap());
+        let _stalled_listener = stalled_listener;
+
+        let backup_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&backup_hits);
+        let (_backup_handle, backup_url) = stateless_test_utils::mock_rpc::serve(hits, |m| {
+            m.register_method("eth_chainId", |_, ctx, _| {
+                ctx.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>("0x10e6")
+            })
+            .unwrap();
+        })
+        .await;
+
+        let per_attempt = Duration::from_millis(200);
+        let rpc_config =
+            RpcClientConfig { per_attempt_timeout: per_attempt, ..RpcClientConfig::trace_server() };
+        let data_apis = [stalled_url.as_str(), backup_url.as_str()];
+        let rpc_client =
+            RpcClient::new_with_config(&data_apis, &[backup_url.as_str()], rpc_config, None)
+                .unwrap();
+
+        let timeout = startup_chain_id_timeout(per_attempt, data_apis.len(), Duration::ZERO);
+        let cfg = load_and_verify_chain_config(None, &rpc_client, timeout)
+            .await
+            .expect("startup eth_chainId must fail over past stalled primary to healthy backup");
+        assert_eq!(cfg.chain_id, 4326);
+        assert_eq!(
+            backup_hits.load(Ordering::Relaxed),
+            1,
+            "backup endpoint must serve eth_chainId"
+        );
     }
 }

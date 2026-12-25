@@ -494,8 +494,15 @@ impl RpcClient {
         best_effort: bool,
         f: impl Fn(RootProvider<Optimism>) -> BoxFuture<Result<T>>,
     ) -> std::result::Result<T, RpcDeadlineExceeded> {
-        self.call_with_finish(method, deadline, best_effort, f, |v| Box::pin(async move { Ok(v) }))
-            .await
+        self.call_with_finish(
+            method,
+            deadline,
+            best_effort,
+            AttemptCap::Fixed(self.config.per_attempt_timeout),
+            f,
+            |v| Box::pin(async move { Ok(v) }),
+        )
+        .await
     }
 
     /// Nullable/unmined data-probe funnel into [`round_robin_probe`], used by
@@ -537,17 +544,21 @@ impl RpcClient {
     }
 
     /// Non-probe data-path funnel into [`round_robin_with_backoff`] with the retry loop's
-    /// *finalize* step exposed: `f` runs under [`AttemptCap::Fixed`] (`per_attempt_timeout`,
-    /// clamped to `deadline`), `finish` after it, bounded by the deadline alone. Post-transport
-    /// CPU work belongs in `finish` so it never reads as a provider stall, while a failure there
-    /// still counts as that provider's error and rotates. Keeping `AttemptCap::Fixed` here ensures
-    /// honest slow transfers (such as large full-block fetches exceeding `remaining / 2` on an
-    /// `N >= 2` pool) finish on the first endpoint instead of being prematurely cut and duplicated.
+    /// *finalize* step and per-attempt cap policy exposed: `f` runs under `attempt_cap`,
+    /// `finish` after it, bounded by the deadline alone. Post-transport CPU work belongs in
+    /// `finish` so it neither burns the rotation reserve nor reads as a provider stall, while a
+    /// failure there still counts as that provider's error and rotates. Callers performing
+    /// potentially large transfers (`get_block`, `get_header`, `get_code`,
+    /// `get_latest_block_number`) pass [`AttemptCap::Fixed`] so honest slow transfers exceeding
+    /// `remaining / 2` on an `N >= 2` pool finish on the first endpoint instead of being
+    /// prematurely cut and duplicated; lightweight lookups (`get_chain_id_with_deadline`) may pass
+    /// [`AttemptCap::ReserveHalf`].
     async fn call_with_finish<W: Send + 'static, T: Send + 'static>(
         &self,
         method: RpcMethod,
         deadline: Option<Instant>,
         best_effort: bool,
+        attempt_cap: AttemptCap,
         f: impl Fn(RootProvider<Optimism>) -> BoxFuture<Result<W>>,
         finish: impl Fn(W) -> BoxFuture<Result<T>>,
     ) -> std::result::Result<T, RpcDeadlineExceeded> {
@@ -556,7 +567,7 @@ impl RpcClient {
             &self.data_provider_labels,
             &self.data_concurrency,
             &self.config.rpc_retry,
-            AttemptCap::Fixed(self.config.per_attempt_timeout),
+            attempt_cap,
             self.next_data_rr_start(),
             method,
             self.config.metrics.as_ref(),
@@ -637,6 +648,7 @@ impl RpcClient {
             RpcMethod::EthGetBlock,
             deadline,
             false,
+            AttemptCap::Fixed(self.config.per_attempt_timeout),
             move |provider| {
                 Box::pin(async move { do_get_block_unchecked(&provider, block_id, full_txs).await })
             },
@@ -661,6 +673,33 @@ impl RpcClient {
         self.call(RpcMethod::EthGetBlock, move |provider| {
             Box::pin(async move { do_get_block_unchecked(&provider, block_id, full_txs).await })
         })
+        .await
+    }
+
+    /// Gets the chain ID (`eth_chainId`) from the blockchain, bounded by `deadline`.
+    ///
+    /// Uses [`AttemptCap::ReserveHalf`] under a deadline so a stalled primary cannot consume
+    /// the entire budget and starve rotation to healthy backups even when the caller's deadline
+    /// is at or below `per_attempt_timeout`.
+    pub async fn get_chain_id_with_deadline(
+        &self,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<u64, RpcDeadlineExceeded> {
+        self.call_with_finish(
+            RpcMethod::EthChainId,
+            deadline,
+            false,
+            AttemptCap::ReserveHalf { ceiling: self.config.per_attempt_timeout },
+            |provider| {
+                Box::pin(async move {
+                    provider.get_chain_id().await.context("Failed to get chain ID").map_err(|e| {
+                        trace!(error = %e, "eth_chainId failed");
+                        e
+                    })
+                })
+            },
+            |v| Box::pin(async move { Ok(v) }),
+        )
         .await
     }
 

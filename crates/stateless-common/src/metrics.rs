@@ -50,6 +50,8 @@ pub enum RpcMethod {
     EthGetBlock,
     /// eth_blockNumber
     EthBlockNumber,
+    /// eth_chainId
+    EthChainId,
     /// eth_getHeaderByNumber / eth_getHeaderByHash
     EthGetHeader,
     /// eth_getTransactionByHash
@@ -68,6 +70,7 @@ impl RpcMethod {
             RpcMethod::EthGetBlock => "eth_getBlockByNumber",
             RpcMethod::EthGetHeader => "eth_getHeader",
             RpcMethod::EthBlockNumber => "eth_blockNumber",
+            RpcMethod::EthChainId => "eth_chainId",
             RpcMethod::EthGetTransactionByHash => "eth_getTransactionByHash",
             RpcMethod::MegaGetBlockWitness => "mega_getBlockWitness",
             RpcMethod::MegaSetValidatedChain => "mega_setValidatedChain",
@@ -177,6 +180,7 @@ mod tests {
         assert_eq!(RpcMethod::EthGetCodeByHash.as_str(), "eth_getCodeByHash");
         assert_eq!(RpcMethod::EthGetBlock.as_str(), "eth_getBlockByNumber");
         assert_eq!(RpcMethod::EthBlockNumber.as_str(), "eth_blockNumber");
+        assert_eq!(RpcMethod::EthChainId.as_str(), "eth_chainId");
         assert_eq!(RpcMethod::MegaGetBlockWitness.as_str(), "mega_getBlockWitness");
         assert_eq!(RpcMethod::MegaSetValidatedChain.as_str(), "mega_setValidatedChain");
     }

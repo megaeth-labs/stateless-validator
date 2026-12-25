@@ -16,7 +16,7 @@ use alloy_rpc_types_eth::{BlockId, BlockNumberOrTag};
 use alloy_rpc_types_trace::geth::GethDebugTracingOptions;
 use dashmap::DashMap;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-use stateless_core::chain_spec::ChainSpec;
+use stateless_core::ChainConfig;
 use tracing::{trace, warn};
 
 use super::{
@@ -170,8 +170,8 @@ impl Drop for WatchDogGuard {
 pub struct RpcContext {
     /// Data provider for fetching block data (DB -> RPC with single-flight).
     data_provider: Arc<DataProvider>,
-    /// Chain specification containing hardfork activation rules.
-    chain_spec: Arc<ChainSpec>,
+    /// Chain configuration containing hardfork activation rules.
+    chain_config: Arc<ChainConfig>,
     /// Response cache for HTTP layer caching (None = disabled).
     response_cache: Option<ResponseCache>,
     /// Watch dog for tracking in-flight requests.
@@ -190,7 +190,7 @@ impl RpcContext {
     /// Creates a new RPC context.
     pub fn new(
         data_provider: Arc<DataProvider>,
-        chain_spec: Arc<ChainSpec>,
+        chain_config: Arc<ChainConfig>,
         response_cache: Option<ResponseCache>,
         admission: Option<Arc<AdmissionLimiter>>,
         trace_pool: TracePool,
@@ -198,7 +198,7 @@ impl RpcContext {
     ) -> Self {
         Self {
             data_provider,
-            chain_spec,
+            chain_config,
             response_cache,
             watch_dog: RpcWatchDog::new(),
             admission,
@@ -450,7 +450,7 @@ impl RpcContext {
         permit: Option<ExecutionPermit>,
         requested_timeout: Option<Duration>,
         trace: impl FnOnce(
-            &ChainSpec,
+            &ChainConfig,
             &BlockData,
             TraceExecutionContext,
             &mut dyn FnMut(T) -> Result<(), TraceError>,
@@ -458,12 +458,12 @@ impl RpcContext {
         + Send
         + 'static,
     ) -> RpcResult<RawJson> {
-        let (block_hash, spec, max_size) =
-            (data.block.header.hash, Arc::clone(&self.chain_spec), self.max_response_size);
+        let (block_hash, chain_config, max_size) =
+            (data.block.header.hash, Arc::clone(&self.chain_config), self.max_response_size);
         let key = variant.map(|v| TraceFlightKey::new(resource, block_hash, v));
         self.dispatch_trace_job(method, block_hash, key, permit, requested_timeout, move |ctx| {
             compute_streaming_block_trace(&data, method, max_size, ctx, |ctx, emit| {
-                trace(&spec, &data, ctx, emit)
+                trace(&chain_config, &data, ctx, emit)
             })
         })
         .await
@@ -477,19 +477,21 @@ impl RpcContext {
         flight_key: Option<TraceFlightKey>,
         permit: Option<ExecutionPermit>,
         requested_timeout: Option<Duration>,
-        trace: impl FnOnce(&ChainSpec, &BlockData, TraceExecutionContext) -> Result<T, TraceError>
+        trace: impl FnOnce(&ChainConfig, &BlockData, TraceExecutionContext) -> Result<T, TraceError>
         + Send
         + 'static,
     ) -> RpcResult<RawJson> {
-        let (block_hash, spec, max_size) =
-            (data.block.header.hash, Arc::clone(&self.chain_spec), self.max_response_size);
+        let (block_hash, chain_config, max_size) =
+            (data.block.header.hash, Arc::clone(&self.chain_config), self.max_response_size);
         self.dispatch_trace_job(
             method,
             block_hash,
             flight_key,
             permit,
             requested_timeout,
-            move |ctx| compute_tx_trace(method, max_size, ctx, |ctx| trace(&spec, &data, ctx)),
+            move |ctx| {
+                compute_tx_trace(method, max_size, ctx, |ctx| trace(&chain_config, &data, ctx))
+            },
         )
         .await
     }

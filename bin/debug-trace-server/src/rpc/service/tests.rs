@@ -216,13 +216,13 @@ async fn raw_json_passes_through_jsonrpsee_verbatim() {
 fn test_context(
     block_data_cache: Option<Arc<BlockDataCache>>,
     response_cache: Option<ResponseCache>,
-    chain_spec: ChainSpec,
+    chain_config: ChainConfig,
 ) -> RpcContext {
     let url = crate::data_provider::test_support::hanging_url();
     let provider =
         provider_for(&url, &url, block_data_cache, noop_contract_cache(), Duration::from_secs(1));
     let trace_pool = TracePool::new(2, TraceLimits::default()).expect("test trace pool");
-    RpcContext::new(provider, Arc::new(chain_spec), response_cache, None, trace_pool, usize::MAX)
+    RpcContext::new(provider, Arc::new(chain_config), response_cache, None, trace_pool, usize::MAX)
 }
 
 /// An over-limit body is aborted incrementally during serialization and classified as
@@ -273,7 +273,7 @@ fn oversized_block_trace_is_request_attributable() {
 /// port faces customers; the admin namespace lives on its own loopback listener.
 #[test]
 fn public_module_registers_no_admin_methods() {
-    let module = test_context(None, None, ChainSpec::default())
+    let module = test_context(None, None, ChainConfig::mainnet())
         .into_rpc_module()
         .expect("the public module builds");
     let admin: Vec<_> = module.method_names().filter(|name| name.starts_with("admin_")).collect();
@@ -285,7 +285,7 @@ fn admission_context(
     response_cache: Option<ResponseCache>,
     limiter: Arc<AdmissionLimiter>,
 ) -> RpcContext {
-    let mut ctx = test_context(None, response_cache, ChainSpec::default());
+    let mut ctx = test_context(None, response_cache, ChainConfig::mainnet());
     ctx.admission = Some(limiter);
     ctx
 }
@@ -394,7 +394,7 @@ fn cache_status_context(
     test_context(
         block_data_cache.then(|| Arc::new(BlockDataCache::new(1024 * 1024))),
         response_cache,
-        ChainSpec::default(),
+        ChainConfig::mainnet(),
     )
 }
 
@@ -416,7 +416,7 @@ async fn trace_failure_evicts_block_data_only_for_data_errors() {
 
     let mut data = fixture_block_data();
     data.witness = crate::server_db::test_support::empty_light_witness().into();
-    let (ctx, hash, bc) = cached_ctx(fixture_chain_spec(), data, TraceLimits::default(), None);
+    let (ctx, hash, bc) = cached_ctx(fixture_chain_config(), data, TraceLimits::default(), None);
     let err = ctx.trace_block_by_hash(hash, None).await.unwrap_err();
     assert_eq!((err.code(), err.data().is_none()), (ERROR_CODE_INTERNAL, true));
     assert_eq!(bc.stats().entry_count, 0, "a data error must evict the poisoned entry");
@@ -500,12 +500,10 @@ fn test_timed_alias_duplicate_rejected() {
     assert!(result.is_err(), "Duplicate alias registration should fail");
 }
 
-fn fixture_chain_spec() -> ChainSpec {
-    ChainSpec::from_genesis(
-        stateless_test_utils::fixtures::TestFixtures::synthetic_shared()
-            .load_genesis()
-            .expect("fixture genesis"),
-    )
+fn fixture_chain_config() -> ChainConfig {
+    stateless_test_utils::fixtures::TestFixtures::synthetic_shared()
+        .load_chain_config()
+        .expect("fixture genesis")
 }
 
 fn provider_for(
@@ -534,7 +532,7 @@ fn provider_for(
 }
 
 fn cached_ctx(
-    spec: ChainSpec,
+    config: ChainConfig,
     data: BlockData,
     limits: TraceLimits,
     rc: Option<ResponseCache>,
@@ -542,17 +540,17 @@ fn cached_ctx(
     let hash = data.block.header.hash;
     let bc = Arc::new(BlockDataCache::new(64 * 1024 * 1024));
     bc.insert(hash, Arc::new(data));
-    let mut ctx = test_context(Some(Arc::clone(&bc)), rc, spec);
+    let mut ctx = test_context(Some(Arc::clone(&bc)), rc, config);
     ctx.trace_pool = TracePool::new(1, limits).unwrap();
     (ctx, hash, bc)
 }
 
-fn slow_loop_block() -> (ChainSpec, BlockData) {
+fn slow_loop_block() -> (ChainConfig, BlockData) {
     synthetic_block_with_bytecode(cheap_loop_bytecode(100_000_000), 10_000_000_000)
 }
 
 async fn mock_tx_context(
-    spec: ChainSpec,
+    config: ChainConfig,
     data: BlockData,
     tx_idx: usize,
     reported_idx: usize,
@@ -575,7 +573,7 @@ async fn mock_tx_context(
         provider_for(&url, &url, Some(bc), noop_contract_cache(), Duration::from_secs(5));
     let ctx = RpcContext::new(
         provider,
-        Arc::new(spec),
+        Arc::new(config),
         rc,
         None,
         TracePool::new(1, limits).unwrap(),
@@ -627,7 +625,7 @@ async fn trace_pool_offload_tx_cache_and_hash_verification() {
     };
     let tx1 = data.block.transactions.as_transactions().unwrap()[1].inner.tx_hash();
     let expected = trace_transaction(
-        &fixture_chain_spec(),
+        &fixture_chain_config(),
         &data.block,
         1,
         tx1,
@@ -639,7 +637,7 @@ async fn trace_pool_offload_tx_cache_and_hash_verification() {
     .unwrap();
     let tx_cache = ResponseCache::new(ResponseCacheConfig::new(1_000_000, 100));
     let (mut tx_ctx, tx1, _s1) = mock_tx_context(
-        fixture_chain_spec(),
+        fixture_chain_config(),
         data,
         1,
         0,
@@ -689,7 +687,7 @@ async fn trace_pool_offload_tx_cache_and_hash_verification() {
 /// `ResponseCache`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn early_rejections_timeout_clamping_and_coalesced_deadlines() {
-    let ctx = test_context(None, None, ChainSpec::default());
+    let ctx = test_context(None, None, ChainConfig::mainnet());
     for (json, expected_code, needle) in [
         (r#"{"tracer":"{fault:()=>{}}"}"#, ERROR_CODE_UNSUPPORTED, "unsupported tracer: js_tracer"),
         (r#"{"tracer":"unknownTracer"}"#, ERROR_CODE_UNSUPPORTED, "unsupported tracer: js_tracer"),
@@ -756,7 +754,7 @@ async fn early_rejections_timeout_clamping_and_coalesced_deadlines() {
     assert!(s_res.unwrap_err().message().contains("timed out after 40ms") && l_res.is_ok());
 
     let rc = ResponseCache::new(ResponseCacheConfig::new(1_000_000, 100));
-    let mut c = test_context(None, Some(rc.clone()), ChainSpec::default());
+    let mut c = test_context(None, Some(rc.clone()), ChainConfig::mainnet());
     let lim = TraceLimits { timeout: Duration::from_millis(30), ..TraceLimits::default() };
     c.trace_pool = TracePool::new(1, lim).unwrap();
     let key = TraceFlightKey::new(
@@ -809,7 +807,7 @@ async fn client_timeout_does_not_cancel_slow_witness_fetch_and_warms_cache() {
         let bc = Arc::new(BlockDataCache::new(64 * 1024 * 1024));
         let ctx = RpcContext::new(
             provider_for(&b_url, &w_url, Some(Arc::clone(&bc)), contracts, Duration::from_secs(5)),
-            Arc::new(fixture_chain_spec()),
+            Arc::new(fixture_chain_config()),
             None,
             None,
             TracePool::new(2, TraceLimits::default()).unwrap(),
@@ -861,7 +859,7 @@ async fn oversized_struct_log_and_response_map_to_32008_with_data() {
 
     // 2. Streaming block response (`RawJsonError::TooLarge`) -> -32008, block data kept cached.
     let (mut ctx, hash, bc) =
-        cached_ctx(fixture_chain_spec(), fixture_block_data(), TraceLimits::default(), None);
+        cached_ctx(fixture_chain_config(), fixture_block_data(), TraceLimits::default(), None);
     ctx.max_response_size = 16;
     let err = ctx.trace_block(BlockId::hash(hash)).await.unwrap_err();
     assert_oversized(err, 16);
@@ -870,7 +868,7 @@ async fn oversized_struct_log_and_response_map_to_32008_with_data() {
     // 3. Single-transaction response (`RawJsonError::TooLarge`) -> -32008.
     let data = fixture_block_data();
     let (mut tx_ctx, tx_hash, _srv) =
-        mock_tx_context(fixture_chain_spec(), data, 0, 0, TraceLimits::default(), None).await;
+        mock_tx_context(fixture_chain_config(), data, 0, 0, TraceLimits::default(), None).await;
     tx_ctx.max_response_size = 16;
     let err = tx_ctx.trace_transaction(tx_hash, Some(call_tracer())).await.unwrap_err();
     assert_oversized(err, 16);
@@ -884,7 +882,7 @@ fn fixture_ctx(
 ) -> RpcContext {
     RpcContext::new(
         provider_for(block_url, witness_url, block_cache, noop_contract_cache(), fetch_timeout),
-        Arc::new(fixture_chain_spec()),
+        Arc::new(fixture_chain_config()),
         None,
         None,
         TracePool::new(1, TraceLimits::default()).unwrap(),

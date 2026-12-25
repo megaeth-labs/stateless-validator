@@ -39,7 +39,7 @@ use stateless_test_utils::{
 };
 use stateless_validator::{
     CommandLineArgs, R2WitnessClient, VALIDATOR_DB_FILENAME, ValidatorDB, ValidatorFetcher,
-    ValidatorHooks, ValidatorProcessor, load_or_create_chain_spec,
+    ValidatorHooks, ValidatorProcessor, load_or_create_chain_config,
     replay::{self, BlockOutcome, ReplayConfig, Status},
     run_with_signals,
 };
@@ -713,8 +713,8 @@ async fn integration_test() {
     let (handle, url) = setup_mock_rpc_server(state).await;
     let client = Arc::new(RpcClient::new(&[url.as_str()], &[url.as_str()]).unwrap());
 
-    let chain_spec = Arc::new(
-        load_or_create_chain_spec(&validator_db, Some(genesis_file.to_str().unwrap())).unwrap(),
+    let chain_config = Arc::new(
+        load_or_create_chain_config(&validator_db, Some(genesis_file.to_str().unwrap())).unwrap(),
     );
 
     // `#[non_exhaustive]` rules out struct-update syntax here; mutate a default.
@@ -725,7 +725,8 @@ async fn integration_test() {
 
     let shutdown = CancellationToken::new();
     let fetcher = Arc::new(ValidatorFetcher::new(client.clone(), None));
-    let processor = Arc::new(ValidatorProcessor { chain_spec, contract_cache, rpc_client: client });
+    let processor =
+        Arc::new(ValidatorProcessor { chain_config, contract_cache, rpc_client: client });
     let hooks = Arc::new(ValidatorHooks);
 
     run_pipeline(
@@ -790,17 +791,23 @@ async fn run_end_block_slice(
         )
         .unwrap(),
     );
-    let chain_spec = Arc::new(
-        load_or_create_chain_spec(&validator_db, Some(genesis_file.to_str().unwrap())).unwrap(),
+    let chain_config = Arc::new(
+        load_or_create_chain_config(&validator_db, Some(genesis_file.to_str().unwrap())).unwrap(),
     );
 
     let mut cfg = PipelineConfig::default();
     cfg.concurrent_workers = 1;
     cfg.sync_target = Some(max_block_number);
 
-    let result =
-        run_with_signals(client, None, Arc::clone(&validator_db), contract_cache, chain_spec, cfg)
-            .await;
+    let result = run_with_signals(
+        client,
+        None,
+        Arc::clone(&validator_db),
+        contract_cache,
+        chain_config,
+        cfg,
+    )
+    .await;
 
     handle.stop().unwrap();
 
@@ -869,12 +876,13 @@ fn block_list_parts(
     let validator_db = Arc::new(ValidatorDB::new(dir.join(VALIDATOR_DB_FILENAME)).unwrap());
     let contract_cache =
         Arc::new(ContractCache::new(Arc::clone(&validator_db) as Arc<dyn ContractStore>));
-    let chain_spec = Arc::new(
-        load_or_create_chain_spec(&validator_db, Some(genesis_file.to_str().unwrap())).unwrap(),
+    let chain_config = Arc::new(
+        load_or_create_chain_config(&validator_db, Some(genesis_file.to_str().unwrap())).unwrap(),
     );
     let client = Arc::new(RpcClient::new(&[url], &[url]).unwrap());
     let fetcher = Arc::new(ValidatorFetcher::new(client.clone(), None));
-    let processor = Arc::new(ValidatorProcessor { chain_spec, contract_cache, rpc_client: client });
+    let processor =
+        Arc::new(ValidatorProcessor { chain_config, contract_cache, rpc_client: client });
     (fetcher, processor)
 }
 

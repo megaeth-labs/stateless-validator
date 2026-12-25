@@ -10,10 +10,8 @@
 //!   transaction replay, and state root comparison
 //! - [`validate_block_deriving_updates`]: Variant returning the replay-derived SALT state updates
 //!   for embedders that compare against an independently verified per-block changeset
-//! - [`create_block_execution_env`]: Single home for the per-block execution environment —
-//!   [`EvmEnv`], block executor factory, and hardfork-derived block limits — shared by
-//!   [`replay_block`] and the debug-trace-server's tracing executor ([`create_evm_env`] is its
-//!   EvmEnv sub-step)
+//! - [`start_traced_executor`]: Shared stepwise executor prologue (environment derivation,
+//!   inspector-enabled `mega-executor` setup, and pre-execution system calls) for tracing callers
 //! - [`replay_block`]: Replays block transactions to compute state changes
 //!
 //! [`replay_block`] / [`validate_block`] are generic over [`BlockInput`], the minimal block
@@ -32,28 +30,28 @@
 
 use std::{boxed::Box, collections::BTreeMap, fmt::Debug, format, string::ToString, vec::Vec};
 
-use alloy_consensus::{TxReceipt, proofs::calculate_receipt_root, transaction::Recovered};
-use alloy_evm::{EvmEnv, block::BlockExecutor};
-use alloy_op_evm::block::OpAlloyReceiptBuilder;
+use alloy_consensus::transaction::Recovered;
+use alloy_evm::block::BlockExecutor;
 use alloy_primitives::{
     Bloom, keccak256,
     map::{AddressMap, B256Map, HashMap},
 };
 use alloy_rpc_types_eth::{Block, BlockTransactions};
-use mega_evm::{
-    BlockLimits, ExternalEnvFactory, MegaBlockExecutionCtx, MegaBlockExecutor,
-    MegaBlockExecutorFactory, MegaContext, MegaEvm, MegaEvmFactory, MegaHardforks, MegaSpecId,
+use mega_evm::{ExternalEnvTypes, ExternalEnvs, MegaContext};
+use mega_executor::{
+    BlockExecutorFor, ChainConfig, EnvDerivationError, ExecutorConfigError, ReplayBlockError,
+    ReplayOptions, derive_block_env_from_header, new_block_executor_with_inspector,
+    replay_block_on_state, roots,
 };
 use op_alloy_consensus::OpTxEnvelope;
 use op_alloy_rpc_types::Transaction as OpTransaction;
 use revm::{
     DatabaseRef,
-    context::{BlockEnv, CfgEnv},
     database::{
         State,
         states::{BundleAccount, StateBuilder, bundle_state::BundleRetention},
     },
-    primitives::{B256, KECCAK_EMPTY, U256, eip4844::BLOB_BASE_FEE_UPDATE_FRACTION_CANCUN},
+    primitives::{B256, KECCAK_EMPTY, U256},
     state::Bytecode,
 };
 use salt::{
@@ -64,7 +62,6 @@ use thiserror::Error;
 use tracing::debug;
 
 use crate::{
-    chain_spec::ChainSpec,
     data_types::{Account, PlainKey, PlainValue, collect_code_hashes, is_valid_plain_kv},
     evm_database::{WitnessDatabase, WitnessDatabaseError, WitnessExternalEnv},
     withdrawals::{self, ADDRESS_L2_TO_L1_MESSAGE_PASSER, MptWitness},
@@ -84,6 +81,12 @@ pub enum ValidationError {
 
     #[error("Expecting full transaction data, only found hashes")]
     BlockIncomplete,
+
+    #[error("Failed to derive block execution environment: {0}")]
+    EnvDerivationFailed(#[source] EnvDerivationError),
+
+    #[error("Invalid block executor configuration: {0}")]
+    ExecutorConfigInvalid(#[source] ExecutorConfigError),
 
     #[error("Block replay failed during transaction execution: {0}")]
     BlockReplayFailed(#[source] alloy_evm::block::BlockExecutionError),
@@ -141,6 +144,15 @@ pub enum ValidationError {
         /// The claimed gas used from the block header
         claimed: u64,
     },
+}
+
+impl From<ReplayBlockError> for ValidationError {
+    fn from(err: ReplayBlockError) -> Self {
+        match err {
+            ReplayBlockError::Config(e) => Self::ExecutorConfigInvalid(e),
+            ReplayBlockError::Execution(e) => Self::BlockReplayFailed(e),
+        }
+    }
 }
 
 /// Results from executing block transactions.
@@ -241,138 +253,35 @@ impl ValidationOptions {
     }
 }
 
-/// Creates an EVM execution environment from a block header and chain specification.
+/// The stepwise block executor [`start_traced_executor`] produces: a `mega_executor` block
+/// executor borrowing the caller's [`ChainConfig`] and `state` with `inspector` enabled.
+pub type TracedExecutor<'a, 'c, DB, Ext, I> = BlockExecutorFor<'a, 'c, DB, Ext, I>;
+
+/// Derives the block environment from `header`, creates a stepwise `MegaBlockExecutor` with
+/// `inspector` enabled, and applies pre-execution changes.
 ///
-/// This function configures the EVM environment with the appropriate chain settings,
-/// block parameters, and gas pricing for transaction execution.
-///
-/// # Arguments
-///
-/// * `header` - Block header containing execution parameters (number, timestamp, gas limits, etc.)
-/// * `chain_spec` - Chain specification defining the EVM rules and parameters
-///
-/// # Returns
-///
-/// Returns an `EvmEnv` configured for executing transactions in the given block context.
-/// The environment includes:
-/// - Chain configuration with appropriate spec ID for the block number
-/// - Block environment with gas limits, timestamps, and fee parameters
-/// - Blob gas pricing if excess blob gas is present in the header
-pub fn create_evm_env(
+/// Shared prologue for stepwise tracing callers (such as `debug-trace-server`) that need
+/// per-transaction execution control, pre-commit DB reads, and active inspector watchdogs across
+/// prefix transactions.
+pub fn start_traced_executor<'a, 'c, DB, Ext, I>(
+    chain_config: &'c ChainConfig,
     header: &alloy_consensus::Header,
-    chain_spec: &ChainSpec,
-) -> EvmEnv<MegaSpecId> {
-    let cfg_env = CfgEnv::new_with_spec(chain_spec.spec_id(header.timestamp))
-        .with_chain_id(chain_spec.chain_id);
-
-    let mut block_env = BlockEnv {
-        number: U256::from(header.number),
-        beneficiary: header.beneficiary,
-        timestamp: U256::from(header.timestamp),
-        gas_limit: header.gas_limit,
-        basefee: header.base_fee_per_gas.unwrap_or_default(),
-        difficulty: header.difficulty,
-        prevrandao: Some(header.mix_hash),
-        blob_excess_gas_and_price: None,
-        // EIP-7843 slot number: absent until Amsterdam activates (mirrors upstream).
-        slot_num: header.slot_number.unwrap_or_default(),
-    };
-
-    if let Some(excess_blob_gas) = header.excess_blob_gas {
-        block_env
-            .set_blob_excess_gas_and_price(excess_blob_gas, BLOB_BASE_FEE_UPDATE_FRACTION_CANCUN);
-    }
-
-    EvmEnv::new(cfg_env, block_env)
-}
-
-/// The assembled per-block execution environment — [`create_block_execution_env`]'s output,
-/// named so the assembled shape is spelled once and callers hold one value instead of
-/// respelling the factory's generics.
-pub struct BlockExecutionEnv<ENV> {
-    /// EVM configuration + block environment.
-    pub evm_env: EvmEnv<MegaSpecId>,
-    /// Block executor factory wired with the chain spec and the external-env factory.
-    pub executor_factory:
-        MegaBlockExecutorFactory<ChainSpec, MegaEvmFactory<ENV>, OpAlloyReceiptBuilder>,
-    /// Execution context carrying parent linkage, extra data, and the hardfork-derived
-    /// [`BlockLimits`].
-    pub ctx: MegaBlockExecutionCtx,
-}
-
-/// The block executor [`BlockExecutionEnv::start_executor_with_inspector`] produces: a
-/// [`MegaBlockExecutor`] over the caller's `state` and `inspector`, wired to the env's
-/// external-env factory.
-pub type EnvExecutor<'a, DB, I, ENV> = MegaBlockExecutor<
-    ChainSpec,
-    MegaEvm<&'a mut State<DB>, I, <ENV as ExternalEnvFactory>::EnvTypes>,
-    OpAlloyReceiptBuilder,
->;
-
-impl<ENV> BlockExecutionEnv<ENV>
+    state: &'a mut State<DB>,
+    ext_envs: ExternalEnvs<Ext>,
+    inspector: I,
+) -> Result<TracedExecutor<'a, 'c, DB, Ext, I>, ValidationError>
 where
-    ENV: ExternalEnvFactory + Clone,
+    DB: alloy_evm::Database,
+    Ext: ExternalEnvTypes,
+    I: revm::Inspector<MegaContext<&'a mut State<DB>, Ext>>,
 {
-    /// Creates a block executor over `state` with `inspector` and applies the pre-execution
-    /// changes — the executor prologue shared by every tracing dispatch arm (validation's
-    /// transaction replay runs the same prologue inline). Living here, the executor's
-    /// concrete type is spelled once next to the env that produces it; callers bind the
-    /// result by inference.
-    pub fn start_executor_with_inspector<'a, DB, I>(
-        &self,
-        state: &'a mut State<DB>,
-        inspector: I,
-    ) -> Result<EnvExecutor<'a, DB, I, ENV>, ValidationError>
-    where
-        DB: alloy_evm::Database + 'a,
-        I: revm::Inspector<MegaContext<&'a mut State<DB>, ENV::EnvTypes>> + 'a,
-    {
-        let mut executor = self.executor_factory.create_executor_with_inspector(
-            state,
-            self.ctx.clone(),
-            self.evm_env.clone(),
-            inspector,
-        );
-        executor.apply_pre_execution_changes().map_err(ValidationError::BlockReplayFailed)?;
-        Ok(executor)
-    }
-}
-
-/// Builds the full mega-evm execution environment for one block: the [`EvmEnv`], the block
-/// executor factory, and the execution context carrying the hardfork-derived [`BlockLimits`].
-///
-/// This is the single home of the hardfork → limits mapping, shared by [`replay_block`] and
-/// the debug-trace-server's tracing executor, so validation and tracing cannot drift apart.
-/// Without an active MegaETH hardfork the limits fall back to unlimited *except* the header's
-/// own gas limit — execution enforces the block's declared gas ceiling either way.
-pub fn create_block_execution_env<ENV>(
-    chain_spec: &ChainSpec,
-    header: &alloy_consensus::Header,
-    ext_env: ENV,
-) -> BlockExecutionEnv<ENV>
-where
-    ENV: ExternalEnvFactory + Clone,
-{
-    let evm_env = create_evm_env(header, chain_spec);
-    let executor_factory = MegaBlockExecutorFactory::new(
-        chain_spec.clone(),
-        MegaEvmFactory::new().with_external_env_factory(ext_env),
-        OpAlloyReceiptBuilder::default(),
-    );
-
-    let block_limits = if let Some(hardfork) = chain_spec.hardfork(header.timestamp) {
-        BlockLimits::from_hardfork_and_block_gas_limit(hardfork, header.gas_limit)
-    } else {
-        BlockLimits::no_limits().with_block_gas_limit(header.gas_limit)
-    };
-    let execution_context = MegaBlockExecutionCtx::new(
-        header.parent_hash,
-        header.parent_beacon_block_root,
-        header.extra_data.clone(),
-        block_limits,
-    );
-
-    BlockExecutionEnv { evm_env, executor_factory, ctx: execution_context }
+    let env = derive_block_env_from_header(header, chain_config)
+        .map_err(ValidationError::EnvDerivationFailed)?;
+    let mut executor =
+        new_block_executor_with_inspector(&env, chain_config, state, ext_envs, None, inspector)
+            .map_err(ValidationError::ExecutorConfigInvalid)?;
+    executor.apply_pre_execution_changes().map_err(ValidationError::BlockReplayFailed)?;
+    Ok(executor)
 }
 
 /// Minimal projection of a block that [`replay_block`] / [`validate_block`] need: the consensus
@@ -432,9 +341,10 @@ impl BlockInput for Block<OpTransaction> {
 ///
 /// # Arguments
 ///
-/// * `chain_spec` - Chain specification defining the EVM rules and parameters
+/// * `chain_config` - Chain configuration defining hardforks and fee parameters
 /// * `block` - Block containing full transaction data to replay
 /// * `db` - Witness database providing the necessary state data for execution
+/// * `ext_envs` - External environments (SALT bucket capacities + oracle) for execution
 ///
 /// # Returns
 ///
@@ -445,35 +355,27 @@ impl BlockInput for Block<OpTransaction> {
 /// # Errors
 ///
 /// - `ValidationError::BlockIncomplete` if the block contains only transaction hashes
+/// - `ValidationError::EnvDerivationFailed` if the block header environment cannot be derived
+/// - `ValidationError::ExecutorConfigInvalid` if the environment does not fit `chain_config`
 /// - `ValidationError::BlockReplayFailed` if transaction execution fails
-///
-/// # Process
-///
-/// 1. Creates a state builder with the witness database and bundle update tracking
-/// 2. Configures block executor with Optimism-specific parameters
-/// 3. Applies pre-execution changes (deposits, etc.)
-/// 4. Executes each transaction in sequence
-/// 5. Applies post-execution changes
-/// 6. Merges state transitions into bundle state
-/// 7. Returns bundle accounts and execution output (receipts root, logs bloom, gas used)
 ///
 /// # Security
 ///
-/// Low-level replay helper that trusts `db` and `env_oracle` without verifying witness proofs or
+/// Low-level replay helper that trusts `db` and `ext_envs` without verifying witness proofs or
 /// header post-roots. Callers consuming untrusted witnesses MUST verify them first via
 /// [`VerifiedWitness::verify`] (or use [`validate_block`],
 /// [`validate_block_with_verified_witness`], or [`validate_block_deriving_updates`]) — otherwise
 /// pass a witness from a trusted source.
-pub fn replay_block<B, DB, ENV, E>(
-    chain_spec: &ChainSpec,
+pub fn replay_block<B, DB, Ext, E>(
+    chain_config: &ChainConfig,
     block: &B,
     db: &DB,
-    env_oracle: ENV,
+    ext_envs: ExternalEnvs<Ext>,
 ) -> Result<(AddressMap<BundleAccount>, BlockExecutionOutput), ValidationError>
 where
     B: BlockInput,
     DB: DatabaseRef<Error = E> + Debug,
-    ENV: ExternalEnvFactory + Clone,
+    Ext: ExternalEnvTypes,
     E: core::error::Error + Send + Sync + 'static,
 {
     // A block carrying only transaction hashes can't be replayed.
@@ -481,38 +383,32 @@ where
         return Err(ValidationError::BlockIncomplete);
     }
     let header = block.consensus_header();
+    let env = derive_block_env_from_header(header, chain_config)
+        .map_err(ValidationError::EnvDerivationFailed)?;
 
     // Setup execution environment
     let mut state = StateBuilder::new().with_database_ref(db).with_bundle_update().build();
     debug!(
         block_number = header.number,
         block_hash = ?block.block_hash(),
-        hardfork = ?chain_spec.hardfork(header.timestamp),
+        hardfork = ?env.active_hardfork,
         "Replay block"
     );
-    let BlockExecutionEnv { evm_env, executor_factory, ctx: execution_context } =
-        create_block_execution_env(chain_spec, header, env_oracle);
 
-    let mut executor = executor_factory.create_executor(&mut state, execution_context, evm_env);
-    executor.apply_pre_execution_changes().map_err(ValidationError::BlockReplayFailed)?;
-    for recovered_tx in block.txs_recovered() {
-        executor.execute_transaction(recovered_tx).map_err(ValidationError::BlockReplayFailed)?;
-    }
-    let execution_result =
-        executor.apply_post_execution_changes().map_err(ValidationError::BlockReplayFailed)?;
+    let outcome = replay_block_on_state(
+        &env,
+        chain_config,
+        &mut state,
+        Some(BundleRetention::PlainState),
+        ext_envs,
+        block.txs_recovered(),
+        &ReplayOptions::default(),
+    )?;
 
-    // Compute logs bloom by ORing all receipt blooms together
-    let logs_bloom =
-        execution_result.receipts.iter().fold(Bloom::ZERO, |acc, receipt| acc | receipt.bloom());
-
-    // mega-evm's `finish()` defines this field as the last receipt's cumulative gas, so
-    // reading it keeps one derivation of the value rather than a copy of the expression.
-    let gas_used = execution_result.gas_used;
-
-    let receipts_root = calculate_receipt_root(&execution_result.receipts);
-
-    // Merge transitions into bundle_state
-    state.merge_transitions(BundleRetention::PlainState);
+    let logs_bloom = roots::calculate_logs_bloom(&outcome.receipts);
+    let gas_used = outcome.gas_used;
+    let receipts_root =
+        roots::calculate_receipt_root(&outcome.receipts, chain_config, env.timestamp);
 
     let total_accessed: usize = state
         .cache
@@ -774,7 +670,7 @@ struct VerifiedReplay {
 /// [`VerifiedWitness`], enforcing strict verify-before-consume ordering. Callers gate on
 /// [`BlockInput::is_complete`] first.
 fn replay_verified<B: BlockInput>(
-    chain_spec: &ChainSpec,
+    chain_config: &ChainConfig,
     block: &B,
     verified: VerifiedWitness,
     contracts: &HashMap<B256, Bytecode>,
@@ -783,13 +679,14 @@ fn replay_verified<B: BlockInput>(
     let VerifiedWitness { witness, verification_time: witness_verification_time, .. } = verified;
 
     // Construct external environment oracle strictly after witness verification.
-    let ext_env = WitnessExternalEnv::new(&witness.salt_witness, header.number)
-        .map_err(ValidationError::EnvOracleConstructionFailed)?;
+    let ext_envs = WitnessExternalEnv::new(&witness.salt_witness)
+        .map_err(ValidationError::EnvOracleConstructionFailed)?
+        .into_external_envs();
 
     // Replay block transactions
     let ((accounts, output), block_replay_time) = timed(|| {
         let witness_db = WitnessDatabase { header, witness: &witness, contracts };
-        replay_block(chain_spec, block, &witness_db, ext_env)
+        replay_block(chain_config, block, &witness_db, ext_envs)
     })?;
 
     let stats = ValidationStats {
@@ -814,7 +711,7 @@ fn replay_verified<B: BlockInput>(
 ///
 /// # Arguments
 ///
-/// * `chain_spec` - Chain specification defining the EVM rules and parameters
+/// * `chain_config` - Chain configuration defining hardforks and fee parameters
 /// * `block` - The block to validate containing transactions and header information
 /// * `salt_witness` - The salt witness data needed for state validation
 /// * `mpt_witness` - The MPT witness data for withdrawal verification
@@ -825,7 +722,7 @@ fn replay_verified<B: BlockInput>(
 /// Returns `Ok(ValidationStats)` if validation succeeds, containing state access metrics.
 /// Returns `Err(ValidationError)` with the specific validation failure.
 pub fn validate_block<B: BlockInput>(
-    chain_spec: &ChainSpec,
+    chain_config: &ChainConfig,
     block: &B,
     salt_witness: SaltWitness,
     mpt_witness: MptWitness,
@@ -838,13 +735,13 @@ pub fn validate_block<B: BlockInput>(
     }
 
     let verified = VerifiedWitness::verify(salt_witness)?;
-    validate_block_with_verified_witness(chain_spec, block, verified, mpt_witness, contracts)
+    validate_block_with_verified_witness(chain_config, block, verified, mpt_witness, contracts)
 }
 
 /// Validates a block using an already-[`VerifiedWitness`], avoiding a second IPA verification
 /// after callers verify the witness to extract contract code hashes.
 pub fn validate_block_with_verified_witness<B: BlockInput>(
-    chain_spec: &ChainSpec,
+    chain_config: &ChainConfig,
     block: &B,
     verified: VerifiedWitness,
     mpt_witness: MptWitness,
@@ -857,7 +754,7 @@ pub fn validate_block_with_verified_witness<B: BlockInput>(
 
     // Replay the block's transactions over the verified witness
     let VerifiedReplay { witness, accounts, output, mut stats } =
-        replay_verified(chain_spec, block, verified, contracts)?;
+        replay_verified(chain_config, block, verified, contracts)?;
 
     // Extract and hash storage updates (only changed values)
     let withdrawal_storage = withdrawal_storage(&accounts);
@@ -911,7 +808,7 @@ pub fn validate_block_with_verified_witness<B: BlockInput>(
 /// On success, [`ValidationStats::salt_update_time`] holds the state-update derivation time
 /// (there is no trie update here).
 pub fn validate_block_deriving_updates<B: BlockInput>(
-    chain_spec: &ChainSpec,
+    chain_config: &ChainConfig,
     block: &B,
     salt_witness: SaltWitness,
     mpt_witness: MptWitness,
@@ -947,7 +844,7 @@ pub fn validate_block_deriving_updates<B: BlockInput>(
     // Verify the witness proof and replay the block's transactions over it
     let verified = VerifiedWitness::verify(salt_witness)?;
     let VerifiedReplay { witness, accounts, output, mut stats } =
-        replay_verified(chain_spec, block, verified, contracts)?;
+        replay_verified(chain_config, block, verified, contracts)?;
 
     // Check the header's claims (withdrawals root, receipts root, logs bloom, gas used)
     // before the more expensive state-update derivation.
@@ -970,11 +867,11 @@ mod tests {
 
     use super::*;
 
-    /// Chain spec for the mainnet fixtures. Parsed per call: the 1.8 KB genesis is noise
+    /// Chain config for the mainnet fixtures. Parsed per call: the 1.8 KB genesis is noise
     /// next to the witness work every caller performs, and a memoizing `static` would need
     /// real-std machinery (`LazyLock`) that `no_std` test builds cannot name (see lib.rs).
-    fn chain_spec() -> ChainSpec {
-        ChainSpec::from_genesis(TestFixtures::mainnet_shared().load_genesis().unwrap())
+    fn chain_config() -> ChainConfig {
+        TestFixtures::mainnet_shared().load_chain_config().unwrap()
     }
 
     /// Runs [`validate_block_deriving_updates`] for one fixture block over the given witness.
@@ -986,7 +883,7 @@ mod tests {
         options: ValidationOptions,
     ) -> Result<(StateUpdates, ValidationStats), ValidationError> {
         validate_block_deriving_updates(
-            &chain_spec(),
+            &chain_config(),
             block,
             salt_witness,
             fx.mpt_witness(&hash),
@@ -1002,79 +899,96 @@ mod tests {
         salt_witness: SaltWitness,
         hash: B256,
     ) -> Result<ValidationStats, ValidationError> {
-        validate_block(&chain_spec(), block, salt_witness, fx.mpt_witness(&hash), &fx.contracts)
+        validate_block(&chain_config(), block, salt_witness, fx.mpt_witness(&hash), &fx.contracts)
     }
 
-    /// Empty-witness external env for tests that only exercise environment assembly.
-    fn empty_ext_env(block_number: u64) -> WitnessExternalEnv {
-        WitnessExternalEnv::from_light_witness(&crate::LightWitness::default(), block_number)
-            .unwrap()
+    /// Empty-witness external env for tests that only exercise executor assembly.
+    fn empty_ext_env() -> WitnessExternalEnv {
+        WitnessExternalEnv::from_light_witness(&crate::LightWitness::default()).unwrap()
     }
 
-    /// Without an active MegaETH hardfork, `create_block_execution_env` must still cap
-    /// execution by the header's own gas limit (everything else unlimited). The trace server
-    /// once drifted to fully-unlimited on this branch; both binaries now share this mapping.
+    /// `start_traced_executor` derives block limits from the active hardfork (`EQUIVALENCE` when
+    /// no MegaETH fork is active yet, capping block gas by the header's own limit, and the
+    /// hardfork's limits once active) and completes the pre-execution prologue over an empty state.
     #[test]
-    fn execution_env_no_hardfork_fallback_caps_block_gas() {
-        let header =
-            alloy_consensus::Header { gas_limit: 12_345, ..alloy_consensus::Header::default() };
-        // `ChainSpec::default()` schedules no hardforks → the fallback branch.
-        let ctx = create_block_execution_env(
-            &ChainSpec::default(),
-            &header,
-            empty_ext_env(header.number),
-        )
-        .ctx;
-        assert_eq!(
-            ctx.block_limits,
-            BlockLimits::no_limits().with_block_gas_limit(12_345),
-            "fallback limits must be unlimited except the header's own gas limit",
-        );
-    }
+    fn start_traced_executor_applies_hardfork_limits_and_pre_execution() {
+        let config = chain_config();
 
-    /// With an active hardfork, the limits must be exactly the hardfork-derived set.
-    #[test]
-    fn execution_env_uses_hardfork_limits_when_active() {
-        let spec = chain_spec();
-        // Far-future timestamp: every hardfork scheduled by the fixture genesis is active.
-        let header = alloy_consensus::Header {
-            timestamp: u64::MAX,
-            gas_limit: 30_000_000,
-            ..alloy_consensus::Header::default()
-        };
-        let hardfork =
-            spec.hardfork(header.timestamp).expect("fixture genesis schedules hardforks");
-        let ctx = create_block_execution_env(&spec, &header, empty_ext_env(header.number)).ctx;
-        assert_eq!(
-            ctx.block_limits,
-            BlockLimits::from_hardfork_and_block_gas_limit(hardfork, header.gas_limit),
-        );
-    }
-
-    /// `start_executor_with_inspector` is the executor prologue shared with the trace
-    /// server's dispatch arms; run it over an empty state from core's own tests so the
-    /// wiring (executor construction + pre-execution changes) is exercised here, not only
-    /// through the trace-server binary.
-    #[test]
-    fn execution_env_starts_executor_with_inspector() {
-        // Far-future timestamp: the fixture genesis's hardforks (incl. Regolith, which
-        // mega-evm asserts is active) are all in effect.
-        let header = alloy_consensus::Header {
-            timestamp: u64::MAX,
-            gas_limit: 30_000_000,
-            // Post-Cancun headers must carry it; the EIP-4788 pre-execution call reads it.
+        // No MegaETH hardfork scheduled yet (standard Isthmus base): EQUIVALENCE spec →
+        // unlimited except the header's own gas limit.
+        let pre_fork_config =
+            ChainConfig { hardforks: mega_hardforks::MegaHardforkConfig::new(), ..config.clone() };
+        let pre_fork = alloy_consensus::Header {
+            timestamp: 0,
+            gas_limit: 12_345,
+            base_fee_per_gas: Some(1_000_000),
             parent_beacon_block_root: Some(B256::ZERO),
             ..alloy_consensus::Header::default()
         };
-        let env = create_block_execution_env(&chain_spec(), &header, empty_ext_env(header.number));
+        let pre_env = derive_block_env_from_header(&pre_fork, &pre_fork_config).unwrap();
+        assert_eq!(pre_env.active_hardfork, None);
         let mut state = StateBuilder::new()
             .with_database_ref(revm::database::EmptyDB::default())
             .with_bundle_update()
             .build();
-        let executor = env
-            .start_executor_with_inspector(&mut state, revm::inspector::NoOpInspector)
-            .expect("executor prologue over an empty state must succeed");
-        drop(executor);
+        let pre_exec = start_traced_executor(
+            &pre_fork_config,
+            &pre_fork,
+            &mut state,
+            empty_ext_env().into_external_envs(),
+            revm::inspector::NoOpInspector,
+        )
+        .expect("pre-fork executor prologue over an empty state must succeed");
+        assert_eq!(
+            pre_exec.block_limiter().limits,
+            mega_executor::BlockLimits::no_limits().with_block_gas_limit(pre_fork.gas_limit),
+        );
+        drop(pre_exec);
+
+        // Far-future timestamp: every hardfork scheduled by the fixture genesis is active.
+        let post_fork = alloy_consensus::Header {
+            timestamp: u64::MAX,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1_000_000),
+            parent_beacon_block_root: Some(B256::ZERO),
+            ..alloy_consensus::Header::default()
+        };
+        let post_env = derive_block_env_from_header(&post_fork, &config).unwrap();
+        assert!(post_env.active_hardfork.is_some());
+        let mut state = StateBuilder::new()
+            .with_database_ref(revm::database::EmptyDB::default())
+            .with_bundle_update()
+            .build();
+        let post_exec = start_traced_executor(
+            &config,
+            &post_fork,
+            &mut state,
+            empty_ext_env().into_external_envs(),
+            revm::inspector::NoOpInspector,
+        )
+        .expect("post-fork executor prologue over an empty state must succeed");
+        let post_limits = post_exec.block_limiter().limits;
+        assert_ne!(
+            post_limits,
+            mega_executor::BlockLimits::no_limits().with_block_gas_limit(post_fork.gas_limit),
+        );
+        assert_eq!(post_limits.block_gas_limit, post_fork.gas_limit);
+        assert_eq!(
+            post_limits.block_txs_data_limit,
+            mega_evm::constants::mini_rex::BLOCK_DATA_LIMIT
+        );
+        assert_eq!(
+            post_limits.block_kv_update_limit,
+            mega_evm::constants::mini_rex::BLOCK_KV_UPDATE_LIMIT
+        );
+        assert_eq!(
+            post_limits.block_state_growth_limit,
+            mega_evm::constants::rex::BLOCK_STATE_GROWTH_LIMIT
+        );
+        assert_eq!(
+            post_limits,
+            mega_executor::BlockLimits::from_spec(post_env.spec_id(), post_fork.gas_limit),
+        );
     }
 
     /// The fixture witness for `hash` with the first byte of one witnessed (non-metadata)
@@ -1677,5 +1591,36 @@ mod tests {
             validate_metadata_capacities(&witness),
             Err(ProofError::StateReadError { reason }) if reason.contains("missing metadata value")
         ));
+    }
+
+    /// `replay_block` surfaces both `ReplayBlockError::Config` and `ReplayBlockError::Execution`
+    /// through their respective `ValidationError` variants.
+    #[test]
+    fn replay_block_maps_config_and_execution_errors() {
+        let fx = TestFixtures::mainnet_shared();
+        let (_, hash) = *fx.paired_blocks().first().expect("paired mainnet fixtures");
+        let block = &fx.blocks[&hash];
+
+        let empty_hardforks = ChainConfig {
+            hardforks: mega_hardforks::MegaHardforkConfig::empty(),
+            ..chain_config()
+        };
+        let err = replay_block(
+            &empty_hardforks,
+            block,
+            &revm::database::EmptyDB::default(),
+            empty_ext_env().into_external_envs(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ValidationError::ExecutorConfigInvalid(_)), "{err:?}");
+
+        let err = replay_block(
+            &chain_config(),
+            block,
+            &revm::database::EmptyDB::default(),
+            empty_ext_env().into_external_envs(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ValidationError::BlockReplayFailed(_)), "{err:?}");
     }
 }

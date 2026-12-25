@@ -2,7 +2,6 @@
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use alloy_genesis::Genesis;
 use alloy_primitives::BlockHash;
 use clap::{CommandFactory, Parser, error::ErrorKind};
 use eyre::Result;
@@ -10,7 +9,7 @@ use stateless_common::{
     BackoffPolicy, R2CountFlag, R2Flag, R2Flags, R2TuningFlag, R2WitnessTransport, RedactedSecret,
     RpcClient, RpcClientConfig, logging::LogArgs, validate_r2_flags,
 };
-use stateless_core::{ContractStore, chain_spec::ChainSpec};
+use stateless_core::{ChainConfig, ContractStore};
 use stateless_db::ContractCache;
 use tracing::{info, warn};
 
@@ -31,27 +30,54 @@ pub const VALIDATOR_DB_FILENAME: &str = "validator.redb";
 /// the buffer is opt-in per binary; the validator opts in here.
 const DEFAULT_TIP_BUFFER: u64 = 3;
 
-/// Loads or creates a ChainSpec from the database or a genesis file.
-pub fn load_or_create_chain_spec(
+/// Loads or creates a [`ChainConfig`] from the database or a genesis file.
+///
+/// When loading from a file, only `{"config": <object>}` is persisted into `GENESIS_CONFIG` so
+/// large unused `alloc` blobs and non-`alloy_genesis` top-level shapes (such as `"alloc": []`)
+/// never enter `validator.redb` and break emergency rollback to `alloy_genesis::Genesis`.
+pub fn load_or_create_chain_config(
     validator_db: &ValidatorDB,
     genesis_file: Option<&str>,
-) -> Result<ChainSpec> {
-    let genesis = match genesis_file {
+) -> Result<ChainConfig> {
+    use eyre::WrapErr as _;
+
+    match genesis_file {
         Some(path) => {
             info!(path, "Loading genesis from file");
-            let genesis = serde_json::from_str::<Genesis>(&std::fs::read_to_string(path)?)?;
-            validator_db.store_genesis(&genesis)?;
-            genesis
+            let bytes = std::fs::read(path)
+                .wrap_err_with(|| format!("Failed to read genesis file {path}"))?;
+            let config = ChainConfig::from_genesis_json(&bytes)
+                .wrap_err_with(|| format!("Failed to parse genesis file {path}"))?;
+            let normalized = normalize_genesis_json(&bytes)
+                .wrap_err_with(|| format!("Failed to normalize genesis file {path}"))?;
+            validator_db.store_genesis(&normalized)?;
+            Ok(config)
         }
         None => {
             info!("Loading genesis from database");
-            validator_db.load_genesis()?.ok_or_else(|| {
+            let bytes = validator_db.load_genesis()?.ok_or_else(|| {
                 eyre::eyre!("No genesis config found. Please provide --genesis-file on first run.")
-            })?
+            })?;
+            ChainConfig::from_genesis_json(&bytes).wrap_err("Failed to parse stored genesis config")
         }
-    };
+    }
+}
 
-    Ok(ChainSpec::from_genesis(genesis))
+/// Normalizes raw genesis JSON to `{"config": <object>}` so persisted `GENESIS_CONFIG` rows omit
+/// unused top-level fields (e.g. `alloc`) and remain parseable by both
+/// [`ChainConfig::from_genesis_json`] and legacy `alloy_genesis::Genesis` on rollback.
+///
+/// Deserializing through a typed wrapper lets `serde_json` skip large unused top-level blobs
+/// (such as multi-GiB `alloc` maps) via `IgnoredAny` without allocating them in memory, while
+/// still requiring `config` to be present, unique, and a JSON object.
+fn normalize_genesis_json(bytes: &[u8]) -> Result<Vec<u8>> {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct NormalizedGenesis {
+        config: serde_json::Map<String, serde_json::Value>,
+    }
+
+    let doc: NormalizedGenesis = serde_json::from_slice(bytes)?;
+    Ok(serde_json::to_vec(&doc)?)
 }
 
 /// Command line arguments for the stateless validator.
@@ -367,7 +393,7 @@ impl CommandLineArgs {
 /// Entry point for the validator binary.
 ///
 /// Parses CLI args, initializes tracing and metrics, constructs the RPC client and
-/// validator DB, loads or initializes the chain spec, applies the anchor flags to the stored
+/// validator DB, loads or initializes the chain config, applies the anchor flags to the stored
 /// validated chain ([`anchor::apply_startup_request`]), then hands off to
 /// [`runner::run_with_signals`].
 pub async fn run() -> Result<()> {
@@ -437,9 +463,9 @@ pub async fn run() -> Result<()> {
     let contract_cache =
         Arc::new(ContractCache::new(Arc::clone(&validator_db) as Arc<dyn ContractStore>));
 
-    let chain_spec =
-        Arc::new(load_or_create_chain_spec(&validator_db, args.genesis_file.as_deref())?);
-    info!("Chain spec loaded successfully");
+    let chain_config =
+        Arc::new(load_or_create_chain_config(&validator_db, args.genesis_file.as_deref())?);
+    info!("Chain config loaded successfully");
 
     if let Some(list) = &args.block_list {
         let pipeline_defaults = stateless_core::PipelineConfig::default();
@@ -453,8 +479,11 @@ pub async fn run() -> Result<()> {
         let output_dir = args.block_list_output_dir.as_deref().unwrap_or(&work_dir);
 
         let fetcher = Arc::new(ValidatorFetcher::new(client.clone(), r2_witness));
-        let processor =
-            Arc::new(ValidatorProcessor { chain_spec, contract_cache, rpc_client: client.clone() });
+        let processor = Arc::new(ValidatorProcessor {
+            chain_config,
+            contract_cache,
+            rpc_client: client.clone(),
+        });
         let outcome = replay::run(list, output_dir, fetcher, processor, &config).await;
         info!(elapsed = ?start.elapsed(), "Block list replay finished");
         return outcome;
@@ -482,7 +511,7 @@ pub async fn run() -> Result<()> {
         r2_witness,
         validator_db,
         contract_cache,
-        chain_spec,
+        chain_config,
         pipeline_config,
     )
     .await;
@@ -710,5 +739,70 @@ mod tests {
         assert!(err.to_string().contains("STATELESS_VALIDATOR_WITNESS_ENDPOINT"), "{err}");
 
         assert_eq!(witness_apis(&parse(&[])).unwrap(), ["http://w"]);
+    }
+
+    /// Persisting only `{"config": <object>}` drops non-`alloy_genesis` top-level shapes like
+    /// `"alloc": []` (as well as large unused `alloc` maps) so `GENESIS_CONFIG` stays compact and
+    /// rollback-compatible with `alloy_genesis::Genesis` (`#[serde(default)]`).
+    #[test]
+    fn load_or_create_chain_config_normalizes_persisted_genesis_json() {
+        let (dir, store) = crate::test_support::temp_store();
+        let raw_path = stateless_test_utils::fixtures::TestFixtures::mainnet_shared()
+            .data_dir
+            .join("genesis.json");
+        let raw_doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&raw_path).unwrap()).unwrap();
+        let expected_config_json = raw_doc["config"].clone();
+        let expected = stateless_test_utils::fixtures::TestFixtures::mainnet_shared()
+            .load_chain_config()
+            .unwrap();
+
+        let genesis_with_array_alloc = serde_json::json!({
+            "config": expected_config_json,
+            "nonce": "0x0",
+            "gasLimit": "0x77359400",
+            "alloc": [],
+        });
+        let input_path = dir.path().join("genesis-array-alloc.json");
+        std::fs::write(&input_path, serde_json::to_vec(&genesis_with_array_alloc).unwrap())
+            .unwrap();
+
+        let loaded =
+            load_or_create_chain_config(&store, Some(input_path.to_str().unwrap())).unwrap();
+        assert_eq!(loaded, expected);
+
+        let stored_bytes = store.load_genesis().unwrap().expect("genesis persisted");
+        let stored_doc: serde_json::Value = serde_json::from_slice(&stored_bytes).unwrap();
+        let stored_obj = stored_doc.as_object().expect("stored genesis is a JSON object");
+        assert_eq!(
+            stored_obj.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["config"],
+            "persisted GENESIS_CONFIG must contain only the `config` key"
+        );
+        assert_eq!(stored_obj["config"], expected_config_json);
+
+        // Reloading from DB parses identically through `ChainConfig::from_genesis_json`.
+        assert_eq!(ChainConfig::from_genesis_json(&stored_bytes).unwrap(), expected);
+        assert_eq!(load_or_create_chain_config(&store, None).unwrap(), expected);
+    }
+
+    #[test]
+    fn normalize_genesis_json_rejects_missing_non_object_or_duplicate_config() {
+        for invalid in [
+            r#"{}"#,
+            r#"{"alloc": {}}"#,
+            r#"{"config": null}"#,
+            r#"{"config": []}"#,
+            r#"{"config": 42}"#,
+            r#"{"config": "bad"}"#,
+            r#"{"config": {}, "config": {}}"#,
+            r#"[]"#,
+            r#"{"config": {}, "alloc": [invalid}"#,
+        ] {
+            assert!(
+                normalize_genesis_json(invalid.as_bytes()).is_err(),
+                "expected normalize_genesis_json to reject: {invalid}",
+            );
+        }
     }
 }

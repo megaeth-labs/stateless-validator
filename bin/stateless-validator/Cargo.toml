@@ -13,7 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 # alloy
-alloy-genesis.workspace = true
 alloy-primitives.workspace = true
 alloy-rpc-types-eth.workspace = true
 
@@ -37,6 +36,7 @@ clap = { workspace = true, features = ["env"] }
 eyre.workspace = true
 metrics.workspace = true
 redb.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
