@@ -119,25 +119,79 @@ pub(super) enum AttemptCap {
     /// Every attempt gets `min(cap, remaining budget)` — the general shape: the cap detects
     /// a stalled provider, and near the deadline an attempt may use everything left.
     Fixed(Duration),
-    /// Deadline-bound attempts get `min(ceiling, remaining / 2)`, recomputed when the
-    /// attempt starts — after any permit wait — while the round either still has an untried
-    /// provider to rotate to (`remaining_in_round > 0`) or already has a healthy `Ok(None)`
-    /// settlement (`unresolved < n`). The first clause buys rotation budget for untried
-    /// providers; the second bounds a speculative last-slot probe so a TCP-stalled backup
-    /// cannot hold the client, semaphore permit, and admission slot for the full remaining
-    /// deadline once a healthy provider already answered `null`/unmined. When neither holds
-    /// (the last hop of an all-failing or non-probe round, and every hop of a single-provider
-    /// chain), the attempt takes the remainder whole under the ceiling so a slow-but-honest
-    /// transfer is never prematurely cut. The halving also yields once half the remainder
-    /// drops below [`MIN_RESERVE_HALF_ATTEMPT`] (a window that small buys no useful follow-up
-    /// hop). Without a deadline the ceiling alone applies.
+    /// Deadline-bound attempts reserve budget via halving, recomputed when the attempt starts
+    /// — after any permit wait — using two distinct floors:
+    /// - While untried providers remain in the round (`remaining_in_round > 0`), the window is
+    ///   `remaining / 2` (capped at `ceiling`), yielding to the full `remaining` once `remaining /
+    ///   2 < MIN_RESERVE_HALF_ATTEMPT` (`25ms`). This buys rotation budget for untried providers.
+    /// - On the final provider slot after at least one earlier healthy provider already settled
+    ///   `Ok(None)` (`remaining_in_round == 0 && unresolved < n`), no untried provider remains:
+    ///   tight remaining budgets (`<= FINAL_SLOT_RESERVE_HALF_MIN_ATTEMPT`, `2s`) are handed whole
+    ///   to the last provider rather than halved, so an honest response is not prematurely cut off
+    ///   as `Timeout` and genuine deadline exhaustion hits `DeadlineClamped` ->
+    ///   `Err(RpcDeadlineExceeded)`. Multi-second budgets (`> 2s`, e.g. 13s `block_fetch_timeout`)
+    ///   are bounded to `(remaining / 2).max(FINAL_SLOT_RESERVE_HALF_MIN_ATTEMPT)` (capped at
+    ///   `ceiling`), staying strictly below `remaining` so a TCP-stalled backup trips `Timeout` and
+    ///   settles cleanly as `Ok(None)` before the deadline fires.
+    /// - When neither holds (the last hop of an all-failing or non-probe round, and every hop of a
+    ///   single-provider chain), the attempt takes `remaining` whole under `ceiling` so a
+    ///   slow-but-honest transfer is never prematurely cut.
+    ///
+    /// Without a deadline the ceiling alone applies.
     ReserveHalf { ceiling: Duration },
 }
 
-/// Smallest attempt window worth reserving budget past: below this an RPC round trip cannot
-/// complete anyway, so [`AttemptCap::ReserveHalf`] hands the tail to one final attempt instead of
-/// splitting it into unwinnable micro-attempts.
+/// Smallest attempt window worth reserving budget past when untried providers remain in the
+/// round: below this an RPC round trip cannot complete anyway, so [`AttemptCap::ReserveHalf`]
+/// hands the tail to one final attempt instead of splitting it into unwinnable micro-attempts.
 const MIN_RESERVE_HALF_ATTEMPT: Duration = Duration::from_millis(25);
+
+/// Minimum attempt window reserved for the final provider slot (`remaining_in_round == 0`) when
+/// at least one earlier healthy provider already settled `Ok(None)` (`unresolved < n`).
+///
+/// Tight remaining budgets (`<= 2s`) are handed whole to the last provider instead of being
+/// halved, while multi-second budgets (`> 2s`) are capped at `(remaining / 2).max(2s)` (under
+/// `ceiling`) so a TCP-stalled backup still settles cleanly as `Ok(None)` before the deadline.
+pub(super) const FINAL_SLOT_RESERVE_HALF_MIN_ATTEMPT: Duration = Duration::from_secs(2);
+
+impl AttemptCap {
+    /// Computes the per-attempt timeout window for the current provider slot.
+    pub(super) fn window(
+        &self,
+        remaining: Option<Duration>,
+        remaining_in_round: usize,
+        unresolved: usize,
+        total_providers: usize,
+    ) -> Duration {
+        match (remaining, self) {
+            (None, AttemptCap::Fixed(cap) | AttemptCap::ReserveHalf { ceiling: cap }) => *cap,
+            (Some(rem), AttemptCap::Fixed(cap)) => rem.min(*cap),
+            (Some(rem), AttemptCap::ReserveHalf { ceiling }) => {
+                let raw = if remaining_in_round > 0 {
+                    // Untried providers remain in this round: reserve half of the remaining
+                    // budget for rotation unless half drops below `MIN_RESERVE_HALF_ATTEMPT`.
+                    let half = rem / 2;
+                    if half >= MIN_RESERVE_HALF_ATTEMPT { half } else { rem }
+                } else if unresolved < total_providers {
+                    // Final provider slot after a healthy provider already settled `Ok(None)`:
+                    // hand tight budgets (`<= FINAL_SLOT_RESERVE_HALF_MIN_ATTEMPT`) whole to the
+                    // last provider; only bound multi-second budgets so a TCP-stalled backup
+                    // trips `Timeout` and settles cleanly before the deadline fires.
+                    if rem > FINAL_SLOT_RESERVE_HALF_MIN_ATTEMPT {
+                        (rem / 2).max(FINAL_SLOT_RESERVE_HALF_MIN_ATTEMPT)
+                    } else {
+                        rem
+                    }
+                } else {
+                    // Last hop of an all-failing or non-probe round, or a single-provider pool:
+                    // take the remainder whole under `ceiling`.
+                    rem
+                };
+                raw.min(*ceiling)
+            }
+        }
+    }
+}
 
 /// Runs a round-robin RPC call with round-level exponential backoff and an optional deadline.
 ///
@@ -195,12 +249,15 @@ where
 ///   healthy provider as settled (`unresolved -= 1`), and advances immediately to the remaining
 ///   providers in the round; once every provider answers `Ok(None)` (`unresolved == 0`), the call
 ///   returns `Ok(None)` without sleeping.
-/// - Transient errors and per-attempt timeouts rotate immediately to the remaining providers in the
-///   round. If the round finishes with at least one healthy provider having settled `Ok(None)`
-///   (`unresolved < n`), the call settles cleanly to `Ok(None)` — even if the final slot's attempt
-///   was clamped by `deadline` (`DeadlineClamped` with `remaining_in_round == 0 && unresolved < n`)
-///   — rather than failing with [`RpcDeadlineExceeded`] or retrying failing backups across
-///   unbounded or full-deadline rounds (which would turn N-endpoint HA into an N-of-N SPOF).
+/// - Transient errors and genuine per-attempt timeouts (`RpcAttemptOutcome::Timeout`) rotate
+///   immediately to the remaining providers in the round. If the round finishes with at least one
+///   healthy provider having settled `Ok(None)` (`unresolved < n`) and the caller's deadline has
+///   not elapsed, the call settles cleanly to `Ok(None)` rather than retrying failing backups
+///   across unbounded or full-deadline rounds (which would turn N-endpoint HA into an N-of-N SPOF).
+/// - Whenever `deadline` itself elapses (`BeforeAttempt`, `PermitWaitClamped`, `DeadlineClamped`,
+///   or `BeforeBackoff`), the loop always records the deadline give-up and returns
+///   `Err(RpcDeadlineExceeded)` — even on the final slot after an earlier `Ok(None)` — so callers
+///   never confuse deadline exhaustion with an actual miss.
 /// - Only when **every** provider fails in a round (`unresolved == n`, zero healthy providers
 ///   answered `Ok(None)`) does the loop sleep for round-level exponential backoff (capped at
 ///   `policy.max`, with jitter up to 50%) and start another round up to `deadline`.
@@ -350,28 +407,8 @@ where
             // the retry loop. With `deadline = Some(d)` the window is further clamped so we
             // never sleep past the caller's budget; `ReserveHalf` recomputes its halving
             // here, post-permit, so queue time already spent cannot inflate the window.
-            let attempt_timeout = match (deadline, &attempt_cap) {
-                (None, AttemptCap::Fixed(cap) | AttemptCap::ReserveHalf { ceiling: cap }) => *cap,
-                (Some(d), AttemptCap::Fixed(cap)) => {
-                    d.saturating_duration_since(Instant::now()).min(*cap)
-                }
-                (Some(d), AttemptCap::ReserveHalf { ceiling }) => {
-                    let remaining = d.saturating_duration_since(Instant::now());
-                    let half = remaining / 2;
-                    // Halve while this round still has an untried provider — reserving budget
-                    // for rotation — or while a healthy provider has already settled `Ok(None)`
-                    // (`unresolved < n`), so a TCP-stalled last-slot backup on a speculative
-                    // fresh-tip probe cannot hold the client, semaphore permit, and admission
-                    // slot for the entire remaining deadline. The halving yields once half the
-                    // remainder drops below `MIN_RESERVE_HALF_ATTEMPT`. When neither holds (the
-                    // last hop of an all-failing or non-probe round, and every hop of a
-                    // single-provider chain), take the remainder whole under the ceiling so a
-                    // slow-but-honest transfer is never prematurely cut.
-                    let should_halve = remaining_in_round > 0 || unresolved < n;
-                    if should_halve && half >= MIN_RESERVE_HALF_ATTEMPT { half } else { remaining }
-                        .min(*ceiling)
-                }
-            };
+            let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let attempt_timeout = attempt_cap.window(remaining, remaining_in_round, unresolved, n);
             // Classify the attempt into a value or a (typed error, reason) pair, so the failure
             // reason — a returned error vs a per-attempt stall — survives to the metrics and logs.
             let attempt: std::result::Result<Option<T>, (eyre::Error, RpcAttemptOutcome)> =
@@ -475,16 +512,12 @@ where
                 m.on_rpc_attempt(method, provider_label, outcome, attempt_elapsed.as_secs_f64());
             }
 
-            // Abort on `DeadlineClamped` whenever untried providers still remain in this round
-            // (`remaining_in_round > 0` — settling `Ok(None)` without contacting them could hide
-            // a synced replica) or zero healthy providers settled `Ok(None)` (`unresolved == n`).
-            // Once every provider in the round has been contacted (`remaining_in_round == 0`) and
-            // at least one healthy provider already settled `Ok(None)` (`unresolved < n`), fall
-            // through to the end-of-round `Ok(None)` settlement instead of reporting a deadline
-            // failure.
-            if outcome == RpcAttemptOutcome::DeadlineClamped &&
-                (remaining_in_round > 0 || unresolved == n)
-            {
+            // Always abort on `DeadlineClamped`: the caller's deadline fired before this provider
+            // could finish, so even on the final slot after an earlier `Ok(None)` we must not
+            // silently settle `Ok(None)` and conflate deadline exhaustion with a genuine miss.
+            // Returning `Err(RpcDeadlineExceeded)` keeps timeout metrics and downstream RPC error
+            // codes truthful and consistent with `PermitWaitClamped` when `0ms` remains.
+            if outcome == RpcAttemptOutcome::DeadlineClamped {
                 return Err(record_deadline(
                     GiveUpPhase::AttemptClamped {
                         provider: provider_label,
@@ -495,23 +528,42 @@ where
                 ));
             }
 
+            let has_next = remaining_in_round > 0;
             if outcome == RpcAttemptOutcome::Timeout {
                 // Stalled but budget remains. Always WARN, regardless of round — a stalled
                 // provider (TCP-accept-no-reply) is the failure mode this guard exists to catch,
                 // and ops need to see it on round 0 instead of waiting for the round-3 escalation.
-                warn!(
-                    method = method.as_str(),
-                    provider = %provider_label,
-                    round,
-                    attempt_timeout_ms = attempt_timeout.as_millis() as u64,
-                    "RPC provider stalled past per-attempt timeout, rotating",
-                );
+                let attempt_timeout_ms = attempt_timeout.as_millis() as u64;
+                if has_next {
+                    warn!(
+                        method = method.as_str(),
+                        provider = %provider_label,
+                        round,
+                        attempt_timeout_ms,
+                        "RPC provider stalled past per-attempt timeout, rotating",
+                    );
+                } else if unresolved < n {
+                    warn!(
+                        method = method.as_str(),
+                        provider = %provider_label,
+                        round,
+                        attempt_timeout_ms,
+                        "RPC final provider slot timed out, settling",
+                    );
+                } else {
+                    warn!(
+                        method = method.as_str(),
+                        provider = %provider_label,
+                        round,
+                        attempt_timeout_ms,
+                        "RPC final provider slot timed out, retrying after backoff",
+                    );
+                }
             }
 
             // Only count a retry when another attempt will actually follow: either another
             // provider in this round (`has_next`) or a subsequent round (`unresolved == n`,
             // meaning zero providers have settled with `Ok(None)` yet).
-            let has_next = remaining_in_round > 0;
             if (has_next || unresolved == n) &&
                 let Some(m) = metrics
             {

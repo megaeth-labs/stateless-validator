@@ -91,11 +91,12 @@ pub struct RpcClientConfig {
     /// timing out the attempt rotates `round_robin_with_backoff` to the next provider.
     /// With `deadline = Some(d)`, nullable/unmined data probes (`find_header_with_deadline`,
     /// `get_transaction_by_hash_with_deadline`) run under `AttemptCap::ReserveHalf` (halving the
-    /// remaining budget while untried providers remain or after a healthy provider already settled
-    /// `Ok(None)`, capped at `per_attempt_timeout`), while non-probe data fetches (`get_block`,
-    /// `get_header`, `get_code`, `get_latest_block_number`) retain `AttemptCap::Fixed` so honest
-    /// slow transfers (such as large full-block fetches taking more than half the remaining
-    /// budget) are not prematurely cut and duplicated across providers.
+    /// remaining budget while untried providers remain, and bounding multi-second final-slot
+    /// budgets above the 2s final-slot floor after a healthy provider already settled `Ok(None)`,
+    /// capped at `per_attempt_timeout`), while non-probe data fetches (`get_block`, `get_header`,
+    /// `get_code`, `get_latest_block_number`) retain `AttemptCap::Fixed` so honest slow transfers
+    /// (such as large full-block fetches taking more than half the remaining budget) are not
+    /// prematurely cut and duplicated across providers.
     pub per_attempt_timeout: Duration,
     /// Witness-specific override of [`Self::per_attempt_timeout`], applied only when the
     /// logical call carries a deadline. `None` inherits `per_attempt_timeout`.
@@ -511,11 +512,14 @@ impl RpcClient {
     /// Runs under [`AttemptCap::ReserveHalf`] with `ceiling = per_attempt_timeout`: when
     /// `deadline = Some(_)` and `per_attempt_timeout` exceeds the caller's deadline (e.g. default
     /// 20s vs `debug-trace-server`'s 13s `block_fetch_timeout`), a TCP-stalled provider cannot
-    /// swallow the entire budget while untried providers remain or hold the client for the full
-    /// deadline on a speculative last-slot probe after a healthy provider already answered
-    /// `null`/unmined. Non-probe data fetches (`get_block`, `get_header`, `get_code`,
-    /// `get_latest_block_number`) use [`Self::call_with_finish`] under [`AttemptCap::Fixed`]
-    /// instead so honest slow transfers are not prematurely cut at `remaining / 2`.
+    /// swallow the entire budget while untried providers remain, and on multi-second budgets
+    /// (`> 2s`) a TCP-stalled final-slot backup after a healthy `null`/unmined answer is still
+    /// bounded to `Timeout` so it settles cleanly without consuming the full deadline. Tight
+    /// final-slot budgets (`<= 2s`) are handed whole to the last provider so honest responses are
+    /// not prematurely cut, and any `DeadlineClamped` attempt returns `Err(RpcDeadlineExceeded)`.
+    /// Non-probe data fetches (`get_block`, `get_header`, `get_code`, `get_latest_block_number`)
+    /// use [`Self::call_with_finish`] under [`AttemptCap::Fixed`] instead so honest slow transfers
+    /// are not prematurely cut at `remaining / 2`.
     async fn call_data_probe<W: Send + 'static, T: Send + 'static, FFin>(
         &self,
         method: RpcMethod,

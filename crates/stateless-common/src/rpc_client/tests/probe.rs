@@ -933,77 +933,45 @@ async fn data_probe_reserve_half_rotates_past_stalled_provider() {
 }
 
 /// All-slot HA regression for `round_robin_probe` + `AttemptCap::ReserveHalf`:
-/// regardless of which `rr_start` (`0..N`) a call begins on — including when a TCP-stalled
-/// backup lands on the final slot (`remaining_in_round == 0`) after healthy provider(s) already
-/// settled `Ok(None)` (`unresolved < n`) — the probe must settle cleanly to `Ok(None)` (or
-/// `Ok(Err(pending))` for pending txs) without blowing the deadline or recording a deadline
-/// give-up, and `ReserveHalf` must bound the stalled final slot so it finishes as `Timeout`
-/// rather than holding the client for the full remaining deadline.
+/// on a multi-second budget (`> FINAL_SLOT_RESERVE_HALF_MIN_ATTEMPT = 2s`, matching the
+/// production 13s `block_fetch_timeout` < 20s `per_attempt_timeout` regime), regardless of which
+/// `rr_start` (`0..N`) a call begins on — including when a TCP-stalled backup lands on the final
+/// slot (`remaining_in_round == 0`) after healthy provider(s) already settled `Ok(None)`
+/// (`unresolved < n`) — `ReserveHalf` bounds the stalled final slot to `max(remaining / 2, 2s)`
+/// (`< remaining`) so it finishes as `Timeout` and settles cleanly to `Ok(None)` (or
+/// `Ok(Err(pending))`) without blowing the deadline or recording a deadline give-up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn data_probe_stalled_provider_settles_across_all_rr_starts() {
     let (_, pending, tx_hash, _) = fixture_mined_and_pending_tx();
     let (_stalled_listener, url_stalled) = start_stalled_tcp_endpoint();
 
-    // `per_attempt_timeout (1000ms) > budget (500ms)`, matching the 20s vs 13s ratio:
-    // `ReserveHalf` bounds the stalled slot to ~250ms (`remaining / 2`) in EVERY position,
-    // leaving ~250ms of headroom so the stalled attempt records `Timeout`, not `DeadlineClamped`.
+    // `per_attempt_timeout (6s) > budget (2.8s) > FINAL_SLOT_RESERVE_HALF_MIN_ATTEMPT (2s)`:
+    // non-final stalled slots get ~1.4s (`remaining / 2`), and final stalled slots get 2.0s
+    // (`max(remaining / 2, 2s) < 2.8s`), leaving ~800ms of headroom so every stalled attempt
+    // records `Timeout` and settles cleanly instead of hitting `DeadlineClamped`.
+    // The 5 independent client matrices run concurrently via `tokio::join!` so wall time stays
+    // bounded by the single longest 3-node matrix (~4.8s).
     let cfg = || RpcClientConfig {
-        per_attempt_timeout: Duration::from_millis(1000),
+        per_attempt_timeout: Duration::from_secs(6),
         rpc_retry: BackoffPolicy::new(Duration::from_secs(10), Duration::from_secs(10)),
         ..RpcClientConfig::trace_server()
     };
-    let budget = Duration::from_millis(500);
+    let budget = Duration::from_millis(2800);
     let unknown_hash = B256::repeat_byte(0xf1);
 
-    // 1. 2-endpoint HA `[healthy_null, stalled]` across both `rr_start = 0` and `rr_start = 1` for
-    //    `find_header_with_deadline`.
-    let (h_null, url_null, null_hits) = start_header_by_hash_rpc(None, 0).await;
-    let (client, metrics) =
-        metered_client(&[url_null.as_str(), url_stalled.as_str()], &[url_null.as_str()], cfg());
-    for rr_start in 0..2 {
-        let res = client
-            .find_header_with_deadline(unknown_hash.into(), true, Some(Instant::now() + budget))
-            .await
-            .unwrap_or_else(|e| panic!("2-node find_header rr_start={rr_start} failed: {e}"));
-        assert!(res.is_none(), "2-node find_header rr_start={rr_start} must settle Ok(None)");
-    }
-    assert_eq!(null_hits.load(Ordering::Relaxed), 2);
-    assert!(metrics.deadlines.lock().unwrap().is_empty(), "must record zero deadline give-ups");
-    {
-        let attempts = metrics.attempts.lock().unwrap();
-        let stalled_outcomes: Vec<_> =
-            attempts.iter().filter(|(_, p, _)| p.starts_with("1:")).map(|(_, _, o)| *o).collect();
-        assert_eq!(
-            stalled_outcomes,
-            vec![RpcAttemptOutcome::Timeout, RpcAttemptOutcome::Timeout],
-            "ReserveHalf must bound stalled slot in both rr_start=0 (last) and rr_start=1 (first)",
-        );
-    }
-    h_null.stop().unwrap();
-
-    // 2. 2-endpoint HA `[healthy_null, stalled]` and `[healthy_pending, stalled]` across both
-    //    `rr_start = 0..2` for `get_transaction_by_hash_with_deadline`.
-    for (resp, expect_pending) in [(None, false), (Some(pending), true)] {
-        let (h_ok, url_ok, ok_hits) = start_tx_by_hash_rpc(resp, 0).await;
+    let two_node_header = async {
+        let (h_null, url_null, null_hits) = start_header_by_hash_rpc(None, 0).await;
         let (client, metrics) =
-            metered_client(&[url_ok.as_str(), url_stalled.as_str()], &[url_ok.as_str()], cfg());
+            metered_client(&[url_null.as_str(), url_stalled.as_str()], &[url_null.as_str()], cfg());
         for rr_start in 0..2 {
-            let settled = client
-                .get_transaction_by_hash_with_deadline(tx_hash, Some(Instant::now() + budget))
+            let res = client
+                .find_header_with_deadline(unknown_hash.into(), true, Some(Instant::now() + budget))
                 .await
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "2-node get_tx (pending={expect_pending}) rr_start={rr_start} failed: {e}"
-                    )
-                });
-            if expect_pending {
-                assert!(settled.unwrap_err().to_string().contains("is pending"));
-            } else {
-                assert!(settled.unwrap().is_none());
-            }
+                .unwrap_or_else(|e| panic!("2-node find_header rr_start={rr_start} failed: {e}"));
+            assert!(res.is_none(), "2-node find_header rr_start={rr_start} must settle Ok(None)");
         }
-        assert_eq!(ok_hits.load(Ordering::Relaxed), 2);
-        assert!(metrics.deadlines.lock().unwrap().is_empty());
+        assert_eq!(null_hits.load(Ordering::Relaxed), 2);
+        assert!(metrics.deadlines.lock().unwrap().is_empty(), "must record zero deadline give-ups");
         {
             let attempts = metrics.attempts.lock().unwrap();
             let stalled_outcomes: Vec<_> = attempts
@@ -1014,110 +982,331 @@ async fn data_probe_stalled_provider_settles_across_all_rr_starts() {
             assert_eq!(
                 stalled_outcomes,
                 vec![RpcAttemptOutcome::Timeout, RpcAttemptOutcome::Timeout],
-                "pending={expect_pending}: stalled slot must bound to Timeout across all rr_starts",
+                "ReserveHalf must bound stalled slot in both rr_start=0 (last) and rr_start=1 (first)",
             );
         }
-        h_ok.stop().unwrap();
-    }
+        h_null.stop().unwrap();
+    };
 
-    // 3. 3-endpoint HA `[n0, stalled, n2]` across EVERY `rr_start = 0, 1, 2` (including `rr_start =
-    //    2`, where order is `n2 -> n0 -> stalled`) for both `find_header` and `get_tx`.
-    let (h_n0, url_n0, n0_hits) = start_header_by_hash_rpc(None, 0).await;
-    let (h_n2, url_n2, n2_hits) = start_header_by_hash_rpc(None, 0).await;
-    let (client, metrics) = metered_client(
-        &[url_n0.as_str(), url_stalled.as_str(), url_n2.as_str()],
-        &[url_n0.as_str()],
-        cfg(),
-    );
-    for rr_start in 0..3 {
-        let res = client
-            .find_header_with_deadline(unknown_hash.into(), true, Some(Instant::now() + budget))
-            .await
-            .unwrap_or_else(|e| panic!("3-node find_header rr_start={rr_start} failed: {e}"));
-        assert!(res.is_none(), "3-node find_header rr_start={rr_start} must settle Ok(None)");
-    }
-    assert_eq!((n0_hits.load(Ordering::Relaxed), n2_hits.load(Ordering::Relaxed)), (3, 3));
-    assert!(metrics.deadlines.lock().unwrap().is_empty());
-    {
-        let attempts = metrics.attempts.lock().unwrap();
-        let stalled_outcomes: Vec<_> =
-            attempts.iter().filter(|(_, p, _)| p.starts_with("1:")).map(|(_, _, o)| *o).collect();
-        assert_eq!(stalled_outcomes, vec![RpcAttemptOutcome::Timeout; 3]);
-    }
-    h_n0.stop().unwrap();
-    h_n2.stop().unwrap();
+    let two_node_tx = |resp: Option<Transaction>, expect_pending: bool| {
+        let url_stalled = url_stalled.clone();
+        async move {
+            let (h_ok, url_ok, ok_hits) = start_tx_by_hash_rpc(resp, 0).await;
+            let (client, metrics) =
+                metered_client(&[url_ok.as_str(), url_stalled.as_str()], &[url_ok.as_str()], cfg());
+            for rr_start in 0..2 {
+                let settled = client
+                    .get_transaction_by_hash_with_deadline(tx_hash, Some(Instant::now() + budget))
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "2-node get_tx (pending={expect_pending}) rr_start={rr_start} failed: {e}"
+                        )
+                    });
+                if expect_pending {
+                    assert!(settled.unwrap_err().to_string().contains("is pending"));
+                } else {
+                    assert!(settled.unwrap().is_none());
+                }
+            }
+            assert_eq!(ok_hits.load(Ordering::Relaxed), 2);
+            assert!(metrics.deadlines.lock().unwrap().is_empty());
+            {
+                let attempts = metrics.attempts.lock().unwrap();
+                let stalled_outcomes: Vec<_> = attempts
+                    .iter()
+                    .filter(|(_, p, _)| p.starts_with("1:"))
+                    .map(|(_, _, o)| *o)
+                    .collect();
+                assert_eq!(
+                    stalled_outcomes,
+                    vec![RpcAttemptOutcome::Timeout, RpcAttemptOutcome::Timeout],
+                    "pending={expect_pending}: stalled slot must bound to Timeout across all rr_starts",
+                );
+            }
+            h_ok.stop().unwrap();
+        }
+    };
 
-    let (h_n0, url_n0, n0_hits) = start_tx_by_hash_rpc(None, 0).await;
-    let (h_n2, url_n2, n2_hits) = start_tx_by_hash_rpc(None, 0).await;
-    let (client, metrics) = metered_client(
-        &[url_n0.as_str(), url_stalled.as_str(), url_n2.as_str()],
-        &[url_n0.as_str()],
-        cfg(),
+    let three_node_header = async {
+        let (h_n0, url_n0, n0_hits) = start_header_by_hash_rpc(None, 0).await;
+        let (h_n2, url_n2, n2_hits) = start_header_by_hash_rpc(None, 0).await;
+        let (client, metrics) = metered_client(
+            &[url_n0.as_str(), url_stalled.as_str(), url_n2.as_str()],
+            &[url_n0.as_str()],
+            cfg(),
+        );
+        for rr_start in 0..3 {
+            let res = client
+                .find_header_with_deadline(unknown_hash.into(), true, Some(Instant::now() + budget))
+                .await
+                .unwrap_or_else(|e| panic!("3-node find_header rr_start={rr_start} failed: {e}"));
+            assert!(res.is_none(), "3-node find_header rr_start={rr_start} must settle Ok(None)");
+        }
+        assert_eq!((n0_hits.load(Ordering::Relaxed), n2_hits.load(Ordering::Relaxed)), (3, 3));
+        assert!(metrics.deadlines.lock().unwrap().is_empty());
+        {
+            let attempts = metrics.attempts.lock().unwrap();
+            let stalled_outcomes: Vec<_> = attempts
+                .iter()
+                .filter(|(_, p, _)| p.starts_with("1:"))
+                .map(|(_, _, o)| *o)
+                .collect();
+            assert_eq!(stalled_outcomes, vec![RpcAttemptOutcome::Timeout; 3]);
+        }
+        h_n0.stop().unwrap();
+        h_n2.stop().unwrap();
+    };
+
+    let three_node_tx = async {
+        let (h_n0, url_n0, n0_hits) = start_tx_by_hash_rpc(None, 0).await;
+        let (h_n2, url_n2, n2_hits) = start_tx_by_hash_rpc(None, 0).await;
+        let (client, metrics) = metered_client(
+            &[url_n0.as_str(), url_stalled.as_str(), url_n2.as_str()],
+            &[url_n0.as_str()],
+            cfg(),
+        );
+        for rr_start in 0..3 {
+            let res = client
+                .get_transaction_by_hash_with_deadline(tx_hash, Some(Instant::now() + budget))
+                .await
+                .unwrap_or_else(|e| panic!("3-node get_tx rr_start={rr_start} failed: {e}"))
+                .expect("must not report pending");
+            assert!(res.is_none(), "3-node get_tx rr_start={rr_start} must settle Ok(None)");
+        }
+        assert_eq!((n0_hits.load(Ordering::Relaxed), n2_hits.load(Ordering::Relaxed)), (3, 3));
+        assert!(metrics.deadlines.lock().unwrap().is_empty());
+        {
+            let attempts = metrics.attempts.lock().unwrap();
+            let stalled_outcomes: Vec<_> = attempts
+                .iter()
+                .filter(|(_, p, _)| p.starts_with("1:"))
+                .map(|(_, _, o)| *o)
+                .collect();
+            assert_eq!(stalled_outcomes, vec![RpcAttemptOutcome::Timeout; 3]);
+        }
+        h_n0.stop().unwrap();
+        h_n2.stop().unwrap();
+    };
+
+    tokio::join!(
+        two_node_header,
+        two_node_tx(None, false),
+        two_node_tx(Some(pending), true),
+        three_node_header,
+        three_node_tx,
     );
-    for rr_start in 0..3 {
-        let res = client
-            .get_transaction_by_hash_with_deadline(tx_hash, Some(Instant::now() + budget))
-            .await
-            .unwrap_or_else(|e| panic!("3-node get_tx rr_start={rr_start} failed: {e}"))
-            .expect("must not report pending");
-        assert!(res.is_none(), "3-node get_tx rr_start={rr_start} must settle Ok(None)");
-    }
-    assert_eq!((n0_hits.load(Ordering::Relaxed), n2_hits.load(Ordering::Relaxed)), (3, 3));
-    assert!(metrics.deadlines.lock().unwrap().is_empty());
-    {
-        let attempts = metrics.attempts.lock().unwrap();
-        let stalled_outcomes: Vec<_> =
-            attempts.iter().filter(|(_, p, _)| p.starts_with("1:")).map(|(_, _, o)| *o).collect();
-        assert_eq!(stalled_outcomes, vec![RpcAttemptOutcome::Timeout; 3]);
-    }
-    h_n0.stop().unwrap();
-    h_n2.stop().unwrap();
 }
 
-/// When the remaining budget drops below `2 * MIN_RESERVE_HALF_ATTEMPT` (50ms), `ReserveHalf`
-/// hands the full remaining tail to the attempt so a stalled endpoint hits `DeadlineClamped`:
-/// 1. `[healthy_null, stalled]` (`rr_start = 0`, `remaining_in_round == 0 && unresolved < n`):
-///    every provider was tried and a healthy provider settled `Ok(None)`, so `DeadlineClamped`
-///    falls through cleanly to `Ok(None)` without recording a deadline give-up or spurious retry.
-/// 2. `[healthy_null, stalled, synced]` (`rr_start = 0`, `remaining_in_round == 1 > 0`): an untried
-///    provider (`synced`) remains, so `DeadlineClamped` must still surface
-///    `Err(RpcDeadlineExceeded)` rather than returning a false `Ok(None)`.
+/// Exact boundary tests for `AttemptCap::window` (including the 2s final-slot floor
+/// `FINAL_SLOT_RESERVE_HALF_MIN_ATTEMPT`):
+/// - With untried providers left (`remaining_in_round > 0`), halves down to 25ms.
+/// - On the final slot after a healthy `Ok(None)` (`remaining_in_round == 0 && unresolved < n`),
+///   hands budgets `<= 2s` (e.g. 30ms, 49ms, 120ms, 2s) whole to the last provider and bounds
+///   budgets `> 2s` to `(remaining / 2).max(2s)` under `ceiling`.
+/// - On the final slot with `unresolved == n` (all failing / non-probe / single-provider), takes
+///   `remaining` whole under `ceiling`.
+#[test]
+fn reserve_half_window_math_and_final_slot_floor() {
+    use super::retry::FINAL_SLOT_RESERVE_HALF_MIN_ATTEMPT;
+
+    assert_eq!(FINAL_SLOT_RESERVE_HALF_MIN_ATTEMPT, Duration::from_secs(2));
+    let cap = AttemptCap::ReserveHalf { ceiling: Duration::from_secs(20) };
+    let ms = Duration::from_millis;
+
+    // Deadline-less always uses the ceiling.
+    assert_eq!(cap.window(None, 1, 2, 2), Duration::from_secs(20));
+    assert_eq!(cap.window(None, 0, 1, 2), Duration::from_secs(20));
+
+    // Untried providers remaining (`remaining_in_round > 0`): 25ms floor.
+    assert_eq!(cap.window(Some(ms(40)), 1, 2, 2), ms(40));
+    assert_eq!(cap.window(Some(ms(50)), 1, 2, 2), ms(25));
+    assert_eq!(cap.window(Some(ms(120)), 1, 1, 3), ms(60));
+    assert_eq!(cap.window(Some(ms(13_000)), 1, 2, 2), ms(6_500));
+    assert_eq!(cap.window(Some(ms(50_000)), 1, 2, 2), ms(20_000));
+
+    // Final slot after healthy `Ok(None)` (`remaining_in_round == 0 && unresolved < n`): 2s floor.
+    for tight in [ms(30), ms(49), ms(120), ms(1_999), ms(2_000)] {
+        assert_eq!(
+            cap.window(Some(tight), 0, 1, 2),
+            tight,
+            "tight final-slot budget {tight:?} must be handed whole",
+        );
+    }
+    assert_eq!(cap.window(Some(ms(2_001)), 0, 1, 2), ms(2_000));
+    assert_eq!(cap.window(Some(ms(3_000)), 0, 1, 2), ms(2_000));
+    assert_eq!(cap.window(Some(ms(4_000)), 0, 1, 2), ms(2_000));
+    assert_eq!(cap.window(Some(ms(5_000)), 0, 1, 2), ms(2_500));
+    assert_eq!(cap.window(Some(ms(13_000)), 0, 1, 2), ms(6_500));
+    assert_eq!(cap.window(Some(ms(50_000)), 0, 1, 2), ms(20_000));
+
+    // Tight ceiling still caps the final-slot floor.
+    let small_cap = AttemptCap::ReserveHalf { ceiling: Duration::from_secs(1) };
+    assert_eq!(small_cap.window(Some(ms(3_000)), 0, 1, 2), ms(1_000));
+
+    // Final slot with `unresolved == n` (all failing / non-probe / single-provider): whole under
+    // ceiling regardless of budget size.
+    assert_eq!(cap.window(Some(ms(120)), 0, 2, 2), ms(120));
+    assert_eq!(cap.window(Some(ms(13_000)), 0, 2, 2), ms(13_000));
+    assert_eq!(cap.window(Some(ms(13_000)), 0, 1, 1), ms(13_000));
+    assert_eq!(cap.window(Some(ms(50_000)), 0, 2, 2), ms(20_000));
+}
+
+/// On a tight remaining budget (`<= FINAL_SLOT_RESERVE_HALF_MIN_ATTEMPT = 2s`) with
+/// `[lagging_null, synced_slow]`, the final slot receives the full remaining budget instead of
+/// being halved, so an honest response exceeding `budget / 2` succeeds (`Ok(Some(...))`) rather
+/// than timing out and falsely settling as `Ok(None)`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn data_probe_deadline_clamped_last_slot_settles_only_after_all_providers_tried() {
+async fn data_probe_final_slot_tight_budget_hands_full_remainder_to_last_provider() {
+    let known = consistent_header(456);
+    let (mined, _, tx_hash, block_hash) = fixture_mined_and_pending_tx();
+    let cfg = || RpcClientConfig {
+        per_attempt_timeout: Duration::from_secs(5),
+        rpc_retry: BackoffPolicy::new(Duration::from_secs(10), Duration::from_secs(10)),
+        ..RpcClientConfig::trace_server()
+    };
+    // `budget = 200ms <= 2s` and `delay = 120ms > budget / 2 (100ms)`: halving the final slot
+    // would cut off the synced provider at ~100ms and falsely settle `Ok(None)`; handing the full
+    // remaining budget lets the 120ms response succeed with 80ms of scheduling headroom.
+    let budget = Duration::from_millis(200);
+    let delay = Duration::from_millis(120);
+
+    // 1. `find_header_with_deadline` on `[lagging_null, synced_120ms]`.
+    let (h_lag, url_lag, lag_hits) = start_header_by_hash_rpc(None, 0).await;
+    let sync_hits = Arc::new(AtomicUsize::new(0));
+    let (h_sync, url_sync) = serve((known.clone(), Arc::clone(&sync_hits)), |m| {
+        m.register_async_method("eth_getHeaderByHash", move |_params, ctx, _| async move {
+            ctx.1.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(delay).await;
+            Ok::<Option<Header>, ErrorObjectOwned>(Some(ctx.0.clone()))
+        })
+        .unwrap();
+    })
+    .await;
+    let (client, metrics) =
+        metered_client(&[url_lag.as_str(), url_sync.as_str()], &[url_sync.as_str()], cfg());
+    let header = client
+        .find_header_with_deadline(known.hash.into(), true, Some(Instant::now() + budget))
+        .await
+        .expect("final slot must not time out when full remaining budget covers response")
+        .expect("synced final provider must supply header instead of settling Ok(None)");
+    assert_eq!(header.hash, known.hash);
+    assert_eq!((lag_hits.load(Ordering::Relaxed), sync_hits.load(Ordering::Relaxed)), (1, 1));
+    assert!(metrics.deadlines.lock().unwrap().is_empty());
+    assert!(metrics.retries.lock().unwrap().is_empty());
+    assert_eq!(
+        metrics.attempts.lock().unwrap().iter().map(|(_, _, o)| *o).collect::<Vec<_>>(),
+        vec![RpcAttemptOutcome::Success, RpcAttemptOutcome::Success],
+    );
+    h_lag.stop().unwrap();
+    h_sync.stop().unwrap();
+
+    // 2. `get_transaction_by_hash_with_deadline` on `[lagging_null, synced_120ms]`.
+    let (h_lag, url_lag, lag_hits) = start_tx_by_hash_rpc(None, 0).await;
+    let sync_hits = Arc::new(AtomicUsize::new(0));
+    let (h_sync, url_sync) = serve((mined, Arc::clone(&sync_hits)), |m| {
+        m.register_async_method("eth_getTransactionByHash", move |_params, ctx, _| async move {
+            ctx.1.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(delay).await;
+            Ok::<Option<Transaction>, ErrorObjectOwned>(Some(ctx.0.clone()))
+        })
+        .unwrap();
+    })
+    .await;
+    let (client, metrics) =
+        metered_client(&[url_lag.as_str(), url_sync.as_str()], &[url_sync.as_str()], cfg());
+    let (_, got_block) = client
+        .get_transaction_by_hash_with_deadline(tx_hash, Some(Instant::now() + budget))
+        .await
+        .expect("final slot must not time out when full remaining budget covers response")
+        .expect("must not report pending")
+        .expect("synced final provider must supply mined tx instead of settling Ok(None)");
+    assert_eq!(got_block, block_hash);
+    assert_eq!((lag_hits.load(Ordering::Relaxed), sync_hits.load(Ordering::Relaxed)), (1, 1));
+    assert!(metrics.deadlines.lock().unwrap().is_empty());
+    assert!(metrics.retries.lock().unwrap().is_empty());
+    assert_eq!(
+        metrics.attempts.lock().unwrap().iter().map(|(_, _, o)| *o).collect::<Vec<_>>(),
+        vec![RpcAttemptOutcome::Success, RpcAttemptOutcome::Success],
+    );
+    h_lag.stop().unwrap();
+    h_sync.stop().unwrap();
+}
+
+/// `RpcAttemptOutcome::DeadlineClamped` ALWAYS records a deadline give-up and returns
+/// `Err(RpcDeadlineExceeded)` — even on the final slot (`remaining_in_round == 0 && unresolved <
+/// n`) after an earlier provider answered `Ok(None)`:
+/// 1. `[lagging_null, slow/stalled]` on a tight 30ms budget returns `Err(RpcDeadlineExceeded)`
+///    (NEVER silent `Ok(None)`) for both `find_header_with_deadline` and
+///    `get_transaction_by_hash_with_deadline`, recording `[Success, DeadlineClamped]` and the
+///    deadline give-up metric.
+/// 2. `[lagging_null, stalled, synced]` (mid-round, `remaining_in_round == 1 > 0`) also surfaces
+///    `Err(RpcDeadlineExceeded)` without contacting `synced`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_probe_deadline_clamped_always_returns_deadline_exceeded() {
     let known = consistent_header(321);
+    let (_, _, tx_hash, _) = fixture_mined_and_pending_tx();
     let (_stalled_listener, url_stalled) = start_stalled_tcp_endpoint();
     let cfg = || RpcClientConfig {
         per_attempt_timeout: Duration::from_millis(400),
         rpc_retry: BackoffPolicy::new(Duration::from_secs(10), Duration::from_secs(10)),
         ..RpcClientConfig::trace_server()
     };
-    // 40ms < 2 * MIN_RESERVE_HALF_ATTEMPT (50ms): `half < 25ms`, forcing the attempt window to
-    // equal `remaining` and deterministically producing `RpcAttemptOutcome::DeadlineClamped`.
-    let tight_budget = Duration::from_millis(40);
+    // 30ms < 2 * MIN_RESERVE_HALF_ATTEMPT (50ms) and <= FINAL_SLOT_RESERVE_HALF_MIN_ATTEMPT (2s):
+    // hands the remaining tail to the stalled slot, deterministically producing `DeadlineClamped`.
+    let tight_budget = Duration::from_millis(30);
 
-    // 1. Last slot (`remaining_in_round == 0 && unresolved < n`) -> settles `Ok(None)`.
+    // 1a. Last slot (`remaining_in_round == 0 && unresolved < n`) for `find_header_with_deadline`
+    //     -> `Err(RpcDeadlineExceeded)` (NOT silent `Ok(None)`).
     let (h_null, url_null, null_hits) = start_header_by_hash_rpc(None, 0).await;
     let (client, metrics) =
         metered_client(&[url_null.as_str(), url_stalled.as_str()], &[url_null.as_str()], cfg());
-    let res = client
+    let err = client
         .find_header_with_deadline(
             B256::repeat_byte(0xf2).into(),
             true,
             Some(Instant::now() + tight_budget),
         )
         .await
-        .expect("last-slot DeadlineClamped after healthy null must settle Ok(None)");
-    assert!(res.is_none());
+        .expect_err("last-slot DeadlineClamped must return RpcDeadlineExceeded, not Ok(None)");
+    assert_eq!(err.method, RpcMethod::EthGetHeader);
     assert_eq!(null_hits.load(Ordering::Relaxed), 1);
-    assert!(metrics.deadlines.lock().unwrap().is_empty(), "must not record deadline give-up");
-    assert!(metrics.retries.lock().unwrap().is_empty(), "must not count a retry on final slot");
+    assert_eq!(*metrics.deadlines.lock().unwrap(), vec![RpcMethod::EthGetHeader]);
+    assert!(
+        metrics.retries.lock().unwrap().is_empty(),
+        "must not count a retry on DeadlineClamped"
+    );
     {
         let outcomes: Vec<_> =
             metrics.attempts.lock().unwrap().iter().map(|(_, _, o)| *o).collect();
         assert_eq!(
             outcomes,
             vec![RpcAttemptOutcome::Success, RpcAttemptOutcome::DeadlineClamped],
-            "expected healthy_null(Success) -> stalled(DeadlineClamped)",
+            "expected lagging_null(Success) -> stalled(DeadlineClamped)",
+        );
+    }
+    h_null.stop().unwrap();
+
+    // 1b. Last slot (`remaining_in_round == 0 && unresolved < n`) for
+    //     `get_transaction_by_hash_with_deadline` -> `Err(RpcDeadlineExceeded)`.
+    let (h_null, url_null, null_hits) = start_tx_by_hash_rpc(None, 0).await;
+    let (client, metrics) =
+        metered_client(&[url_null.as_str(), url_stalled.as_str()], &[url_null.as_str()], cfg());
+    let err = client
+        .get_transaction_by_hash_with_deadline(tx_hash, Some(Instant::now() + tight_budget))
+        .await
+        .expect_err("last-slot tx DeadlineClamped must return RpcDeadlineExceeded, not Ok(None)");
+    assert_eq!(err.method, RpcMethod::EthGetTransactionByHash);
+    assert_eq!(null_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(*metrics.deadlines.lock().unwrap(), vec![RpcMethod::EthGetTransactionByHash]);
+    assert!(metrics.retries.lock().unwrap().is_empty());
+    {
+        let outcomes: Vec<_> =
+            metrics.attempts.lock().unwrap().iter().map(|(_, _, o)| *o).collect();
+        assert_eq!(
+            outcomes,
+            vec![RpcAttemptOutcome::Success, RpcAttemptOutcome::DeadlineClamped],
+            "expected lagging_null(Success) -> stalled(DeadlineClamped)",
         );
     }
     h_null.stop().unwrap();
@@ -1139,6 +1328,118 @@ async fn data_probe_deadline_clamped_last_slot_settles_only_after_all_providers_
     assert_eq!(*metrics.deadlines.lock().unwrap(), vec![RpcMethod::EthGetHeader]);
     h_null.stop().unwrap();
     h_sync.stop().unwrap();
+}
+
+/// On the final provider slot (`!has_next`), a per-attempt `Timeout` WARN must describe the actual
+/// post-slot action (`"settling"` when `unresolved < n`, `"retrying after backoff"` when
+/// `unresolved == n`) rather than falsely logging `"rotating"`.
+#[tokio::test]
+async fn final_slot_timeout_warn_does_not_claim_rotating() {
+    #[derive(Clone)]
+    struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+        type Writer = SharedBuf;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(SharedBuf(buf.clone()))
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (_stalled_listener, url_stalled) = start_stalled_tcp_endpoint();
+    let (h_null, url_null, _) = start_header_by_hash_rpc(None, 0).await;
+    let cfg = RpcClientConfig {
+        per_attempt_timeout: Duration::from_millis(35),
+        rpc_retry: BackoffPolicy::new(Duration::from_millis(20), Duration::from_millis(20)),
+        ..RpcClientConfig::trace_server()
+    };
+
+    // 1. `[healthy_null, stalled]` (final slot with `unresolved < n` -> settling, not rotating).
+    // Self-heal against concurrent subscriber-less tests caching `never` on the WARN callsite.
+    let mut saw_settling = false;
+    for attempt in 0..20 {
+        if attempt > 0 {
+            tracing::callsite::rebuild_interest_cache();
+        }
+        buf.lock().unwrap().clear();
+        let client = RpcClient::new_with_config(
+            &[url_null.as_str(), url_stalled.as_str()],
+            &[url_null.as_str()],
+            cfg.clone(),
+            None,
+        )
+        .unwrap();
+        let res = client
+            .find_header_with_deadline(
+                B256::repeat_byte(0xf3).into(),
+                true,
+                Some(Instant::now() + Duration::from_millis(250)),
+            )
+            .await
+            .expect("per_attempt_timeout ceiling must settle cleanly");
+        assert!(res.is_none());
+        let logged = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+        assert!(
+            !logged.contains("rotating"),
+            "final slot settling log must not say rotating: {logged}"
+        );
+        if logged.contains("RPC final provider slot timed out, settling") {
+            saw_settling = true;
+            break;
+        }
+    }
+    assert!(saw_settling, "expected settling WARN on final-slot Timeout");
+
+    // 2. `[stalled]` (final slot with `unresolved == n` -> retrying after backoff, not rotating).
+    let mut saw_retrying = false;
+    for attempt in 0..20 {
+        if attempt > 0 {
+            tracing::callsite::rebuild_interest_cache();
+        }
+        buf.lock().unwrap().clear();
+        let client = RpcClient::new_with_config(
+            &[url_stalled.as_str()],
+            &[url_stalled.as_str()],
+            cfg.clone(),
+            None,
+        )
+        .unwrap();
+        let _ = client
+            .find_header_with_deadline(
+                B256::repeat_byte(0xf4).into(),
+                true,
+                Some(Instant::now() + Duration::from_millis(120)),
+            )
+            .await
+            .expect_err("all-stalled pool must time out at deadline");
+        let logged = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+        assert!(
+            !logged.contains("rotating"),
+            "final slot retry log must not say rotating: {logged}"
+        );
+        if logged.contains("RPC final provider slot timed out, retrying after backoff") {
+            saw_retrying = true;
+            break;
+        }
+    }
+    assert!(saw_retrying, "expected retrying-after-backoff WARN on final-slot Timeout");
+
+    h_null.stop().unwrap();
 }
 
 /// Non-probe data fetches (`get_block_with_deadline` via `call_with_finish`) retain
