@@ -306,27 +306,20 @@ fn account_was_empty(account: &AccountInfo) -> bool {
     account.balance.is_zero() && account.nonce == 0 && account.code_hash == KECCAK_EMPTY
 }
 
-/// Builds a `prestateTracer` [`PreStateFrame`] with periodic deadline/cancellation checks.
-///
-/// When `include_accessed_unchanged` is true and `diff_mode` is enabled, also includes accounts
-/// touched without modification (matching standalone `prestateTracer` behavior).
+/// Builds a `prestateTracer` [`PreStateFrame`] with periodic deadline/cancellation checks,
+/// matching `revm-inspectors`'s `geth_prestate_traces` (omitting accessed-but-unchanged accounts
+/// in `diffMode` and honoring `disableCode` and `disableStorage`).
 pub(super) fn build_prestate_frame<DB: DatabaseRef>(
     state: &EvmState,
     prestate_config: &PreStateConfig,
     db: &DB,
-    include_accessed_unchanged: bool,
     ctx: &TraceExecutionContext,
 ) -> Result<PreStateFrame, TraceError> {
     ctx.check_runtime()?;
     let code_enabled = prestate_config.code_enabled();
     let storage_enabled = prestate_config.storage_enabled();
     if prestate_config.is_diff_mode() {
-        let frame = build_prestate_diff_traces(state, db, code_enabled, storage_enabled, ctx)?;
-        if include_accessed_unchanged {
-            Ok(add_accessed_unchanged_accounts(frame, state, db, ctx)?)
-        } else {
-            Ok(frame)
-        }
+        build_prestate_diff_traces(state, db, code_enabled, storage_enabled, ctx)
     } else {
         build_prestate_pre_traces(state, db, code_enabled, storage_enabled, ctx)
     }
@@ -483,44 +476,6 @@ fn build_prestate_diff_traces<DB: DatabaseRef>(
 
     ctx.check_runtime()?;
     Ok(PreStateFrame::Diff(state_diff))
-}
-
-/// Adds accounts that were accessed but not modified to the prestate diff trace, checking
-/// `ctx` periodically so large state touch sets observe deadline expiry and cancellation.
-pub(super) fn add_accessed_unchanged_accounts<DB: DatabaseRef>(
-    frame: PreStateFrame,
-    state_changes: &EvmState,
-    db: &DB,
-    ctx: &TraceExecutionContext,
-) -> Result<PreStateFrame, TraceAbort> {
-    match frame {
-        PreStateFrame::Diff(mut diff) => {
-            for (idx, (addr, account)) in state_changes.iter().enumerate() {
-                if idx & BUILD_CHECK_MASK == 0 {
-                    ctx.check_runtime()?;
-                }
-                if diff.pre.contains_key(addr) ||
-                    diff.post.contains_key(addr) ||
-                    !account.is_touched()
-                {
-                    continue;
-                }
-                if let Ok(Some(account_info)) = db.basic_ref(*addr) {
-                    let code = account_info.code.as_ref().map(|c| c.original_bytes());
-                    let pre_state = AccountState::from_account_info(
-                        account_info.nonce,
-                        account_info.balance,
-                        code,
-                    );
-                    diff.pre.insert(*addr, pre_state);
-                    diff.post.insert(*addr, AccountState::default());
-                }
-            }
-            ctx.check_runtime()?;
-            Ok(PreStateFrame::Diff(diff))
-        }
-        other => Ok(other),
-    }
 }
 
 /// Streams Parity-style [`LocalizedTransactionTrace`]s directly into `on_trace` in linear time
@@ -689,9 +644,13 @@ impl GuardedMuxInspector {
                         .merge(TracingInspectorConfig::from_flat_call_config(&flatcall_config));
                     configs.push((builtin, MuxSubConfig::FlatCall));
                 }
-                GethDebugBuiltInTracerType::MuxTracer |
-                GethDebugBuiltInTracerType::Erc7562Tracer => {
+                GethDebugBuiltInTracerType::MuxTracer => {
                     return Err(MuxError::UnexpectedConfig(builtin));
+                }
+                GethDebugBuiltInTracerType::Erc7562Tracer => {
+                    return Err(MuxError::UnsupportedTracerType(
+                        GethDebugTracerType::BuiltInTracer(builtin),
+                    ));
                 }
             }
         }
@@ -730,7 +689,7 @@ impl GuardedMuxInspector {
                     if self.tracing.is_none() {
                         continue;
                     }
-                    build_prestate_frame(&result.state, prestate_config, db, false, ctx)?.into()
+                    build_prestate_frame(&result.state, prestate_config, db, ctx)?.into()
                 }
                 MuxSubConfig::FlatCall => {
                     let Some(inspector) = &self.tracing else {
@@ -1070,7 +1029,7 @@ mod tests {
             );
             for diff_mode in [false, true] {
                 let cfg = PreStateConfig { diff_mode: Some(diff_mode), ..Default::default() };
-                let err = build_prestate_frame(&state, &cfg, &EmptyDB::default(), true, ctx)
+                let err = build_prestate_frame(&state, &cfg, &EmptyDB::default(), ctx)
                     .expect_err("prestate must abort");
                 match err {
                     TraceError::Aborted(abort) => assert_abort(Err(abort), "prestate"),
@@ -1128,5 +1087,82 @@ mod tests {
             .expect_err("mid-build cancellation must abort parity streaming");
         assert!(matches!(err, TraceError::Aborted(TraceAbort::Cancelled)), "{err:?}");
         assert!(emitted < nodes.len(), "aborted too late: emitted {emitted} of {}", nodes.len());
+    }
+
+    /// `build_prestate_frame` (`diffMode: true`) matches upstream `revm-inspectors`'s
+    /// `geth_prestate_traces`: accessed-but-unchanged accounts are omitted from both `pre` and
+    /// `post`, and `disableCode: true` suppresses `code` across changed accounts.
+    #[test]
+    fn prestate_diff_omits_unchanged_accounts_and_respects_disable_code() {
+        use revm::{
+            context_interface::result::{ExecutionResult, Output, SuccessReason},
+            database::{CacheDB, EmptyDB},
+            state::{Account, Bytecode, EvmStorageSlot},
+        };
+
+        let account_info = |balance: u64, nonce: u64, code: &Bytecode| {
+            AccountInfo::new(U256::from(balance), nonce, code.hash_slow(), code.clone())
+        };
+        let unchanged_addr = Address::with_last_byte(0x10);
+        let modified_addr = Address::with_last_byte(0x20);
+        let unchanged_code = Bytecode::new_raw(Bytes::from_static(&[0x60, 0x00, 0x00]));
+        let modified_code = Bytecode::new_raw(Bytes::from_static(&[0x60, 0x01, 0x00]));
+
+        let unchanged_info = account_info(1_000, 3, &unchanged_code);
+        let mut db = CacheDB::new(EmptyDB::default());
+        db.insert_account_info(unchanged_addr, unchanged_info.clone());
+        db.insert_account_info(modified_addr, account_info(5_000, 7, &modified_code));
+
+        let mut unchanged_acc = Account::from(unchanged_info);
+        unchanged_acc.mark_touch();
+        let mut modified_acc = Account::from(account_info(4_500, 8, &modified_code));
+        modified_acc.mark_touch();
+        modified_acc.storage.insert(
+            U256::from(1),
+            EvmStorageSlot::new_changed(U256::from(10), U256::from(20), Default::default()),
+        );
+
+        let state =
+            EvmState::from_iter([(unchanged_addr, unchanged_acc), (modified_addr, modified_acc)]);
+        let res_and_state: ResultAndState<revm::context_interface::result::HaltReason> =
+            ResultAndState {
+                result: ExecutionResult::Success {
+                    reason: SuccessReason::Stop,
+                    gas: Default::default(),
+                    logs: Vec::new(),
+                    output: Output::Call(Bytes::new()),
+                },
+                state: state.clone(),
+            };
+
+        for disable_code in [false, true] {
+            let cfg = PreStateConfig {
+                diff_mode: Some(true),
+                disable_code: Some(disable_code),
+                disable_storage: None,
+            };
+            let expected = revm_inspectors::tracing::GethTraceBuilder::new_borrowed(&[])
+                .geth_prestate_traces(&res_and_state, &cfg, &db)
+                .expect("upstream prestate diff");
+            let actual =
+                build_prestate_frame(&state, &cfg, &db, &default_ctx()).expect("local diff");
+            assert_eq!(actual, expected, "disable_code={disable_code}");
+
+            let PreStateFrame::Diff(diff) = actual else { panic!("expected DiffMode") };
+            assert!(
+                !diff.pre.contains_key(&unchanged_addr) && !diff.post.contains_key(&unchanged_addr),
+                "accessed-but-unchanged account must be omitted (disable_code={disable_code})"
+            );
+            let pre_mod = diff.pre.get(&modified_addr).expect("modified account in pre");
+            let post_mod = diff.post.get(&modified_addr).expect("modified account in post");
+            assert_eq!(
+                pre_mod.code,
+                (!disable_code).then(|| modified_code.original_bytes()),
+                "disable_code={disable_code}"
+            );
+            if disable_code {
+                assert!(post_mod.code.is_none(), "disableCode must omit post code");
+            }
+        }
     }
 }
