@@ -124,6 +124,11 @@ pub(crate) async fn start_mock_rpc(tip: u64) -> (ServerHandle, String, Arc<MockR
                 hits.header_by_number.fetch_add(1, Ordering::Relaxed);
                 // Parse as the client's own wire type so the mock can't drift from it.
                 let (tag,): (BlockNumberOrTag,) = params.parse().unwrap();
+                assert_ne!(
+                    tag,
+                    BlockNumberOrTag::Pending,
+                    "pending tag must be mapped to latest before hitting upstream"
+                );
                 let n = tag.as_number().unwrap_or(tip);
                 Ok::<_, ErrorObjectOwned>(consistent_header(n))
             })

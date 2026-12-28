@@ -210,11 +210,14 @@ pub enum RequestShape {
         /// The parsing or validation failure.
         error: String,
     },
-    /// A builtin tracer this server does not implement: the request must be rejected
+    /// A tracer this server does not implement: the request must be rejected with `-32004`
     /// before any block data is fetched or executed.
     Unsupported {
-        /// Shape label of the unsupported tracer.
+        /// Metrics shape label of the requested tracer (registered in
+        /// [`crate::metrics::REQUEST_SHAPES`]).
         label: &'static str,
+        /// Human-readable description of the unsupported tracer for the RPC error message.
+        detail: &'static str,
     },
 }
 
@@ -268,29 +271,49 @@ impl RequestShape {
                 }
                 // Exhaustive on purpose: a future alloy builtin variant must make an
                 // explicit cache-whitelist decision here instead of silently bypassing.
-                // Validate `muxTracer` sub-tracers upfront so non-builtin/JS sub-tracers,
-                // nested `muxTracer`, `erc7562Tracer`, and malformed sub-configs fail with
-                // `-32602` before any block fetch or worker execution.
+                // Validate `muxTracer` sub-tracers upfront so unsupported sub-tracers (JS /
+                // unknown tracer names, `erc7562Tracer`) fail with `-32004` and nested
+                // `muxTracer` or malformed sub-configs fail with `-32602` before any block
+                // fetch or worker execution.
                 GethDebugBuiltInTracerType::MuxTracer => {
-                    let validated = opts
-                        .tracer_config
-                        .clone()
-                        .into_mux_config()
-                        .map_err(|e| e.to_string())
-                        .and_then(|config| {
-                            revm_inspectors::tracing::MuxInspector::try_from_config(config)
-                                .map_err(|e| e.to_string())
-                        });
-                    match validated {
+                    let config = match opts.tracer_config.clone().into_mux_config() {
+                        Ok(config) => config,
+                        Err(error) => {
+                            return Self::InvalidTracerConfig {
+                                label: "mux_tracer",
+                                error: error.to_string(),
+                            };
+                        }
+                    };
+                    if config.0.contains_key(&GethDebugTracerType::BuiltInTracer(
+                        GethDebugBuiltInTracerType::Erc7562Tracer,
+                    )) {
+                        return Self::Unsupported {
+                            label: "mux_tracer",
+                            detail: "erc7562_tracer in mux_tracer",
+                        };
+                    }
+                    if config.0.keys().any(|t| matches!(t, GethDebugTracerType::JsTracer(_))) {
+                        return Self::Unsupported {
+                            label: "mux_tracer",
+                            detail: "js_tracer in mux_tracer",
+                        };
+                    }
+                    match revm_inspectors::tracing::MuxInspector::try_from_config(config) {
                         Ok(_) => Self::Bypass("mux_tracer"),
-                        Err(error) => Self::InvalidTracerConfig { label: "mux_tracer", error },
+                        Err(error) => Self::InvalidTracerConfig {
+                            label: "mux_tracer",
+                            error: error.to_string(),
+                        },
                     }
                 }
                 GethDebugBuiltInTracerType::Erc7562Tracer => {
-                    Self::Unsupported { label: "erc7562_tracer" }
+                    Self::Unsupported { label: "erc7562_tracer", detail: "erc7562_tracer" }
                 }
             },
-            Some(GethDebugTracerType::JsTracer(_)) => Self::Unsupported { label: "js_tracer" },
+            Some(GethDebugTracerType::JsTracer(_)) => {
+                Self::Unsupported { label: "js_tracer", detail: "js_tracer" }
+            }
         }
     }
 
@@ -341,7 +364,7 @@ impl RequestShape {
         match self {
             Self::Cacheable(variant) => variant.label(),
             Self::Bypass(label) => label,
-            Self::InvalidTracerConfig { label, .. } | Self::Unsupported { label } => label,
+            Self::InvalidTracerConfig { label, .. } | Self::Unsupported { label, .. } => label,
         }
     }
 
@@ -749,20 +772,35 @@ mod tests {
         };
         assert!(matches!(
             RequestShape::classify(&js),
-            RequestShape::Unsupported { label: "js_tracer" }
+            RequestShape::Unsupported { label: "js_tracer", detail: "js_tracer" }
         ));
 
         let mux = |config| with_config(GethDebugBuiltInTracerType::MuxTracer, config);
         let valid_mux = mux(json!({"callTracer": {}}));
         assert!(matches!(RequestShape::classify(&valid_mux), RequestShape::Bypass("mux_tracer")));
 
-        // A JS sub-tracer key, a nested `muxTracer`, an unsupported sub-tracer, and an unknown
-        // tracer name must all be rejected upfront.
+        // Unsupported sub-tracers inside `muxTracer` classify as `Unsupported` (-32004).
+        for (config, expected_detail) in [
+            (json!({"{fault: () => {}}": {}}), "js_tracer in mux_tracer"),
+            (json!({"notATracer": {}}), "js_tracer in mux_tracer"),
+            (json!({"erc7562Tracer": {}}), "erc7562_tracer in mux_tracer"),
+        ] {
+            assert!(
+                matches!(
+                    RequestShape::classify(&mux(config.clone())),
+                    RequestShape::Unsupported { label: "mux_tracer", detail }
+                        if detail == expected_detail
+                ),
+                "{config}"
+            );
+        }
+
+        // Nested `muxTracer` and malformed sub-configs stay `InvalidTracerConfig` (-32602).
         for config in [
-            json!({"{fault: () => {}}": {}}),
             json!({"muxTracer": {"callTracer": {}}}),
-            json!({"erc7562Tracer": {}}),
-            json!({"notATracer": {}}),
+            json!({"callTracer": {"onlyTopCall": "yes"}}),
+            json!({"4byteTracer": {}}),
+            json!(5),
         ] {
             assert!(
                 matches!(

@@ -1,3 +1,5 @@
+mod canonical;
+
 use std::{net::TcpListener, sync::atomic::Ordering};
 
 use stateless_common::{BackoffPolicy, RpcClientConfig};
@@ -198,11 +200,11 @@ async fn db_hit_populates_memory_cache_and_second_read_skips_db() {
     );
 
     let first = provider
-        .get_block_data_by_hash(hash, provider.fetch_deadline())
+        .get_block_data(hash, None, provider.fetch_deadline())
         .await
         .expect("db-served fetch");
     let second = provider
-        .get_block_data_by_hash(hash, provider.fetch_deadline())
+        .get_block_data(hash, None, provider.fetch_deadline())
         .await
         .expect("memory-served fetch");
 
@@ -229,7 +231,7 @@ async fn memory_hit_short_circuits_before_db_and_rpc() {
 
     let start = std::time::Instant::now();
     let data =
-        provider.get_block_data_by_hash(hash, provider.fetch_deadline()).await.expect("memory hit");
+        provider.get_block_data(hash, None, provider.fetch_deadline()).await.expect("memory hit");
     assert!(
         start.elapsed() < Duration::from_millis(500),
         "memory hit must not reach the hanging upstream"
@@ -251,8 +253,8 @@ async fn disabled_block_data_cache_reads_db_each_time() {
         contract_cache,
     );
 
-    provider.get_block_data_by_hash(hash, provider.fetch_deadline()).await.expect("first db read");
-    provider.get_block_data_by_hash(hash, provider.fetch_deadline()).await.expect("second db read");
+    provider.get_block_data(hash, None, provider.fetch_deadline()).await.expect("first db read");
+    provider.get_block_data(hash, None, provider.fetch_deadline()).await.expect("second db read");
     assert_eq!(store.block_reads.load(Ordering::Relaxed), 2);
 }
 
@@ -1053,14 +1055,13 @@ fn block_tag_and_id_variants() {
 }
 
 /// Error-message + hash-display formatting used in log and RPC error strings.
-/// Collapses `test_pending_tag_error_message`, `test_eyre_error_creation`, and
-/// `test_contract_hash_display`.
 #[test]
 fn error_and_hash_formatting() {
-    let pending = DataProviderError::UnsupportedBlockTag(BlockNumberOrTag::Pending).to_string();
-    assert!(pending.contains("pending") && pending.contains("not supported"));
-
     let hash = B256::ZERO;
+    let non_canonical =
+        DataProviderError::NonCanonicalBlock { block_hash: hash, block_number: 42 }.to_string();
+    assert!(non_canonical.contains("not canonical") && non_canonical.contains("42"));
+
     let err = eyre::eyre!("Failed to fetch contract code {}: test error", hash).to_string();
     assert!(err.contains("Failed to fetch contract code") && err.contains("test error"));
 
@@ -1082,7 +1083,7 @@ async fn get_block_data_surfaces_timeout_when_upstream_hangs() {
     let provider = provider_at(&url, None);
     let start = std::time::Instant::now();
     let result =
-        provider.get_block_data_by_hash(B256::from([0x42; 32]), provider.fetch_deadline()).await;
+        provider.get_block_data(B256::from([0x42; 32]), None, provider.fetch_deadline()).await;
     let elapsed = start.elapsed();
 
     let err = match result {
@@ -1098,7 +1099,7 @@ async fn get_block_data_surfaces_timeout_when_upstream_hangs() {
     assert!(elapsed < Duration::from_secs(5), "timeout must fire quickly; elapsed: {elapsed:?}");
 }
 
-/// Tag-resolution branches (`Latest`/`Finalized`/`Safe`) must be bounded by the
+/// Tag-resolution branches (`Latest`/`Pending`/`Finalized`/`Safe`) must be bounded by the
 /// caller's deadline rather than retrying a stuck upstream forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resolve_block_number_surfaces_timeout_when_upstream_hangs() {
@@ -1109,7 +1110,12 @@ async fn resolve_block_number_surfaces_timeout_when_upstream_hangs() {
 
     let provider = provider_at(&url, None);
 
-    for tag in [BlockNumberOrTag::Latest, BlockNumberOrTag::Finalized, BlockNumberOrTag::Safe] {
+    for tag in [
+        BlockNumberOrTag::Latest,
+        BlockNumberOrTag::Pending,
+        BlockNumberOrTag::Finalized,
+        BlockNumberOrTag::Safe,
+    ] {
         let start = std::time::Instant::now();
         let deadline = Instant::now() + Duration::from_millis(300);
         let result = provider.resolve_block_number(tag, deadline).await;
@@ -1132,10 +1138,16 @@ async fn resolve_block_number_surfaces_timeout_when_upstream_hangs() {
 
 /// Upstream tags resolve in one `eth_getHeaderByNumber` — no separate
 /// `eth_blockNumber` — returning that header's hash and feeding the tip hint;
-/// numeric/`Earliest` stay local and return no binding.
+/// `Pending` forwards `"latest"` upstream, while numeric/`Earliest` stay local
+/// and return no binding.
 #[tokio::test]
 async fn tag_resolution_binds_hash_in_its_single_round_trip() {
-    let tags = [BlockNumberOrTag::Latest, BlockNumberOrTag::Finalized, BlockNumberOrTag::Safe];
+    let tags = [
+        BlockNumberOrTag::Latest,
+        BlockNumberOrTag::Pending,
+        BlockNumberOrTag::Finalized,
+        BlockNumberOrTag::Safe,
+    ];
     let (_handle, url, hits) = start_mock_rpc(200).await;
     let provider = provider_at(&url, None);
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1155,7 +1167,7 @@ async fn tag_resolution_binds_hash_in_its_single_round_trip() {
     assert_eq!(hits.header_by_number.load(Ordering::Relaxed), tags.len(), "numeric = local");
 }
 
-/// Only `finalized`-tag resolutions feed the canonical-hash memo; `latest`/`safe`
+/// Only `finalized`-tag resolutions feed the canonical-hash memo; `latest`/`pending`/`safe`
 /// must not. Pinned by stopping the upstream: a numeric resolution at that height
 /// then serves from the memo or fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1165,7 +1177,7 @@ async fn only_finalized_tag_resolutions_feed_the_memo() {
     let fed = provider_at(&url, None);
     let deadline = Instant::now() + Duration::from_secs(2);
 
-    for tag in [BlockNumberOrTag::Latest, BlockNumberOrTag::Safe] {
+    for tag in [BlockNumberOrTag::Latest, BlockNumberOrTag::Pending, BlockNumberOrTag::Safe] {
         unfed.resolve_block_number(tag, deadline).await.unwrap();
     }
     let bound = fed.resolve_block_number(BlockNumberOrTag::Finalized, deadline).await.unwrap();
@@ -1181,7 +1193,7 @@ async fn only_finalized_tag_resolutions_feed_the_memo() {
     let deadline = Instant::now() + Duration::from_millis(300);
     assert!(
         unfed.resolve_canonical_hash(200, deadline).await.is_err(),
-        "latest/safe resolutions must not memoize"
+        "latest/pending/safe resolutions must not memoize"
     );
 }
 
@@ -1381,7 +1393,7 @@ async fn in_flight_entry_cleaned_up_on_task_cancellation() {
     let handle = {
         let provider = Arc::clone(&provider);
         tokio::spawn(async move {
-            provider.get_block_data_by_hash(block_hash, provider.fetch_deadline()).await
+            provider.get_block_data(block_hash, None, provider.fetch_deadline()).await
         })
     };
 

@@ -153,6 +153,11 @@ pub const DEFAULT_BLOCK_FETCH_TIMEOUT_SECS: u64 = 13;
 /// covers a full-history crawl's working set many times over.
 pub const DEFAULT_CANONICAL_HASH_MEMO_CAPACITY: u64 = 8_000_000;
 
+/// Entry cap for the immutable `block_hash → block_number` cache used by
+/// [`DataProvider::verify_canonical_hash`]. Bounded independently of
+/// [`DEFAULT_CANONICAL_HASH_MEMO_CAPACITY`] while still respecting smaller memo capacities.
+const MAX_BLOCK_HASH_TO_NUMBER_CAPACITY: usize = 65_536;
+
 /// Minimum depth below the observed tip before an upstream-resolved number → hash binding
 /// may be memoized. A memoized binding is served without re-checking upstream for as long
 /// as it stays cached, so this margin carries the memo's safety argument. The operating
@@ -213,13 +218,15 @@ impl std::fmt::Display for TimeoutStage {
 /// `RpcClient`'s retry loop running out of time.
 #[derive(Debug, thiserror::Error)]
 pub enum DataProviderError {
+    #[error("block {0} not found")]
+    BlockNotFound(B256),
     #[error("transaction {0} not found")]
     TransactionNotFound(B256),
     #[error("transaction {0} is pending")]
     TransactionPending(B256),
-    /// A block tag this server does not serve (`pending`) — client input, not a fault.
-    #[error("block tag {0} not supported")]
-    UnsupportedBlockTag(BlockNumberOrTag),
+    /// A block hash requested with EIP-1898 `requireCanonical: true` is not on the canonical chain.
+    #[error("block {block_hash} at height {block_number} is not canonical")]
+    NonCanonicalBlock { block_hash: B256, block_number: u64 },
     #[error("{stage} fetch exceeded deadline after {elapsed:?}")]
     Timeout { stage: TimeoutStage, elapsed: Duration },
     /// Wrapped in `Arc` so [`shared_to_result`] can clone the pointer across coalesced
@@ -297,19 +304,27 @@ type BlockDataFetchFuture = Pin<Box<dyn Future<Output = BlockDataOutcome> + Send
 /// waker. If the primary is cancelled, any remaining waiter keeps polling it to completion.
 type BlockDataFuture = Shared<BlockDataFetchFuture>;
 
-/// RAII cleanup for the `in_flight` map. The primary inserts into the map and then holds
-/// this guard for the duration of its fetch; `Drop` removes the entry unconditionally on
-/// **any** exit — normal return, `?`, panic unwind, or task cancellation while
-/// `shared.await` is parked. Without this, a cancelled primary would leave the
-/// `Shared<_>` — and with it, the `Arc<BlockData>` (megabytes) it caches — pinned in the
-/// map until the process exits, and later callers for the same hash would subscribe to a
-/// stalled future.
-struct InFlightGuard<'a> {
-    map: &'a DashMap<B256, BlockDataFuture>,
+/// Outcome of a shared `block_hash → block_number` lookup.
+type HeaderNumberOutcome = std::result::Result<u64, Arc<DataProviderError>>;
+
+/// `'static + Send` header-number fetch future stored in [`HeaderNumberFuture`].
+type HeaderNumberFetchFuture = Pin<Box<dyn Future<Output = HeaderNumberOutcome> + Send>>;
+
+/// Shared in-flight future coalescing concurrent `eth_getHeaderByHash` misses for the same hash.
+type HeaderNumberFuture = Shared<HeaderNumberFetchFuture>;
+
+/// RAII cleanup for single-flight maps keyed by block hash. The primary inserts into the map
+/// and holds this guard for the duration of its fetch; `Drop` removes the entry unconditionally
+/// on **any** exit — normal return, `?`, panic unwind, or task cancellation while `shared.await`
+/// is parked. Without this, a cancelled primary would leave the `Shared<_>` pinned in the map
+/// until the process exits, and later callers for the same hash would subscribe to a stalled
+/// future.
+struct InFlightGuard<'a, V> {
+    map: &'a DashMap<B256, V>,
     key: B256,
 }
 
-impl Drop for InFlightGuard<'_> {
+impl<V> Drop for InFlightGuard<'_, V> {
     fn drop(&mut self) {
         self.map.remove(&self.key);
     }
@@ -363,6 +378,14 @@ pub(crate) struct DataProvider {
     /// hot path is a refcount bump. The map holds the shared future's handle for the
     /// duration of the fetch; the primary task removes it after `.await` completes.
     in_flight: DashMap<B256, BlockDataFuture>,
+    /// Bounded in-memory cache of cryptographically immutable `block_hash → block_number`
+    /// bindings populated exclusively from hash-verified (`verify_hash = true`) headers.
+    /// Lets `ResponseCache`-hit `requireCanonical: true` requests resolve heights in O(1) RAM
+    /// even when `BlockDataCache` has evicted the block or is disabled.
+    block_hash_to_number: Arc<Cache<B256, u64>>,
+    /// Single-flight coalescing map for upstream `eth_getHeaderByHash` misses in
+    /// [`Self::verify_canonical_hash`].
+    hash_number_in_flight: DashMap<B256, HeaderNumberFuture>,
     /// Bounded in-memory memo of depth-final number → canonical-hash bindings, filled by
     /// upstream resolutions for heights the sync window no longer (or never) covers and
     /// by `finalized`-tag bindings.
@@ -460,6 +483,10 @@ impl DataProvider {
             r2_witness: None,
             block_fetch_timeout,
             in_flight: DashMap::new(),
+            block_hash_to_number: Arc::new(Cache::new(
+                canonical_hash_memo_capacity.min(MAX_BLOCK_HASH_TO_NUMBER_CAPACITY),
+            )),
+            hash_number_in_flight: DashMap::new(),
             canonical_hash_memo: CanonicalHashMemo::new(canonical_hash_memo_capacity),
             tip_hint: AtomicU64::new(0),
             tip_seed_next: Mutex::new(Instant::now()),
@@ -585,11 +612,41 @@ impl DataProvider {
         block_num: u64,
         deadline: Instant,
     ) -> DataProviderResult<B256> {
-        if let Some(db) = &self.db {
+        let hash = self
+            .resolve_canonical_hash_inner(block_num, deadline, CanonicalHashLookup::ByNumber)
+            .await?;
+        Ok(hash.expect("ByNumber lookup uses get_header_with_deadline and never returns None"))
+    }
+
+    /// Shared implementation of [`Self::resolve_canonical_hash`] and
+    /// [`Self::verify_canonical_hash`].
+    ///
+    /// - [`CanonicalHashLookup::ByNumber`]: consults the local `CANONICAL_CHAIN` window at any
+    ///   height and retries upstream `null` responses up to `deadline` via
+    ///   `get_header_with_deadline`.
+    /// - [`CanonicalHashLookup::VerifyExplicitHash`] (EIP-1898 `requireCanonical: true`): trusts
+    ///   local DB rows only strictly deeper than [`CANONICAL_MEMO_MIN_DEPTH`] below `db_tip` itself
+    ///   — never anchored on `tip_hint`, because an upstream tip advancing past a stalled sync
+    ///   window does not make stale local DB rows final — and probes upstream via
+    ///   `find_header_with_deadline` so an above-head orphan hash fast-fails as `Ok(None)`
+    ///   (`NonCanonicalBlock`) instead of spinning to `deadline` (`Timeout`), while still probing
+    ///   every configured data provider on `null` for fresh-tip replication lag.
+    async fn resolve_canonical_hash_inner(
+        &self,
+        block_num: u64,
+        deadline: Instant,
+        mode: CanonicalHashLookup,
+    ) -> DataProviderResult<Option<B256>> {
+        if let Some(db) = &self.db &&
+            (matches!(mode, CanonicalHashLookup::ByNumber) ||
+                db_tip_height(Some(db.as_ref())).is_some_and(|tip| {
+                    block_num < tip.saturating_sub(CANONICAL_MEMO_MIN_DEPTH)
+                }))
+        {
             match db.get_block_hash(block_num) {
                 Ok(Some(hash)) => {
                     record_canonical_hash_resolution("db", "ok");
-                    return Ok(hash);
+                    return Ok(Some(hash));
                 }
                 Ok(None) => record_canonical_hash_resolution("db", "miss"),
                 Err(e) => {
@@ -604,26 +661,44 @@ impl DataProvider {
         }
         if let Some(hash) = self.canonical_hash_memo.get(&block_num) {
             record_canonical_hash_resolution("memo", "ok");
-            return Ok(hash);
+            return Ok(Some(hash));
         }
         record_canonical_hash_resolution("memo", "miss");
 
-        let header = match self
-            .rpc_client
-            .get_header_with_deadline(
-                BlockId::Number(BlockNumberOrTag::Number(block_num)),
-                true,
-                Some(deadline),
-            )
-            .await
-        {
-            Ok(header) => {
-                record_canonical_hash_resolution("upstream", "ok");
-                header
+        let block_id = BlockId::Number(BlockNumberOrTag::Number(block_num));
+        let header = match mode {
+            CanonicalHashLookup::ByNumber => {
+                match self.rpc_client.get_header_with_deadline(block_id, true, Some(deadline)).await
+                {
+                    Ok(header) => {
+                        record_canonical_hash_resolution("upstream", "ok");
+                        header
+                    }
+                    Err(e) => {
+                        record_canonical_hash_resolution("upstream", "error");
+                        return Err(e.into());
+                    }
+                }
             }
-            Err(e) => {
-                record_canonical_hash_resolution("upstream", "error");
-                return Err(e.into());
+            CanonicalHashLookup::VerifyExplicitHash => {
+                match self
+                    .rpc_client
+                    .find_header_with_deadline(block_id, true, Some(deadline))
+                    .await
+                {
+                    Ok(Some(header)) => {
+                        record_canonical_hash_resolution("upstream", "ok");
+                        header
+                    }
+                    Ok(None) => {
+                        record_canonical_hash_resolution("upstream", "miss");
+                        return Ok(None);
+                    }
+                    Err(e) => {
+                        record_canonical_hash_resolution("upstream", "error");
+                        return Err(e.into());
+                    }
+                }
             }
         };
 
@@ -648,18 +723,100 @@ impl DataProvider {
         if gate(self.tip_hint.load(Ordering::Relaxed)) {
             self.canonical_hash_memo.insert(block_num, header.hash);
         }
-        Ok(header.hash)
+        Ok(Some(header.hash))
     }
 
-    /// Gets block data by block hash with single-flight coalescing, minting its own
-    /// deadline. Entry point for callers without a shared budget; handlers on a shared
-    /// per-request budget use [`Self::get_block_data`] with the tail of their deadline.
-    pub async fn get_block_data_by_hash(
+    /// Resolves `block_hash` to its block number via RAM `BlockDataCache`, the bounded
+    /// immutable `block_hash_to_number` cache, or a single-flight upstream
+    /// `eth_getHeaderByHash` (`verify_hash = true`) lookup.
+    ///
+    /// Only hash-verified headers populate `block_hash_to_number`: because `block_hash`
+    /// commits to `header.number`, the mapping is cryptographically immutable across reorgs
+    /// (orphans still belong to their height; canonicality is checked separately). Unknown
+    /// hashes (`Ok(None)`) and transient errors are never cached so random hashes cannot
+    /// evict valid entries.
+    async fn resolve_block_number_by_hash(
         &self,
         block_hash: B256,
         deadline: Instant,
-    ) -> DataProviderResult<Arc<BlockData>> {
-        self.get_block_data(block_hash, None, deadline).await
+    ) -> DataProviderResult<u64> {
+        if let Some(num) =
+            self.block_data_cache.as_ref().and_then(|c| c.peek_block_number(&block_hash))
+        {
+            return Ok(num);
+        }
+        if let Some(num) = self.block_hash_to_number.get(&block_hash) {
+            return Ok(num);
+        }
+
+        let (shared, _guard) = match self.hash_number_in_flight.entry(block_hash) {
+            dashmap::Entry::Occupied(occupied) => {
+                let fut = occupied.get().clone();
+                drop(occupied);
+                let start = Instant::now();
+                return match tokio::time::timeout_at(deadline.into(), fut).await {
+                    Ok(res) => shared_to_result(res),
+                    Err(_) => Err(DataProviderError::Timeout {
+                        stage: TimeoutStage::Block,
+                        elapsed: start.elapsed(),
+                    }),
+                };
+            }
+            dashmap::Entry::Vacant(vacant) => {
+                // Re-check under the shard lock in case a primary completed and removed its
+                // in-flight entry between the fast-path lookup and acquiring this entry.
+                if let Some(num) = self.block_hash_to_number.get(&block_hash) {
+                    return Ok(num);
+                }
+                let rpc_client = Arc::clone(&self.rpc_client);
+                let cache = Arc::clone(&self.block_hash_to_number);
+                let fut: HeaderNumberFetchFuture = Box::pin(async move {
+                    let header = rpc_client
+                        .find_header_with_deadline(
+                            BlockId::Hash(block_hash.into()),
+                            true,
+                            Some(deadline),
+                        )
+                        .await
+                        .map_err(|e| Arc::new(DataProviderError::from(e)))?
+                        .ok_or_else(|| Arc::new(DataProviderError::BlockNotFound(block_hash)))?;
+                    // Insert inside the shared future so exactly one insert runs per fetch,
+                    // even if the primary is cancelled while a coalesced waiter finishes it.
+                    cache.insert(block_hash, header.number);
+                    Ok(header.number)
+                });
+                let shared = fut.shared();
+                vacant.insert(shared.clone());
+                let guard = InFlightGuard { map: &self.hash_number_in_flight, key: block_hash };
+                (shared, guard)
+            }
+        };
+
+        shared_to_result(shared.await)
+    }
+
+    /// Verifies that `block_hash` is currently canonical (EIP-1898 `requireCanonical: true`) and
+    /// returns its block number so callers can reuse it as `known_number` on a cache miss.
+    pub async fn verify_canonical_hash(
+        &self,
+        block_hash: B256,
+        deadline: Instant,
+    ) -> DataProviderResult<u64> {
+        let block_num = self.resolve_block_number_by_hash(block_hash, deadline).await?;
+        let canonical = self
+            .resolve_canonical_hash_inner(
+                block_num,
+                deadline,
+                CanonicalHashLookup::VerifyExplicitHash,
+            )
+            .await?;
+        if canonical != Some(block_hash) {
+            return Err(DataProviderError::NonCanonicalBlock {
+                block_hash,
+                block_number: block_num,
+            });
+        }
+        Ok(block_num)
     }
 
     /// Tiered block-data lookup: memory cache → local DB → single-flight RPC fetch, all
@@ -752,6 +909,16 @@ impl DataProvider {
     }
 
     /// Resolves a transaction hash to its mined block coordinates under `deadline`.
+    ///
+    /// # Non-canonical / reorg lag tradeoff
+    ///
+    /// Performs non-canonical by-hash transaction probing via
+    /// [`RpcClient::get_transaction_by_hash_with_deadline`] without a follow-up canonicality
+    /// check on `block_hash` (matching Geth/Reth's by-hash transaction tracing). During a brief
+    /// reorg lag window where synced providers answer `null`/pending while a lagging replica still
+    /// serves an orphaned mined copy, the probe favors the mined copy; this is an accepted
+    /// tradeoff that prioritizes fresh-tip replication-lag availability over a symmetric
+    /// round-robin data pool where canonical leadership cannot be distinguished per endpoint.
     #[instrument(skip(self), name = "resolve_tx_location", fields(tx_hash = %tx_hash))]
     pub async fn resolve_tx_location(
         &self,
@@ -783,31 +950,18 @@ impl DataProvider {
         Ok(TxLocation { block_hash, block_number: tx.block_number, tx_index })
     }
 
-    /// Gets block data and verified transaction index for `tx_hash`. A single deadline covers
-    /// the transaction lookup and the subsequent block-data fetch.
-    #[instrument(skip(self), name = "get_block_data_for_tx", fields(tx_hash = %tx_hash))]
-    pub async fn get_block_data_for_tx(
-        &self,
-        tx_hash: B256,
-        deadline: Instant,
-    ) -> DataProviderResult<(Arc<BlockData>, usize)> {
-        let loc = self.resolve_tx_location(tx_hash, deadline).await?;
-        let data = self.get_block_data(loc.block_hash, loc.block_number, deadline).await?;
-        let tx_index = verify_tx_index(&data.block, tx_hash, loc.tx_index)?;
-        Ok((data, tx_index))
-    }
-
     /// Resolves a block tag to a concrete block number — and, for the upstream tags, the
     /// canonical hash bound to it — on the caller's `deadline`.
     ///
     /// Numeric tags are a pure local no-op and return no hash: their number → hash binding
-    /// comes from [`Self::resolve_canonical_hash`]. `Latest`/`Finalized`/`Safe` must hit
-    /// upstream to learn the tip, and that one hash-verified header fetch already carries
-    /// the hash, so it is returned instead of re-resolved by number. The shared `deadline`
-    /// (from [`Self::fetch_deadline`]) bounds the fetch, so a stuck upstream surfaces as a
-    /// typed [`DataProviderError::Timeout`]. Tag resolutions count into the
-    /// canonical-hash-resolution metric under source `"tag"`, and a `finalized` binding
-    /// also feeds the memo (see the inline comment).
+    /// comes from [`Self::resolve_canonical_hash`]. `Latest`/`Pending`/`Finalized`/`Safe` must
+    /// hit upstream to learn the tip (`Pending` resolves along the same upstream `Latest` path,
+    /// matching Reth's `pending_block_as_latest` behavior for block-level tracing), and that one
+    /// hash-verified header fetch already carries the hash, so it is returned instead of
+    /// re-resolved by number. The shared `deadline` (from [`Self::fetch_deadline`]) bounds the
+    /// fetch, so a stuck upstream surfaces as a typed [`DataProviderError::Timeout`]. Tag
+    /// resolutions count into the canonical-hash-resolution metric under source `"tag"`, and a
+    /// `finalized` binding also feeds the memo (see the inline comment).
     pub async fn resolve_block_number(
         &self,
         tag: BlockNumberOrTag,
@@ -816,13 +970,19 @@ impl DataProvider {
         match tag {
             BlockNumberOrTag::Number(n) => Ok((n, None)),
             BlockNumberOrTag::Earliest => Ok((0, None)),
-            BlockNumberOrTag::Pending => {
-                Err(DataProviderError::UnsupportedBlockTag(BlockNumberOrTag::Pending))
-            }
-            BlockNumberOrTag::Latest | BlockNumberOrTag::Finalized | BlockNumberOrTag::Safe => {
+            BlockNumberOrTag::Latest |
+            BlockNumberOrTag::Pending |
+            BlockNumberOrTag::Finalized |
+            BlockNumberOrTag::Safe => {
+                // Resolve `pending` against upstream `latest` so tracing always targets a
+                // mined canonical block with an available witness.
+                let upstream_tag = match tag {
+                    BlockNumberOrTag::Pending => BlockNumberOrTag::Latest,
+                    other => other,
+                };
                 let header = self
                     .rpc_client
-                    .get_header_with_deadline(BlockId::Number(tag), true, Some(deadline))
+                    .get_header_with_deadline(BlockId::Number(upstream_tag), true, Some(deadline))
                     .await
                     .inspect_err(|_| record_canonical_hash_resolution("tag", "error"))?;
                 record_canonical_hash_resolution("tag", "ok");
@@ -1030,8 +1190,8 @@ impl DataProvider {
     }
 }
 
-/// Unwraps a `Result<Arc<BlockData>, Arc<DataProviderError>>` (the output type of the shared
-/// future) into the owned `DataProviderResult<Arc<BlockData>>` callers expect.
+/// Unwraps a `Result<T, Arc<DataProviderError>>` (the output type of a shared single-flight
+/// future) into the owned `DataProviderResult<T>` callers expect.
 ///
 /// `DataProviderError` isn't `Clone`, so `Shared` hands every caller an `Arc<_>`. `Arc::try_unwrap`
 /// isn't a viable extraction path here: `Shared`'s internal `Inner` holds its own clone of the
@@ -1042,18 +1202,33 @@ impl DataProvider {
 /// chain) across coalesced waiters. The RPC layer keeps seeing `-32001` for `Timeout` etc.
 /// regardless of how many callers coalesced on the same fetch, and operators still see the
 /// full "caused by" trail for redb / bincode / transport decode errors.
-fn shared_to_result(
-    r: std::result::Result<Arc<BlockData>, Arc<DataProviderError>>,
-) -> DataProviderResult<Arc<BlockData>> {
+fn shared_to_result<T>(r: std::result::Result<T, Arc<DataProviderError>>) -> DataProviderResult<T> {
     r.map_err(|arc| match arc.as_ref() {
         DataProviderError::Timeout { stage, elapsed } => {
             DataProviderError::Timeout { stage: *stage, elapsed: *elapsed }
         }
+        DataProviderError::BlockNotFound(h) => DataProviderError::BlockNotFound(*h),
         DataProviderError::TransactionNotFound(h) => DataProviderError::TransactionNotFound(*h),
         DataProviderError::TransactionPending(h) => DataProviderError::TransactionPending(*h),
-        DataProviderError::UnsupportedBlockTag(t) => DataProviderError::UnsupportedBlockTag(*t),
+        DataProviderError::NonCanonicalBlock { block_hash, block_number } => {
+            DataProviderError::NonCanonicalBlock {
+                block_hash: *block_hash,
+                block_number: *block_number,
+            }
+        }
         DataProviderError::Internal(e) => DataProviderError::Internal(Arc::clone(e)),
     })
+}
+
+/// Lookup flavor for [`DataProvider::resolve_canonical_hash_inner`].
+#[derive(Clone, Copy)]
+enum CanonicalHashLookup {
+    /// By-number request: trusts shallow local DB rows and retries upstream `null` to deadline.
+    ByNumber,
+    /// Explicit-hash canonicality check (`requireCanonical: true`): trusts only deep-finalized
+    /// DB rows and probes upstream with `find_header_with_deadline` so above-head orphans
+    /// fast-fail as `NonCanonicalBlock`.
+    VerifyExplicitHash,
 }
 
 /// Free function version of the fetch pipeline so it can be `.shared()` without borrowing `self`.

@@ -1,3 +1,5 @@
+mod probe;
+
 use std::{
     collections::HashMap,
     sync::{
@@ -1067,47 +1069,6 @@ async fn set_validated_chain_speaks_the_receivers_wire_shape() {
     data.stop().unwrap();
 }
 
-/// `find_header` reports a block the endpoint answers `null` for as `None` without retrying,
-/// and a block it has as the header, by hash and by number alike.
-#[tokio::test]
-async fn find_header_reports_an_unknown_block_as_none() {
-    let known = consistent_header(7);
-    let (handle, url) = serve(known.clone(), |m| {
-        m.register_method("eth_getHeaderByHash", |params, known, _| {
-            let (hash,): (B256,) = params.parse().unwrap();
-            Ok::<_, ErrorObjectOwned>((hash == known.hash).then(|| known.clone()))
-        })
-        .unwrap();
-        m.register_method("eth_getHeaderByNumber", |params, known, _| {
-            let (hex,): (String,) = params.parse().unwrap();
-            Ok::<_, ErrorObjectOwned>((parse_hex_u64(&hex) == 7).then(|| known.clone()))
-        })
-        .unwrap();
-    })
-    .await;
-    let client = client_at(&url);
-
-    let by_hash = |hash: B256| client.find_header(BlockId::Hash(hash.into()), true);
-    let by_number = |n: u64| client.find_header(BlockId::Number(n.into()), false);
-    let found = tokio::time::timeout(Duration::from_secs(5), async {
-        (
-            by_hash(known.hash).await,
-            by_hash(B256::repeat_byte(0xee)).await,
-            by_number(7).await,
-            by_number(8).await,
-        )
-    })
-    .await
-    .expect("a null answer must not be retried");
-
-    assert_eq!(found.0.map(|h| h.hash), Some(known.hash));
-    assert!(found.1.is_none());
-    assert_eq!(found.2.map(|h| h.hash), Some(known.hash));
-    assert!(found.3.is_none());
-
-    handle.stop().unwrap();
-}
-
 #[test]
 fn test_endpoint_label_extracts_host_without_credentials() {
     assert_eq!(
@@ -1130,6 +1091,7 @@ fn test_endpoint_label_extracts_host_without_credentials() {
 #[derive(Default)]
 struct CapturingMetrics {
     attempts: std::sync::Mutex<Vec<(RpcMethod, String, RpcAttemptOutcome)>>,
+    retries: std::sync::Mutex<Vec<RpcMethod>>,
     deadlines: std::sync::Mutex<Vec<RpcMethod>>,
     permit_waits: std::sync::Mutex<Vec<RpcMethod>>,
 }
@@ -1143,6 +1105,10 @@ impl RpcMetrics for CapturingMetrics {
         _duration_secs: f64,
     ) {
         self.attempts.lock().unwrap().push((method, provider.to_owned(), outcome));
+    }
+
+    fn on_rpc_retry(&self, method: RpcMethod) {
+        self.retries.lock().unwrap().push(method);
     }
 
     fn on_rpc_permit_wait(&self, method: RpcMethod, _wait_secs: f64) {

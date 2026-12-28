@@ -148,7 +148,7 @@ cargo run --release --bin debug-trace-server -- \
 
 The debug-trace-server exposes Geth-style and Parity-style tracing RPC methods:
 - `debug_traceBlockByNumber`, `debug_traceBlockByHash`, `debug_traceTransaction`
-- `trace_block`, `trace_transaction`
+- `trace_block` (accepts EIP-1898 `BlockId`, including `{blockHash, requireCanonical}`), `trace_transaction` (returns `null` only for missing/pending transactions; transient fetch/witness timeouts return EIP-1474 `-32002`)
 - `debug_getCacheStatus`
 
 Two operating modes:
@@ -159,11 +159,11 @@ Two operating modes:
 The HTTP response cache is keyed by `(resource, block hash, tracer variant)` — an entry is an immutable fact about that exact block, so reorgs need no serve-time validation.
 Entries hold the reply's raw JSON bytes, serialized exactly once from the trace output and spliced verbatim into every response — a hit shares the bytes by `Arc` instead of re-parsing and re-serializing the JSON tree.
 By-number requests resolve their canonical hash before the lookup (local index, then an in-memory memo, then upstream `eth_getHeaderByNumber`), so a reorged height resolves to the new hash and misses cleanly.
-Tag requests (`latest`/`finalized`/`safe`) bind number → hash in their single upstream header fetch, and every resolved (number, hash) pair — tag, canonical-hash resolution, or transaction lookup — is handed to the fetch pipeline, which then skips its own number-discovery header round trip (only raw by-hash requests still pay it).
+Tag requests (`latest`/`pending`/`finalized`/`safe`, with `pending` mapped to `latest`) bind number → hash in their single upstream header fetch, and every resolved (number, hash) pair — tag, canonical-hash resolution, or transaction lookup — is handed to the fetch pipeline, which then skips its own number-discovery header round trip (only raw by-hash requests still pay it).
 The handed number is cross-checked against the served block's own header on every tier, so a drifted (number, hash) pair fails typed instead of serving a witness routed by the wrong height (a cold fetch also cancels the doomed witness fetch).
 Cacheable shapes are the five built-in tracers (`callTracer`, `prestateTracer`, `4byteTracer`, `noopTracer`, `flatCallTracer`, keyed by their parsed, typed `tracerConfig` — equivalent configs collapse onto one entry) and the bare default struct-logger request (no tracer, no `tracerConfig`, default flags), for both block-level methods and `debug_traceTransaction` (with cancellation-safe single-flight coalescing across concurrent identical requests).
-Valid `muxTracer` requests and struct-logger requests with non-default flags bypass the cache and are recomputed on every request; custom JS tracers (including JS sub-tracers inside `muxTracer`), nested `muxTracer`, and the unimplemented `erc7562Tracer` are rejected with `-32602` before any block data is fetched.
-An invalid `tracerConfig` on a config-reading builtin (`callTracer`/`prestateTracer`/`flatCallTracer`/`muxTracer`) is rejected with `-32602 invalid params` instead of being silently traced with default settings.
+Valid `muxTracer` requests and struct-logger requests with non-default flags bypass the cache and are recomputed on every request; custom JS tracers (including JS/unknown sub-tracers inside `muxTracer`) and the unimplemented `erc7562Tracer` (standalone or inside `muxTracer`) are rejected with `-32004` before any block data is fetched.
+An invalid `tracerConfig` on a config-reading builtin (`callTracer`/`prestateTracer`/`flatCallTracer`/`muxTracer`, including nested `muxTracer`) is rejected with `-32602 invalid params` instead of being silently traced with default settings.
 Disable the cache with `--response-cache-disabled`; `--response-cache-estimated-items` must be at least 1 (the old `=0` disable convention is rejected at startup).
 
 **Concurrent batch execution:**
@@ -194,7 +194,7 @@ Watch `debug_trace_rpc_errors_total{reason="overloaded"}` for shedding, `debug_t
 Disable the whole mechanism with `--admission-disabled`.
 
 **Response size limits:**
-`--max-response-size` (default 256MB) caps one serialized reply and `--max-batch-response-size` (default 1GB) caps a whole assembled batch response; an over-limit single response is counted on `debug_trace_response_oversized_total{method}`.
+`--max-response-size` (default 256MB) caps one serialized reply and `--max-batch-response-size` (default 1GB) caps a whole assembled batch response; an over-limit single response returns `-32008` (with `Exceeded max limit of <limit>` in `data`) and is counted on `debug_trace_response_oversized_total{method}`.
 They bound different things: a batch retains every completed entry's body until the batch finishes, so its memory is the sum of its entries rather than the largest of them, and left unbounded that accumulation — not any single response — is what has previously exhausted this process.
 Single-response serialization runs through a bounded counting writer (`BoundedJsonWriter`, plus streaming `BoundedJsonArrayWriter` for block-level traces) that drops each transaction's trace struct immediately after serializing it, checks execution deadlines and cancellation every 64 KiB, and aborts immediately once the serialized bytes would exceed `--max-response-size`, avoiding materializing an oversized JSON string or full-block trace vector before discarding it; the framework's own cap is the backstop.
 
@@ -205,7 +205,7 @@ Every tracer runs inside a `GuardInspector` enforcing per-transaction call-frame
 A keyless deployment runs its constructor in a sandbox nested in the call to the `KeylessDeploy` system contract: the struct logger, `callTracer`, `flatCallTracer` and the `trace_*` methods show those frames beneath that call, and they count toward the same limits as the rest of the trace.
 The wall-clock deadline bounds trace execution (worker queue wait, EVM replay, and JSON serialization) rather than the pre-trace block/witness fetch prelude (bounded separately by `--block-fetch-timeout` and `--witness-timeout`, matching geth); a per-request `timeout` in `GethDebugTracingOptions` is validated up front (`-32602` on invalid input) and clamped to `--trace-timeout-secs`.
 When `--admission-max-concurrent` exceeds `--trace-max-concurrent`, admitted requests beyond the worker count queue on the trace pool while retaining their admission permit and fetched `BlockData` until a worker frees up or `--trace-timeout-secs` elapses (logged at startup).
-Bounded aborts are reported on `debug_trace_rpc_errors_total` with `reason="trace_timeout"` or `reason="trace_limit_exceeded"` without evicting healthy block data from the block-data cache.
+Bounded aborts are reported on `debug_trace_rpc_errors_total` with `reason="trace_timeout"` or `reason="trace_limit_exceeded"` without evicting healthy block data from the block-data cache, and struct-log byte-budget aborts return `-32008` alongside oversized serialized responses.
 
 **Runtime retuning:**
 `--admin-addr` (e.g. `127.0.0.1:8546`, off unless set) starts a second RPC listener serving `admin_getConcurrencyLimit` and `admin_setConcurrencyLimit`, which change the admission limits without a restart:
